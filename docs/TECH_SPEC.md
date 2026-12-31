@@ -8,15 +8,18 @@
 
 | 模块路径 | 核心职责 | 运行位置 |
 | :--- | :--- | :--- |
-| `src/data/` | 免费直连 HTTP 采集（`pingzhongdata`、`JJGG` 公告/季报、`fund_purchase_em`、行业指数）与 DuckDB/SQLite 入库 | VPS 盘后 Cron |
-| `src/quant/universe.py` | 开放式主动权益初筛 + 因果滚动 `242d vol >= 12%` 伪债基清洗 | VPS 盘后 Cron |
-| `src/quant/comp3.py` | `Comp3` 三因子（`Peer_Rep_Resid`、`fitETF_Alpha_Lasso`、`Inv_DD_Area`）截面打分与加权合成 | VPS 盘后 Cron |
-| `src/quant/thermometer.py` | `S7` 市场温度计（`Breadth_60` 滞后双阈值 `[0.30, 0.40]` + 沪深 300 放量突破），仅作环境参考 | VPS 盘后 Cron |
-| `src/quant/veto_and_alerts.py` | 四道实证硬否决门（Skip Top-5%、限购、自购、国信拥挤度）+ 已推基金 5 类反转/赎回预警引擎 | VPS 盘后 Cron |
+| `src/data/` | 免费直连 HTTP 增量采集（`direct_fetcher.py`：`pingzhongdata`、`JJGG`、`fund_purchase_em`、新浪 ETF/沪深300）与 A 股交易日历缓存（`calendar.py`） | VPS 盘后调度容器 |
+| `src/quant/universe.py` | 开放式主动权益初筛 + 因果滚动 `242d vol >= 12%` 伪债基清洗 | VPS 盘后调度容器 |
+| `src/quant/comp3.py` | `Comp3` 三因子（`Peer_Rep_Resid`、`fitETF_Alpha_Lasso`、`Inv_DD_Area`）截面打分与加权合成 | VPS 盘后调度容器 |
+| `src/quant/thermometer.py` | `S7` 市场温度计（`Breadth_60` 滞后双阈值 `[0.30, 0.40]` + 沪深 300 放量突破），仅作环境参考 | VPS 盘后调度容器 |
+| `src/quant/crowding.py` | 国信 4 指标行业拥挤度计算 | VPS 盘后调度容器 |
+| `src/quant/veto_and_alerts.py` | 四道实证硬否决门（Skip Top-5%、限购、自购、国信拥挤度）+ 已推基金反转/赎回预警引擎 | VPS 盘后调度容器 |
 | `src/llm/report_auditor.py` | Stage-1 严格 JSON Schema 季报 PDF 抽取（正向语义、盈利投资者占比、风格漂移、经理变更 + 原文引用） | VPS 季报窗口 |
-| `src/pipeline/daily_run.py` | 每日收盘后一键编排：同步 → 清洗 → 打分 → 否决 → 产出 Top-3 推荐 → 刷新跟踪池与预警 → 推送 | VPS 盘后 Cron |
-| `src/web/` | 轻量 `FastAPI + Jinja2 + HTMX + ECharts` Web 看板与 REST API（`< 150MB` RSS） | VPS 常驻服务 |
-| `src/evolution/` | Layer 4 离线慢进化：因果扩展窗口季度滚动 ICIR `[0.20, 0.50]`、DSR/PBO/SPA 统计门控与版本发布 | 本地 PC / CI |
+| `src/notify/webhook.py` | 可选 Webhook 通知卡片推送（飞书等） | VPS 盘后调度容器 |
+| `src/pipeline/daily_run.py` | 每日收盘后一键编排：清洗 → 打分 → 精准公告抓取 → 否决 → 产出 Top-3 推荐 → 刷新跟踪池与预警 | VPS 盘后调度容器 |
+| `src/pipeline/scheduler.py` | 纯标准库每日交易日定时调度守护进程（`Asia/Shanghai 21:30`，非交易日自动跳过） | VPS 常驻调度容器 |
+| `src/web/` | 轻量 `FastAPI + Jinja2 + AmberFund CSS + ECharts` 浅色侧边栏工作台（`app.py`、`api.py`、`auth.py`、`jobs.py`、`labels.py`、`schemas.py`），`< 150MB` RSS；`/system` 及全部写接口启用管理员密码鉴权 | VPS 常驻 Web 容器 |
+| `src/evolution/` | Layer 4 离线慢进化（`slow_evolve.py`、`gates.py`）与人工闭环复盘体检（`ai_reviewer.py`，反事实避雷检验 + 因子 Rank IC + 规则/AI 双模式建议） | 本地 PC / Web 控制中心 |
 
 ---
 
@@ -90,7 +93,7 @@ $$\text{Comp3}_i = w_1 Z(\text{fitETF})_i + w_2 Z(\text{PeerResid})_i + w_3 Z(\t
 | `ALERT_CROWDING` | `RED`（见顶预警） | 基金主风格板块当日触发国信拥挤度极值 | 实证 10 日回调概率 `85.1%`，提示阶段见顶关注止盈 |
 | `ALERT_LLM_RISK` | `RED`（基本面异动） | 最新季报检出高风格漂移、经理变更或 LLM 否决 | 提示逻辑破坏，建议结合持仓评估换基 |
 | `ALERT_RANK_DECAY` | `YELLOW`（能力衰减） | 基金当日 `Comp3` 排名跌出有效池前 25% | 提示选股动量转弱，进入重点观察 |
-| `ALERT_MARKET_WEAK` | `YELLOW`（大盘转弱） | `S7` 温度计当日处于 `DEFENSIVE`（`Breadth_60 < 0.30`） | 提示全市场进入防御区，提醒对照自身持仓天数权衡 2026 赎回费 |
+| `ALERT_MARKET_WEAK` | `YELLOW`（大盘转弱） | `S7` 温度计处于 `DEFENSIVE` 且 `days_since >= 1`（首推当日不重复亮黄灯，顶部横幅已提示） | 提示全市场进入防御区，提醒对照自身持仓天数权衡 2026 赎回费 |
 
 ---
 
@@ -211,6 +214,29 @@ CREATE TABLE IF NOT EXISTS evolution_versions (
     is_active INTEGER DEFAULT 0,
     notes TEXT,
     created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ai_review_reports (
+    review_id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    period_start TEXT,
+    period_end TEXT,
+    lookback_days INTEGER NOT NULL,
+    sample_days INTEGER NOT NULL DEFAULT 0,
+    used_llm INTEGER NOT NULL DEFAULT 0,
+    model_name TEXT,
+    overall_verdict TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    metrics_json TEXT NOT NULL,
+    report_json TEXT NOT NULL,
+    user_decision TEXT NOT NULL DEFAULT 'PENDING',
+    user_note TEXT
 );
 ```
 

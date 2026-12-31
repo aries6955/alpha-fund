@@ -42,13 +42,13 @@
 1. **100% 免费直连数据源，严禁本地 Mock 数据**：
    - 基金累计净值：**必须直连** `https://fund.eastmoney.com/pingzhongdata/{code}.js` 并正则解析 `Data_ACWorthTrend`（线程安全，200 只基金 ~16 秒）；**禁止在多线程中调用 `ak.fund_open_fund_info_em`**（会触发 `py_mini_racer` V8 进程崩溃）。
    - 历史公告与定期报告：直连 `https://api.fund.eastmoney.com/f10/JJGG`（`type=0` 全部公告，`type=3` 定期报告）+ `https://pdf.dfcfw.com/pdf/H2_<ID>_1.pdf`（巨潮资讯 `cninfo` 兜底）。
-   - 申赎列表与宽基/行业指数：使用 `ak.fund_purchase_em`、`ak.fund_etf_hist_sina` 及直连接口。
+   - 申赎列表、交易日历与宽基/行业指数：使用 `ak.fund_purchase_em`、`ak.calendar_trade_date_hist_sina`、`ak.fund_etf_hist_sina`、`ak.index_zh_daily_sina` 及直连接口（注：适配 `akshare>=1.21` 接口更名）。
    - **严禁在生产路径或演示数据中编造、硬编码 Mock 净值或虚假推荐记录**（单元测试除外，测试须使用临时 `tmp_path` 数据库）。
 
 2. **冷热双库与低内存预算（VPS 1C2G / 2C2G）**：
    - `DuckDB`（`data/market.duckdb`）：仅存放日频净值、行业指数与 `Comp3` 因子矩阵；Web 服务读取时必须使用短连接 `read_only=True`，避免与盘后定时同步任务产生文件写锁冲突。
-   - `SQLite`（`data/state.sqlite`，开启 `WAL` 模式）：存放基金元数据、每日推荐流水、跟踪观察池、反转预警明细、排雷拦截日志、LLM 季报审计、市场温度计和进化版本配置。
-   - **Web 服务常驻内存上限 `< 150MB`**：采用 `FastAPI + Jinja2 + HTMX + Tailwind CDN/本地精简样式 + ECharts`，严禁在 VPS 上运行 Node/Vite/Webpack 重型构建或常驻重型前端容器。
+   - `SQLite`（`data/state.sqlite`，开启 `WAL` + `busy_timeout=5000`）：存放基金元数据、每日推荐流水、跟踪观察池、反转预警明细、排雷拦截日志、LLM 季报审计、市场温度计、进化版本配置、系统设置（`app_settings`）与复盘报告（`ai_review_reports`）。
+   - **Web 服务常驻内存上限 `< 150MB`**：采用 `FastAPI + Jinja2 + 原生精简 AmberFund CSS + ECharts`，严禁在 VPS 上运行 Node/Vite/Webpack 重型构建或常驻重型前端容器。
 
 3. **严格 Point-in-Time（无未来函数）与慢进化边界**：
    - 所有行情与公告信号严格执行 `T` 日收盘采集、`T+1` 日生效；所有因子标准化、波动率过滤、滚动 ICIR 均仅使用 `<= T` 的因果历史数据。

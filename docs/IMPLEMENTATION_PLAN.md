@@ -87,3 +87,11 @@
   2. 更新 `pyproject.toml` 与部署说明（`uvicorn src.web.app:app --host 0.0.0.0 --port 8000 --workers 1` + 每日 `19:30` 盘后 Cron）。
 
 * **验收门控**：`pytest -q` 全量通过；使用真实缓存数据运行一次 `daily_run` 填充本地数据库，启动 Web 路由端到端冒烟验证通过，并重新打包 `alpha-fund-engine.zip`。
+
+---
+
+## 当前落地状态（2026-12-31）
+
+- **M1–M4 已落地并验证通过**：直连全量增量采集（`src/data/direct_fetcher.py` + `calendar.py`）、`Comp3` + `S7` 温度计 + 硬否决与跟踪预警、Stage-1 LLM Schema 校验、浅色金融琥珀侧边栏工作台（Stitch Plan B）与管理员密码鉴权。
+- **扩展能力已落地**：`src/pipeline/scheduler.py`（交易日定时调度）、`src/evolution/ai_reviewer.py`（人工闭环复盘体检）、`Dockerfile` + `docker-compose.yml` + GitHub Actions 自动构建 GHCR 镜像。
+- **后续可选演进**：配置 `DEEPSEEK_API_KEY` 启用季报 PDF 抽取与 AI 复盘推理；运行满 1 个季度后触发 Layer 4 离线慢进化并经 PBO/SPA 门控审批。
