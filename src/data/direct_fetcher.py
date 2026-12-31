@@ -1,0 +1,566 @@
+"""Thread-safe free direct HTTP data fetcher with full-pool incremental DuckDB/SQLite sync (v2.0)."""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, datetime, timedelta, timezone
+import json
+from pathlib import Path
+import re
+import threading
+import time
+from typing import Any
+
+import akshare as ak
+import numpy as np
+import pandas as pd
+import requests
+
+from src.config import BENCHMARK_CODE, DUCKDB_PATH, SECTOR_ETF_PROXIES, SQLITE_PATH
+from src.data.calendar import is_a_share_trading_day, latest_trading_day_on_or_before, today_shanghai
+from src.db.duckdb_client import get_duckdb_connection, init_duckdb
+from src.db.sqlite_client import get_sqlite_connection, init_sqlite
+from src.quant.universe import is_clean_active_equity_name
+
+DEFAULT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://fund.eastmoney.com/",
+}
+_ACWORTH_RE = re.compile(r"Data_ACWorthTrend\s*=\s*(\[.*?\]);", re.S)
+_CAP_LIMIT_KEYWORDS = ("暂停大额申购", "限制大额申购", "调整大额申购")
+_SELF_BUY_KEYWORDS = ("固有资金", "自购", "运用固有资金")
+_THREAD_LOCAL = threading.local()
+
+
+def _get_session() -> requests.Session:
+    sess = getattr(_THREAD_LOCAL, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        sess.headers.update(DEFAULT_HEADERS)
+        _THREAD_LOCAL.session = sess
+    return sess
+
+
+def fetch_pingzhongdata_nav(
+    fund_code: str,
+    min_date: date | None = None,
+    timeout: float = 10.0,
+    retries: int = 2,
+) -> pd.DataFrame:
+    """
+    Fetch cumulative NAV series directly from Eastmoney pingzhongdata (thread-safe, zero py_mini_racer).
+    Returns DataFrame with columns: [fund_code, trade_date, adj_nav, adj_return].
+    """
+    url = f"https://fund.eastmoney.com/pingzhongdata/{fund_code}.js"
+    sess = _get_session()
+    for attempt in range(retries + 1):
+        try:
+            resp = sess.get(url, timeout=timeout)
+            resp.raise_for_status()
+            m = _ACWORTH_RE.search(resp.text)
+            if not m:
+                return pd.DataFrame()
+            raw = json.loads(m.group(1))
+            if not raw:
+                return pd.DataFrame()
+            rows = []
+            for item in raw:
+                if len(item) < 2 or item[1] is None:
+                    continue
+                ts_ms, val = item[0], float(item[1])
+                if not np.isfinite(val) or val <= 0:
+                    continue
+                dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone(timedelta(hours=8))).date()
+                if min_date is not None and dt < min_date:
+                    continue
+                rows.append((dt, val))
+            if not rows:
+                return pd.DataFrame()
+            df = pd.DataFrame(rows, columns=["trade_date", "adj_nav"]).drop_duplicates("trade_date", keep="last")
+            df = df.sort_values("trade_date").reset_index(drop=True)
+            df["adj_return"] = df["adj_nav"].pct_change().fillna(0.0)
+            df.insert(0, "fund_code", str(fund_code))
+            return df
+        except Exception:
+            if attempt < retries:
+                time.sleep(0.3 * (attempt + 1))
+    return pd.DataFrame()
+
+
+def fetch_jjgg_events(
+    fund_code: str,
+    since_date: date | None = None,
+    max_pages: int = 2,
+    page_size: int = 20,
+    timeout: float = 10.0,
+    retries: int = 2,
+) -> list[dict[str, Any]]:
+    """Fetch fund announcements from Eastmoney JJGG API (type=0) and extract CAP_LIMIT & SELF_BUY events."""
+    url = "https://api.fund.eastmoney.com/f10/JJGG"
+    headers = {"Referer": "https://fundf10.eastmoney.com/"}
+    sess = _get_session()
+    events: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    for page in range(1, max_pages + 1):
+        params = {
+            "fundcode": str(fund_code),
+            "pageIndex": page,
+            "pageSize": page_size,
+            "type": 0,
+        }
+        data: list[dict[str, Any]] = []
+        for attempt in range(retries + 1):
+            try:
+                resp = sess.get(url, params=params, headers=headers, timeout=timeout)
+                resp.raise_for_status()
+                payload = resp.json()
+                data = payload.get("Data") or []
+                break
+            except Exception:
+                if attempt < retries:
+                    time.sleep(0.25 * (attempt + 1))
+                else:
+                    return events
+        if not data:
+            break
+
+        stop_paging = False
+        for item in data:
+            pub_raw = str(item.get("PUBLISHDATEDesc") or item.get("PUBLISHDATE") or "")[:10]
+            if len(pub_raw) != 10:
+                continue
+            try:
+                pub_dt = date.fromisoformat(pub_raw)
+            except ValueError:
+                continue
+            if since_date is not None and pub_dt < since_date:
+                stop_paging = True
+                continue
+            title = str(item.get("TITLE") or "").strip()
+            if not title:
+                continue
+
+            if any(k in title for k in _CAP_LIMIT_KEYWORDS) and "恢复" not in title:
+                key = (str(fund_code), pub_raw, "CAP_LIMIT")
+                if key not in seen:
+                    seen.add(key)
+                    events.append({"fund_code": str(fund_code), "date": pub_raw, "event": "CAP_LIMIT", "title": title})
+
+            if any(k in title for k in _SELF_BUY_KEYWORDS):
+                key = (str(fund_code), pub_raw, "SELF_BUY")
+                if key not in seen:
+                    seen.add(key)
+                    events.append({"fund_code": str(fund_code), "date": pub_raw, "event": "SELF_BUY", "title": title})
+
+        if stop_paging:
+            break
+
+    return events
+
+
+def fetch_jjgg_events_batch(
+    fund_codes: list[str],
+    since_date: date | None = None,
+    max_workers: int = 10,
+) -> pd.DataFrame:
+    """Thread-safe batch fetcher for JJGG CAP_LIMIT / SELF_BUY events."""
+    if not fund_codes:
+        return pd.DataFrame(columns=["fund_code", "date", "event", "title"])
+    if since_date is None:
+        since_date = today_shanghai() - timedelta(days=90)
+    all_events: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = {pool.submit(fetch_jjgg_events, c, since_date): c for c in fund_codes}
+        for fut in as_completed(futs):
+            all_events.extend(fut.result())
+    if not all_events:
+        return pd.DataFrame(columns=["fund_code", "date", "event", "title"])
+    return pd.DataFrame(all_events)
+
+
+def _normalize_index_df(
+    df: pd.DataFrame,
+    index_code: str,
+    index_name: str,
+    index_type: str,
+    min_date: date,
+) -> pd.DataFrame:
+    out = df.copy()
+    out["trade_date"] = pd.to_datetime(out["date"]).dt.date
+    out = out.sort_values("trade_date").drop_duplicates("trade_date", keep="last")
+    out["close"] = out["close"].astype(float)
+    out["volume"] = out["volume"].astype(float) if "volume" in out.columns else 0.0
+    if "amount" in out.columns:
+        out["amount"] = out["amount"].astype(float).fillna(0.0)
+    else:
+        out["amount"] = out["close"] * out["volume"]
+    out["pct_change"] = out["close"].pct_change().fillna(0.0)
+    amt_ma = out["amount"].rolling(250, min_periods=20).mean().replace(0.0, np.nan)
+    out["turnover_rate"] = (out["amount"] / amt_ma).replace([np.inf, -np.inf], np.nan).fillna(1.0)
+    out = out[out["trade_date"] >= min_date].copy()
+    out["index_code"] = index_code
+    out["index_name"] = index_name
+    out["index_type"] = index_type
+    return out[
+        ["index_code", "index_name", "index_type", "trade_date", "close", "pct_change", "volume", "amount", "turnover_rate"]
+    ]
+
+
+def sync_indices_to_duckdb(
+    duckdb_path: Path | str = DUCKDB_PATH,
+    min_date: date | None = None,
+) -> tuple[int, date]:
+    """Sync 17 sector ETFs + bond proxy + CSI 300 benchmark via Sina endpoints. Returns (rows, latest_bm_date)."""
+    init_duckdb(duckdb_path)
+    if min_date is None:
+        min_date = today_shanghai() - timedelta(days=600)
+
+    frames: list[pd.DataFrame] = []
+    bm_raw = ak.index_zh_daily_sina(symbol=BENCHMARK_CODE)
+    if bm_raw is None or bm_raw.empty:
+        raise RuntimeError("Failed to fetch CSI 300 benchmark from ak.index_zh_daily_sina.")
+    bm_norm = _normalize_index_df(bm_raw, BENCHMARK_CODE, "沪深300", "BENCHMARK", min_date)
+    latest_bm_date = bm_norm["trade_date"].max()
+    frames.append(bm_norm)
+
+    for sec_code, (etf_sym, sec_name) in SECTOR_ETF_PROXIES.items():
+        try:
+            raw = ak.fund_etf_hist_sina(symbol=etf_sym)
+            if raw is not None and not raw.empty:
+                frames.append(_normalize_index_df(raw, sec_code, sec_name, "SECTOR", min_date))
+        except Exception as exc:
+            print(f"[WARN] Failed to fetch ETF {sec_code} ({etf_sym}): {exc}")
+
+    combined = pd.concat(frames, ignore_index=True)
+    fetched_codes = sorted(combined["index_code"].unique().tolist())
+    placeholders = ",".join(["?"] * len(fetched_codes))
+    con = get_duckdb_connection(duckdb_path, read_only=False)
+    try:
+        con.execute(
+            f"DELETE FROM index_daily WHERE trade_date >= ? AND index_code IN ({placeholders})",
+            [min_date, *fetched_codes],
+        )
+        con.register("tmp_idx", combined)
+        con.execute(
+            """
+            INSERT OR REPLACE INTO index_daily
+            (index_code, index_name, index_type, trade_date, close, pct_change, volume, amount, turnover_rate)
+            SELECT index_code, index_name, index_type, trade_date, close, pct_change, volume, amount, turnover_rate
+            FROM tmp_idx
+            """
+        )
+    finally:
+        con.close()
+    return len(combined), latest_bm_date
+
+
+def select_candidate_funds(limit: int | None = None) -> pd.DataFrame:
+    """
+    Select clean open-ended active equity/hybrid primary-share funds from ak.fund_purchase_em().
+    When `limit` is None or <= 0, returns the FULL qualified universe (no code-order truncation bias).
+    """
+    raw = ak.fund_purchase_em()
+    if raw is None or raw.empty:
+        raise RuntimeError("ak.fund_purchase_em() returned empty DataFrame.")
+
+    df = raw.copy()
+    df["fund_code"] = df["基金代码"].astype(str).str.zfill(6)
+    df["fund_name"] = df["基金简称"].astype(str).str.strip()
+    df["fund_type"] = df["基金类型"].astype(str).str.strip()
+    df["purchase_status"] = df["申购状态"].astype(str).str.strip()
+    df["daily_limit_cny"] = pd.to_numeric(df["日累计限定金额"], errors="coerce")
+
+    keep_mask = df.apply(
+        lambda r: is_clean_active_equity_name(r["fund_name"], r["fund_type"])
+        and "后端" not in r["fund_name"]
+        and r["purchase_status"] in {"开放申购", "限大额"},
+        axis=1,
+    )
+    df = df[keep_mask].copy()
+    df["base_name"] = df["fund_name"].str.replace(r"A$", "", regex=True).str.strip()
+    df = df.sort_values(["fund_code"]).drop_duplicates("base_name", keep="first")
+    if limit is not None and limit > 0:
+        df = df.head(limit)
+    return df.reset_index(drop=True)
+
+
+def _flush_nav_batch(duckdb_path: Path | str, frames: list[pd.DataFrame]) -> int:
+    if not frames:
+        return 0
+    batch = pd.concat(frames, ignore_index=True)
+    batch["unit_nav"] = batch["adj_nav"]
+    batch["cum_nav"] = batch["adj_nav"]
+    batch["cash_dividend"] = 0.0
+    batch["split_ratio"] = 1.0
+    batch = batch[
+        ["fund_code", "trade_date", "unit_nav", "cum_nav", "cash_dividend", "split_ratio", "adj_nav", "adj_return"]
+    ]
+    con = get_duckdb_connection(duckdb_path, read_only=False)
+    try:
+        con.register("tmp_nav", batch)
+        con.execute(
+            """
+            INSERT OR REPLACE INTO fund_nav_daily
+            (fund_code, trade_date, unit_nav, cum_nav, cash_dividend, split_ratio, adj_nav, adj_return)
+            SELECT fund_code, trade_date, unit_nav, cum_nav, cash_dividend, split_ratio, adj_nav, adj_return
+            FROM tmp_nav
+            """
+        )
+    finally:
+        con.close()
+    return len(batch)
+
+
+def _load_existing_nav_stats(duckdb_path: Path | str) -> dict[str, tuple[date, int]]:
+    con = get_duckdb_connection(duckdb_path, read_only=True)
+    try:
+        rows = con.execute(
+            "SELECT fund_code, MAX(trade_date) AS max_dt, COUNT(*) AS cnt FROM fund_nav_daily GROUP BY fund_code"
+        ).fetchall()
+    finally:
+        con.close()
+    stats: dict[str, tuple[date, int]] = {}
+    for fc, max_dt, cnt in rows:
+        if max_dt is not None:
+            d = max_dt if isinstance(max_dt, date) else pd.to_datetime(max_dt).date()
+            stats[str(fc)] = (d, int(cnt))
+    return stats
+
+
+def sync_real_market_data(
+    duckdb_path: Path | str = DUCKDB_PATH,
+    sqlite_path: Path | str = SQLITE_PATH,
+    limit: int | None = None,
+    lookback_days: int = 600,
+    max_workers: int = 12,
+    incremental: bool = True,
+    fetch_all_events: bool = False,
+    chunk_size: int = 400,
+) -> dict[str, Any]:
+    """
+    Sync real market indices & FULL (or capped) active equity fund NAVs incrementally into DuckDB/SQLite.
+    When `fetch_all_events` is False (recommended for full universe), callers pass `event_fetcher`
+    into `run_daily_engine` so JJGG requests only target top Comp3 candidates + ACTIVE tracked funds.
+    """
+    t0 = time.time()
+    init_duckdb(duckdb_path)
+    init_sqlite(sqlite_path)
+    today = today_shanghai()
+    min_date = today - timedelta(days=lookback_days)
+    expected_latest = latest_trading_day_on_or_before(today)
+
+    print(f"[1/4] Syncing CSI 300 & {len(SECTOR_ETF_PROXIES)} sector/bond ETFs (since {min_date})...")
+    idx_rows, latest_bm_date = sync_indices_to_duckdb(duckdb_path=duckdb_path, min_date=min_date)
+    print(f"      -> Stored {idx_rows} index_daily rows (latest benchmark date={latest_bm_date}).")
+
+    scope_label = "FULL universe" if (limit is None or limit <= 0) else f"up to {limit} funds"
+    print(f"[2/4] Selecting {scope_label} from ak.fund_purchase_em()...")
+    cand_df = select_candidate_funds(limit=limit)
+    codes = cand_df["fund_code"].tolist()
+    print(f"      -> Selected {len(codes)} clean active equity primary-share funds.")
+
+    # Determine incremental fetch plan
+    existing_stats = _load_existing_nav_stats(duckdb_path) if incremental else {}
+    target_date = min(latest_bm_date, expected_latest)
+    to_fetch: list[tuple[str, date, bool]] = []
+    skipped_up_to_date = 0
+    for c in codes:
+        if c in existing_stats:
+            max_dt, cnt = existing_stats[c]
+            if cnt >= 242 and max_dt >= target_date:
+                skipped_up_to_date += 1
+                continue
+            if cnt >= 242:
+                # Fetch from max_dt - 5d to preserve pct_change continuity safely
+                to_fetch.append((c, max_dt - timedelta(days=5), True))
+                continue
+        to_fetch.append((c, min_date, False))
+
+    print(
+        f"[3/4] Fetching real NAVs via pingzhongdata ({max_workers} threads): "
+        f"fetch={len(to_fetch)}, already_fresh={skipped_up_to_date}..."
+    )
+    buffer: list[pd.DataFrame] = []
+    total_nav_written = 0
+    qualified_codes: set[str] = {c for c, (dt, cnt) in existing_stats.items() if cnt >= 242 and c in set(codes)}
+    done_cnt = 0
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = {pool.submit(fetch_pingzhongdata_nav, c, s_dt): (c, is_inc) for c, s_dt, is_inc in to_fetch}
+        for fut in as_completed(futs):
+            c, is_inc = futs[fut]
+            done_cnt += 1
+            df = fut.result()
+            if df.empty:
+                continue
+            if is_inc or len(df) >= 242:
+                if is_inc and c in existing_stats:
+                    max_dt, _ = existing_stats[c]
+                    df = df[df["trade_date"] > max_dt]
+                    if df.empty:
+                        continue
+                buffer.append(df)
+                qualified_codes.add(c)
+            if len(buffer) >= chunk_size:
+                total_nav_written += _flush_nav_batch(duckdb_path, buffer)
+                buffer.clear()
+                print(f"      ...progress {done_cnt}/{len(to_fetch)} fetched, {total_nav_written} rows written")
+
+    if buffer:
+        total_nav_written += _flush_nav_batch(duckdb_path, buffer)
+        buffer.clear()
+    print(
+        f"      -> Wrote {total_nav_written} fund_nav_daily rows; "
+        f"total qualified funds in pool={len(qualified_codes)}."
+    )
+
+    # Persist real fund_meta in SQLite
+    now_iso = datetime.now(timezone.utc).isoformat()
+    meta_subset = cand_df[cand_df["fund_code"].isin(qualified_codes)]
+    scon = get_sqlite_connection(sqlite_path)
+    try:
+        rows_to_upsert = [
+            (
+                r["fund_code"],
+                r["fund_name"],
+                r["fund_type"],
+                r["purchase_status"],
+                None if pd.isna(r["daily_limit_cny"]) else float(r["daily_limit_cny"]),
+                now_iso,
+            )
+            for _, r in meta_subset.iterrows()
+        ]
+        scon.executemany(
+            """
+            INSERT INTO fund_meta (
+                fund_code, fund_name, fund_type, purchase_status, daily_limit_cny, is_active, is_eligible, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 1, 1, ?)
+            ON CONFLICT(fund_code) DO UPDATE SET
+                fund_name=excluded.fund_name,
+                fund_type=excluded.fund_type,
+                purchase_status=excluded.purchase_status,
+                daily_limit_cny=excluded.daily_limit_cny,
+                is_active=1,
+                updated_at=excluded.updated_at
+            """,
+            rows_to_upsert,
+        )
+        scon.commit()
+    finally:
+        scon.close()
+
+    events_df: pd.DataFrame | None = None
+    if fetch_all_events:
+        jjgg_since = today - timedelta(days=90)
+        print(f"[4/4] Fetching JJGG events for {len(qualified_codes)} funds (since {jjgg_since})...")
+        events_df = fetch_jjgg_events_batch(sorted(qualified_codes), since_date=jjgg_since, max_workers=max_workers)
+        print(f"      -> Found {len(events_df)} events.")
+    else:
+        print("[4/4] Deferred JJGG fetch to targeted candidates + ACTIVE tracked funds in daily_run.")
+
+    print(f"[SYNC DONE] elapsed={time.time() - t0:.1f}s")
+    return {
+        "index_rows": idx_rows,
+        "latest_bm_date": latest_bm_date,
+        "fund_count": len(qualified_codes),
+        "nav_rows_written": total_nav_written,
+        "skipped_fresh": skipped_up_to_date,
+        "events_df": events_df,
+    }
+
+
+def run_sync_and_daily(
+    limit: int | None = None,
+    lookback_days: int = 600,
+    max_workers: int = 12,
+    respect_calendar: bool = False,
+    skip_if_already_generated: bool = False,
+    force: bool = False,
+    duckdb_path: Path | str = DUCKDB_PATH,
+    sqlite_path: Path | str = SQLITE_PATH,
+) -> dict[str, Any]:
+    """Unified entry point for CLI and automated daily scheduler."""
+    today = today_shanghai()
+    if respect_calendar and not force and not is_a_share_trading_day(today):
+        msg = f"[SKIP] {today} is a non-trading day (A-share holiday/weekend)."
+        print(msg)
+        return {"skipped": True, "reason": msg, "date": today.isoformat()}
+
+    sync_res = sync_real_market_data(
+        duckdb_path=duckdb_path,
+        sqlite_path=sqlite_path,
+        limit=limit,
+        lookback_days=lookback_days,
+        max_workers=max_workers,
+        incremental=True,
+        fetch_all_events=False,
+    )
+
+    from src.pipeline.daily_run import run_daily_engine
+
+    jjgg_since = today - timedelta(days=90)
+    print("[PIPELINE] Running daily_run with real data & targeted JJGG events...")
+    res = run_daily_engine(
+        duckdb_path=duckdb_path,
+        sqlite_path=sqlite_path,
+        event_fetcher=lambda codes: fetch_jjgg_events_batch(codes, since_date=jjgg_since, max_workers=max_workers),
+        skip_if_already_generated=skip_if_already_generated and not force,
+    )
+    if res.get("skipped"):
+        print(f"[SKIP] {res['reason']}")
+        return res
+
+    print(
+        f"[DONE] trade_date={res['trade_date']} | eligible={res['eligible_count']} | "
+        f"regime={res['thermometer'].regime} (breadth_60={res['thermometer'].breadth_60:.3f}) | "
+        f"overheated={res['thermometer'].overheated_sectors} | "
+        f"vetos={res['veto_count']} | alerts={res['alert_count']}"
+    )
+    print("Top-3 Recommendations:")
+    for r in res["recommendations"]:
+        print(
+            f"  #{r['rank']} [{r['role']}] {r['fund_code']} {r['fund_name']} "
+            f"| Comp3={r['comp3_score']:.3f} | Sector={r['primary_sector']}"
+        )
+    return res
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Sync real A-share fund & index data (v2.0)")
+    parser.add_argument("--limit", type=int, default=0, help="Max candidate funds (0 = FULL universe)")
+    parser.add_argument("--lookback-days", type=int, default=600, help="Calendar days lookback")
+    parser.add_argument("--workers", type=int, default=12, help="HTTP worker threads")
+    parser.add_argument("--run-daily", action="store_true", help="Also run daily recommendation & alert pipeline")
+    parser.add_argument("--respect-calendar", action="store_true", help="Skip on A-share weekends/holidays")
+    parser.add_argument("--skip-existing", action="store_true", help="Skip if recommendations already exist for latest trade_date")
+    parser.add_argument("--force", action="store_true", help="Force run even on non-trading day or existing date")
+    args = parser.parse_args()
+
+    limit = None if args.limit <= 0 else args.limit
+    if args.run_daily:
+        run_sync_and_daily(
+            limit=limit,
+            lookback_days=args.lookback_days,
+            max_workers=args.workers,
+            respect_calendar=args.respect_calendar,
+            skip_if_already_generated=args.skip_existing,
+            force=args.force,
+        )
+    else:
+        if args.respect_calendar and not args.force and not is_a_share_trading_day():
+            print(f"[SKIP] {today_shanghai()} is a non-trading day.")
+            return
+        sync_real_market_data(
+            limit=limit,
+            lookback_days=args.lookback_days,
+            max_workers=args.workers,
+            incremental=True,
+        )
+
+
+if __name__ == "__main__":
+    main()
