@@ -1,0 +1,254 @@
+"""Layer 3: 4 Empirically Verified Hard Vetos + Tracked-Fund Turning-Point / Redemption Alert Engine."""
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+
+import pandas as pd
+
+from src.quant.thermometer import ThermometerSnapshot
+
+
+def csrc_2026_fee_tier_hint(days_since_first_rec: int) -> str:
+    """Human-readable 2026 CSRC redemption fee reference based on calendar days since first recommendation."""
+    if days_since_first_rec < 7:
+        return f"距首推 {days_since_first_rec} 天 (<7天, 赎回费>=1.5%)"
+    if days_since_first_rec < 30:
+        return f"距首推 {days_since_first_rec} 天 (7-29天, 赎回费>=1.0%)"
+    if days_since_first_rec < 180:
+        return f"距首推 {days_since_first_rec} 天 (30-179天, 赎回费>=0.5%)"
+    return f"距首推 {days_since_first_rec} 天 (满180天, 0%惩罚赎回费)"
+
+
+def build_active_event_maps(events_df: pd.DataFrame, trade_date: date) -> tuple[dict[str, str], dict[str, str]]:
+    """
+    Build active CAP_LIMIT (40d window) and SELF_BUY (60d window) maps strictly causal (event_date < trade_date).
+    Returns (cap_limit_map, self_buy_map) mapping fund_code -> event title + date.
+    """
+    cap_map: dict[str, str] = {}
+    self_map: dict[str, str] = {}
+    if events_df is None or events_df.empty:
+        return cap_map, self_map
+
+    for _, row in events_df.iterrows():
+        fc = str(row["fund_code"])
+        ev_dt = pd.to_datetime(row["date"]).date()
+        if ev_dt >= trade_date:
+            continue  # strict T+1 causality
+        age = (trade_date - ev_dt).days
+        etype = str(row["event"])
+        desc = f"{ev_dt} {row.get('title', etype)}"
+        if etype == "CAP_LIMIT" and age <= 40:
+            cap_map[fc] = desc
+        elif etype == "SELF_BUY" and age <= 60:
+            self_map[fc] = desc
+    return cap_map, self_map
+
+
+def select_top3_with_vetos(
+    comp3_df: pd.DataFrame,
+    fund_names: dict[str, str],
+    cap_limit_map: dict[str, str],
+    self_buy_map: dict[str, str],
+    overheated_sectors: set[str],
+    llm_veto_map: dict[str, str] | None = None,
+    top_k: int = 3,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """
+    Apply 4 empirically verified hard vetos + LLM quarterly audit veto and select Top-K (default Top-3).
+    Returns (recommendations, veto_logs).
+    """
+    if comp3_df.empty:
+        return [], []
+
+    llm_veto_map = llm_veto_map or {}
+    ranked = comp3_df.sort_values("comp3_score", ascending=False)
+    n_total = len(ranked)
+    skip_n = max(1, int(0.05 * n_total)) if n_total >= 10 else 0
+
+    recs: list[dict[str, Any]] = []
+    veto_logs: list[dict[str, Any]] = []
+
+    for idx, (fc, row) in enumerate(ranked.iterrows()):
+        fname = fund_names.get(fc, fc)
+        score = float(row["comp3_score"])
+        psec = str(row.get("primary_sector", "UNKNOWN"))
+
+        if idx < skip_n:
+            veto_logs.append(
+                {
+                    "fund_code": fc,
+                    "fund_name": fname,
+                    "comp3_score": round(score, 4),
+                    "veto_reason": "SKIP_TOP5_PCT",
+                    "detail": f"位于得分前5%过热区 (排名 #{idx+1}/{n_total})，触发冠军魔咒截断",
+                }
+            )
+            continue
+
+        if fc in cap_limit_map:
+            veto_logs.append(
+                {
+                    "fund_code": fc,
+                    "fund_name": fname,
+                    "comp3_score": round(score, 4),
+                    "veto_reason": "CAP_LIMIT",
+                    "detail": f"近40日限购否决: {cap_limit_map[fc]}",
+                }
+            )
+            continue
+
+        if fc in self_buy_map:
+            veto_logs.append(
+                {
+                    "fund_code": fc,
+                    "fund_name": fname,
+                    "comp3_score": round(score, 4),
+                    "veto_reason": "SELF_BUY",
+                    "detail": f"近60日自购否决: {self_buy_map[fc]}",
+                }
+            )
+            continue
+
+        if psec in overheated_sectors:
+            veto_logs.append(
+                {
+                    "fund_code": fc,
+                    "fund_name": fname,
+                    "comp3_score": round(score, 4),
+                    "veto_reason": "GUOXIN_CROWD",
+                    "detail": f"主风格板块 [{psec}] 触发国信4指标拥挤度极值",
+                }
+            )
+            continue
+
+        if fc in llm_veto_map:
+            veto_logs.append(
+                {
+                    "fund_code": fc,
+                    "fund_name": fname,
+                    "comp3_score": round(score, 4),
+                    "veto_reason": "LLM_REPORT_VETO",
+                    "detail": f"季报LLM排雷拦截: {llm_veto_map[fc]}",
+                }
+            )
+            continue
+
+        if len(recs) < top_k:
+            rank_num = len(recs) + 1
+            recs.append(
+                {
+                    "rank": rank_num,
+                    "role": "PRIMARY" if rank_num == 1 else "BACKUP",
+                    "fund_code": fc,
+                    "fund_name": fname,
+                    "comp3_score": round(score, 4),
+                    "z_fit_etf": round(float(row["z_fit_etf"]), 4),
+                    "z_peer_resid": round(float(row["z_peer_resid"]), 4),
+                    "z_inv_dda": round(float(row["z_inv_dda"]), 4),
+                    "primary_sector": psec,
+                }
+            )
+        # Keep scanning top 20 candidates to populate transparent veto audit log
+        if len(recs) >= top_k and idx >= max(20, skip_n + 10):
+            break
+
+    return recs, veto_logs
+
+
+def evaluate_tracked_fund_alerts(
+    tracked_row: dict[str, Any],
+    trade_date: date,
+    comp3_row: dict[str, Any] | None,
+    thermometer: ThermometerSnapshot,
+    cap_limit_map: dict[str, str],
+    self_buy_map: dict[str, str],
+    overheated_sectors: set[str],
+    llm_veto_map: dict[str, str] | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """
+    Evaluate turning-point / redemption warning signals for a single ACTIVE tracked fund.
+    Returns (alert_level: GREEN|YELLOW|RED, alerts: list[dict]).
+    """
+    llm_veto_map = llm_veto_map or {}
+    fc = str(tracked_row["fund_code"])
+    fname = str(tracked_row["fund_name"])
+    first_dt = pd.to_datetime(tracked_row["first_rec_date"]).date()
+    days_since = max(0, (trade_date - first_dt).days)
+    fee_hint = csrc_2026_fee_tier_hint(days_since)
+
+    alerts: list[dict[str, Any]] = []
+
+    def add_alert(code: str, sev: str, title: str, detail: str):
+        alerts.append(
+            {
+                "trade_date": str(trade_date),
+                "fund_code": fc,
+                "fund_name": fname,
+                "alert_code": code,
+                "severity": sev,
+                "title": title,
+                "detail": detail,
+                "days_since_first_rec": days_since,
+                "fee_tier_hint": fee_hint,
+            }
+        )
+
+    if fc in cap_limit_map:
+        add_alert(
+            "ALERT_CAP_LIMIT",
+            "RED",
+            "红灯·限购反转预警",
+            f"检测到限购公告 ({cap_limit_map[fc]})；实证限购后20日平均跑输同类 -5.48%，建议关注阶段止盈或赎回。",
+        )
+
+    if fc in self_buy_map:
+        add_alert(
+            "ALERT_SELF_BUY",
+            "RED",
+            "红灯·自购反转预警",
+            f"检测到自购公告 ({self_buy_map[fc]})；实证自购后40日平均跑输同类 -3.21%，建议关注回避或赎回。",
+        )
+
+    psec = str(comp3_row.get("primary_sector", "")) if comp3_row else ""
+    if psec and psec in overheated_sectors:
+        add_alert(
+            "ALERT_CROWDING",
+            "RED",
+            "红灯·板块拥挤见顶预警",
+            f"主风格板块 [{psec}] 触发国信4指标拥挤度极值（历史10日回调概率85.1%），建议警惕阶段见顶。",
+        )
+
+    if fc in llm_veto_map:
+        add_alert(
+            "ALERT_LLM_RISK",
+            "RED",
+            "红灯·季报基本面异动",
+            f"最新季报AI排雷检出风险: {llm_veto_map[fc]}，建议重新评估持有逻辑。",
+        )
+
+    if comp3_row is not None:
+        rank_pct = float(comp3_row.get("rank_pct", 0.5))
+        if rank_pct > 0.25:
+            add_alert(
+                "ALERT_RANK_DECAY",
+                "YELLOW",
+                "黄灯·选基排名衰减",
+                f"当前 Comp3 截面排位已降至前 {100*rank_pct:.1f}%（跌出前25%核心区），进入重点观察。",
+            )
+
+    if thermometer.regime == "DEFENSIVE" and days_since >= 1:
+        add_alert(
+            "ALERT_MARKET_WEAK",
+            "YELLOW",
+            "黄灯·全市场温度转弱",
+            f"S7 市场温度计处于防御区（Breadth_60={thermometer.breadth_60:.2f} < 0.30），请结合自身持仓天数权衡回撤与赎回费。",
+        )
+
+    if any(a["severity"] == "RED" for a in alerts):
+        level = "RED"
+    elif any(a["severity"] == "YELLOW" for a in alerts):
+        level = "YELLOW"
+    else:
+        level = "GREEN"
+    return level, alerts

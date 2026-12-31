@@ -1,0 +1,57 @@
+from pathlib import Path
+import os
+import tempfile
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+DATA_DIR = Path(os.getenv("ALPHA_DATA_DIR", BASE_DIR / "data"))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+DUCKDB_PATH = DATA_DIR / "market.duckdb"
+SQLITE_PATH = DATA_DIR / "state.sqlite"
+DUCKDB_TEMP_DIR = Path(os.getenv("DUCKDB_TEMP_DIR") or (Path(tempfile.gettempdir()) / "duckdb"))
+DUCKDB_MEMORY_LIMIT = os.getenv("DUCKDB_MEMORY_LIMIT", "512MB")
+DUCKDB_THREADS = int(os.getenv("DUCKDB_THREADS", "1"))
+
+# 17 liquid A-share sector ETFs + 1 5Y Treasury bond proxy (immune to Eastmoney push2 / SW blocking)
+SECTOR_ETF_PROXIES: dict[str, tuple[str, str]] = {
+    "SEMI_ELEC": ("sh512480", "半导体电子"),
+    "AI_COMP": ("sh512720", "计算机AI"),
+    "COMM": ("sh515880", "通信"),
+    "MEDIA": ("sh512980", "传媒"),
+    "PHARMA": ("sh512010", "医药"),
+    "CONSUMER": ("sz159928", "消费"),
+    "LIQUOR": ("sh512690", "食品饮料"),
+    "NEW_ENERGY": ("sh515030", "新能源车"),
+    "PV_POWER": ("sh515790", "光伏电力"),
+    "MILITARY": ("sh512660", "国防军工"),
+    "BROKER": ("sh512880", "非银证券"),
+    "BANK": ("sh512800", "银行"),
+    "REAL_ESTATE": ("sh512200", "房地产"),
+    "NONFERROUS": ("sh512400", "有色金属"),
+    "COAL": ("sh515220", "煤炭"),
+    "CHEM": ("sh516020", "基础化工"),
+    "DIVIDEND": ("sh510880", "红利低波"),
+    "BOND_5Y": ("sh511010", "国债代理"),
+}
+SECTOR_CODES = list(SECTOR_ETF_PROXIES.keys())
+BOND_PROXY_CODE = "BOND_5Y"
+BENCHMARK_CODE = "sh000300"
+
+# 2026 CSRC redemption fee floors (证监会公告〔2025〕22号)
+CSRC_2026_ACTIVE_REDEMPTION_TIERS = [
+    (7, 0.015),    # < 7 calendar days: >= 1.50%
+    (30, 0.010),   # 7-29 calendar days: >= 1.00%
+    (180, 0.005),  # 30-179 calendar days: >= 0.50%
+]
+
+# LLM API settings (OpenAI-compatible DeepSeek / Qwen)
+LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://api.deepseek.com")
+LLM_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
+LLM_FAST_MODEL = os.getenv("LLM_FAST_MODEL", "deepseek-chat")
+LLM_REASONING_MODEL = os.getenv("LLM_REASONING_MODEL", "deepseek-reasoner")
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "")
+
+# Web admin protection for /system & mutating API endpoints (public deployment safety)
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
+ADMIN_SESSION_SECRET = os.getenv("ADMIN_SESSION_SECRET", "")
+COOKIE_SECURE = os.getenv("COOKIE_SECURE", "0") == "1"

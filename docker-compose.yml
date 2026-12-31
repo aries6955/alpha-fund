@@ -1,0 +1,48 @@
+services:
+  web:
+    # Push to GitHub main branch to auto-build & publish this image via GHCR.
+    # Set ALPHA_IMAGE in .env (defaults to this repo's GHCR package).
+    image: ${ALPHA_IMAGE:-ghcr.io/aries6955/alpha-fund:latest}
+    build: .
+    container_name: alpha-fund-web
+    restart: unless-stopped
+    ports:
+      - "${WEB_PORT:-8000}:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - TZ=Asia/Shanghai
+      - ALPHA_DATA_DIR=/app/data
+      - DUCKDB_TEMP_DIR=/tmp/duckdb
+      - DUCKDB_MEMORY_LIMIT=512MB
+      - DUCKDB_THREADS=1
+    volumes:
+      - ./data:/app/data
+    mem_limit: 512m
+
+  scheduler:
+    image: ${ALPHA_IMAGE:-ghcr.io/aries6955/alpha-fund:latest}
+    container_name: alpha-fund-scheduler
+    restart: unless-stopped
+    command: ["python", "-m", "src.pipeline.scheduler"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - TZ=Asia/Shanghai
+      - ALPHA_DATA_DIR=/app/data
+      - DUCKDB_TEMP_DIR=/tmp/duckdb
+      - DUCKDB_MEMORY_LIMIT=512MB
+      - DUCKDB_THREADS=1
+      - DAILY_RUN_HOUR=${DAILY_RUN_HOUR:-21}
+      - DAILY_RUN_MINUTE=${DAILY_RUN_MINUTE:-30}
+      - DAILY_RUN_LIMIT=${DAILY_RUN_LIMIT:-0}
+      - RUN_ON_START=${RUN_ON_START:-0}
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      disable: true
+    depends_on:
+      - web
+    mem_limit: 1024m

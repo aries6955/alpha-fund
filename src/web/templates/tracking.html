@@ -1,0 +1,156 @@
+{% extends "base.html" %}
+{% block title %}关注与预警 - 基金推荐与预警助手{% endblock %}
+{% block page_title %}关注与预警{% endblock %}
+{% block topbar_badge %}
+  <span class="badge badge-amber">跟踪中 {{ counts.active }} 只</span>
+{% endblock %}
+{% block content %}
+  <div class="card" style="padding:12px 16px; display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px;">
+    <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+      <a class="btn {% if status == 'ACTIVE' and alert_level == 'ALL' %}btn-primary{% endif %}" href="/tracking?status=ACTIVE&alert_level=ALL">关注中 {{ counts.active }}</a>
+      <a class="btn {% if alert_level == 'RED' %}btn-primary{% endif %}" href="/tracking?status=ACTIVE&alert_level=RED">红灯 {{ counts.red }}</a>
+      <a class="btn {% if alert_level == 'YELLOW' %}btn-primary{% endif %}" href="/tracking?status=ACTIVE&alert_level=YELLOW">黄灯 {{ counts.yellow }}</a>
+      <a class="btn {% if alert_level == 'GREEN' %}btn-primary{% endif %}" href="/tracking?status=ACTIVE&alert_level=GREEN">正常 {{ counts.green }}</a>
+      <a class="btn {% if status == 'ARCHIVED' %}btn-primary{% endif %}" href="/tracking?status=ARCHIVED&alert_level=ALL">已归档 {{ counts.archived }}</a>
+    </div>
+    <span class="muted">
+      <span class="tip" tabindex="0" data-tip="按证监会 2026 新规参考：不满 7 天 ≥1.5%，7-29 天 ≥1.0%，30-179 天 ≥0.5%，满 180 天 0%。天数按首次推荐日估算，实际以买入日为准。">赎回费率参考说明</span>
+    </span>
+  </div>
+
+  <div class="card" style="padding:0; overflow:hidden;">
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>基金名称</th>
+            <th>状态</th>
+            <th class="num"><span class="tip" tabindex="0" data-tip="从首次推荐日至今的累计涨跌幅（A股红涨绿跌）。">至今涨跌</span></th>
+            <th class="num"><span class="tip" tabindex="0" data-tip="同一时间比沪深300大盘多赚或少赚多少。">超额收益</span></th>
+            <th class="num"><span class="tip" tabindex="0" data-tip="最新综合得分在合格池里的排位，掉出前 25% 会触发黄灯。">当前排位</span></th>
+            <th>首次推荐 / 费率参考</th>
+            <th style="width:140px;">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for it in items %}
+          {% set al = ALERT_LABELS.get(it.alert_level, ('正常', '')) %}
+          <tr>
+            <td>
+              <strong>{{ it.fund_name }}</strong>
+              <span class="mono muted" style="margin-left:5px;">{{ it.fund_code }}</span>
+            </td>
+            <td>
+              <span class="tip" tabindex="0" data-tip="{{ al[1] }}">
+                {% if it.alert_level == 'RED' %}
+                  <span class="badge badge-red">红灯</span>
+                {% elif it.alert_level == 'YELLOW' %}
+                  <span class="badge badge-yellow">黄灯</span>
+                {% else %}
+                  <span class="badge badge-green">正常</span>
+                {% endif %}
+              </span>
+            </td>
+            <td class="num mono" style="font-weight:700; color:{% if it.cum_return_since_rec >= 0 %}var(--gain){% else %}var(--loss){% endif %};">
+              {{ '%+.2f' % (it.cum_return_since_rec * 100) }}%
+            </td>
+            <td class="num mono muted">{{ '%+.2f' % (it.excess_vs_csi300 * 100) }}%</td>
+            <td class="num muted">
+              {% if it.latest_rank_pct is not none %}前 {{ '%.1f' % (it.latest_rank_pct * 100) }}%{% else %}-{% endif %}
+            </td>
+            <td>
+              <span class="subtle">{{ it.first_rec_date }}</span>
+              <div class="muted">{{ it.fee_tier_hint }}</div>
+            </td>
+            <td>
+              <div style="display:flex; gap:5px;">
+                <button class="btn" onclick="loadDetail('{{ it.fund_code }}')">走势</button>
+                {% if is_admin %}
+                  {% if it.status == 'ACTIVE' %}
+                    <button class="btn" onclick="toggleArchive('{{ it.fund_code }}', 'ARCHIVED')">归档</button>
+                  {% else %}
+                    <button class="btn btn-primary" onclick="toggleArchive('{{ it.fund_code }}', 'ACTIVE')">恢复</button>
+                  {% endif %}
+                {% endif %}
+              </div>
+            </td>
+          </tr>
+          {% else %}
+          <tr><td colspan="7" class="muted" style="text-align:center; padding:28px;">暂无记录</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div id="detail-panel" class="card" style="display:none;">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+      <strong id="detail-title" style="font-size:15px;"></strong>
+      <button class="btn" onclick="document.getElementById('detail-panel').style.display='none'">收起</button>
+    </div>
+    <div id="detail-chart" style="width:100%; height:240px;"></div>
+    <div id="detail-alerts" class="muted" style="margin-top:10px;"></div>
+  </div>
+
+  <script>
+    async function toggleArchive(code, newStatus) {
+      const resp = await fetch(`/api/v1/tracking/${code}/archive`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: newStatus })
+      });
+      if (resp.ok) {
+        showToast(newStatus === "ARCHIVED" ? "已归档" : "已恢复关注");
+        setTimeout(() => location.reload(), 350);
+      } else {
+        showToast("需要管理员权限，请先登录控制中心", "err");
+      }
+    }
+
+    async function loadDetail(code) {
+      const resp = await fetch(`/api/v1/tracking/${code}`);
+      if (!resp.ok) { showToast("加载失败", "err"); return; }
+      const data = await resp.json();
+      const panel = document.getElementById("detail-panel");
+      panel.style.display = "block";
+      document.getElementById("detail-title").innerText = `${data.fund.fund_name} ${data.fund.fund_code} · 自 ${data.fund.first_rec_date} 对比沪深300`;
+      const chartEl = document.getElementById("detail-chart");
+      if (typeof echarts !== "undefined" && data.nav_series.length > 1) {
+        const chart = echarts.init(chartEl);
+        chart.setOption({
+          tooltip: { trigger: "axis", valueFormatter: v => (v >= 0 ? "+" : "") + v + "%" },
+          legend: { data: ["基金", "沪深300"] },
+          grid: { left: 48, right: 16, top: 30, bottom: 24 },
+          xAxis: { type: "category", data: data.nav_series.map(p => p.date) },
+          yAxis: { type: "value", axisLabel: { formatter: "{value}%" } },
+          series: [
+            { name: "基金", type: "line", smooth: true, data: data.nav_series.map(p => p.fund_cum_pct), lineStyle: { color: "#903F00", width: 2.5 }, itemStyle: { color: "#903F00" } },
+            { name: "沪深300", type: "line", smooth: true, data: data.nav_series.map(p => p.csi300_cum_pct), lineStyle: { color: "#897267", type: "dashed" }, itemStyle: { color: "#897267" } }
+          ]
+        });
+      } else {
+        chartEl.innerHTML = '<div class="muted" style="padding:28px 0; text-align:center;">今日首次推荐，下一交易日更新净值后生成对比曲线。</div>';
+      }
+      const alertBox = document.getElementById("detail-alerts");
+      alertBox.replaceChildren();
+      if (data.alerts.length === 0) {
+        alertBox.textContent = "暂无风险预警记录。";
+      } else {
+        data.alerts.forEach(a => {
+          const row = document.createElement("div");
+          row.style.cssText = "padding:7px 0; border-bottom:1px solid #EAE1DA;";
+          const badge = document.createElement("span");
+          badge.className = "badge " + (a.severity === "RED" ? "badge-red" : "badge-yellow");
+          badge.textContent = a.title;
+          const dt = document.createElement("strong");
+          dt.style.marginLeft = "6px";
+          dt.textContent = a.trade_date;
+          const desc = document.createTextNode(" · " + (a.detail || ""));
+          row.append(badge, dt, desc);
+          alertBox.appendChild(row);
+        });
+      }
+      panel.scrollIntoView({ behavior: "smooth" });
+    }
+  </script>
+{% endblock %}

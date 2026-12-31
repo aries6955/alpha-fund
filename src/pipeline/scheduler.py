@@ -1,0 +1,125 @@
+"""Lightweight stdlib daily scheduler for Docker/VPS (skips A-share non-trading days)."""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timedelta
+import os
+import signal
+import time
+from zoneinfo import ZoneInfo
+
+from src.data.calendar import is_a_share_trading_day
+from src.data.direct_fetcher import run_sync_and_daily
+
+SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+_STOP = False
+
+
+def _handle_stop(signum, frame) -> None:
+    global _STOP
+    _STOP = True
+    print(f"[SCHEDULER] Received signal {signum}, shutting down cleanly...", flush=True)
+
+
+def next_run_datetime(hour: int, minute: int, now: datetime | None = None) -> datetime:
+    cur = now.astimezone(SHANGHAI_TZ) if now else datetime.now(SHANGHAI_TZ)
+    target = cur.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if target <= cur:
+        target = target + timedelta(days=1)
+    return target
+
+
+def run_scheduler_loop(
+    hour: int = 21,
+    minute: int = 30,
+    limit: int | None = None,
+    lookback_days: int = 600,
+    max_workers: int = 12,
+    run_on_start: bool = False,
+) -> None:
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
+
+    print(
+        f"[SCHEDULER] Started (Asia/Shanghai daily at {hour:02d}:{minute:02d}, "
+        f"pool={'FULL' if not limit else limit}, skip non-trading days=True)",
+        flush=True,
+    )
+
+    if run_on_start and not _STOP:
+        try:
+            run_sync_and_daily(
+                limit=limit,
+                lookback_days=lookback_days,
+                max_workers=max_workers,
+                respect_calendar=True,
+                skip_if_already_generated=True,
+            )
+        except Exception as exc:
+            print(f"[SCHEDULER][ERROR] Startup run failed: {exc}", flush=True)
+
+    while not _STOP:
+        nxt = next_run_datetime(hour, minute)
+        print(f"[SCHEDULER] Next check scheduled at {nxt.strftime('%Y-%m-%d %H:%M:%S %Z')}", flush=True)
+        while not _STOP:
+            remaining = (nxt - datetime.now(SHANGHAI_TZ)).total_seconds()
+            if remaining <= 0:
+                break
+            time.sleep(min(60.0, remaining))
+        if _STOP:
+            break
+
+        today = datetime.now(SHANGHAI_TZ).date()
+        if not is_a_share_trading_day(today):
+            print(f"[SCHEDULER][SKIP] {today} is a non-trading day (weekend/holiday).", flush=True)
+            continue
+
+        try:
+            print(f"[SCHEDULER][RUN] Starting daily sync & recommendation for {today}...", flush=True)
+            run_sync_and_daily(
+                limit=limit,
+                lookback_days=lookback_days,
+                max_workers=max_workers,
+                respect_calendar=True,
+                skip_if_already_generated=True,
+            )
+        except Exception as exc:
+            print(f"[SCHEDULER][ERROR] Daily job failed for {today}: {exc}", flush=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Daily A-share trading-day scheduler")
+    parser.add_argument("--hour", type=int, default=int(os.getenv("DAILY_RUN_HOUR", "21")))
+    parser.add_argument("--minute", type=int, default=int(os.getenv("DAILY_RUN_MINUTE", "30")))
+    parser.add_argument("--limit", type=int, default=int(os.getenv("DAILY_RUN_LIMIT", "0")))
+    parser.add_argument("--lookback-days", type=int, default=int(os.getenv("DAILY_RUN_LOOKBACK_DAYS", "600")))
+    parser.add_argument("--workers", type=int, default=int(os.getenv("DAILY_RUN_WORKERS", "12")))
+    parser.add_argument("--run-on-start", action="store_true", default=os.getenv("RUN_ON_START", "0") == "1")
+    parser.add_argument("--run-now", action="store_true", help="Run once immediately and exit")
+    parser.add_argument("--force", action="store_true", help="Bypass non-trading-day / existing-date skip with --run-now")
+    args = parser.parse_args()
+
+    limit = None if args.limit <= 0 else args.limit
+    if args.run_now:
+        run_sync_and_daily(
+            limit=limit,
+            lookback_days=args.lookback_days,
+            max_workers=args.workers,
+            respect_calendar=not args.force,
+            skip_if_already_generated=not args.force,
+            force=args.force,
+        )
+        return
+
+    run_scheduler_loop(
+        hour=args.hour,
+        minute=args.minute,
+        limit=limit,
+        lookback_days=args.lookback_days,
+        max_workers=args.workers,
+        run_on_start=args.run_on_start,
+    )
+
+
+if __name__ == "__main__":
+    main()

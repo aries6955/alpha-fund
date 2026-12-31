@@ -1,0 +1,151 @@
+"""Lightweight admin password & signed-cookie session protection for /system and mutating APIs."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import hmac
+from pathlib import Path
+import secrets
+import time
+
+from fastapi import HTTPException, Request, Response
+
+from src.config import ADMIN_PASSWORD, ADMIN_SESSION_SECRET, COOKIE_SECURE
+from src.db.sqlite_client import get_sqlite_connection
+
+SESSION_COOKIE_NAME = "alpha_admin_session"
+SESSION_TTL_SECONDS = 7 * 24 * 3600
+_PBKDF2_ITERS = 200_000
+_RUNTIME_SECRET = secrets.token_hex(32)
+
+
+def _get_signing_key(sqlite_path: Path) -> bytes:
+    if ADMIN_SESSION_SECRET:
+        return ADMIN_SESSION_SECRET.encode("utf-8")
+    if ADMIN_PASSWORD:
+        return hashlib.sha256(f"alpha-fund::{ADMIN_PASSWORD}".encode("utf-8")).digest()
+    db_hash = _get_db_password_hash(sqlite_path)
+    if db_hash:
+        return hashlib.sha256(f"alpha-fund::{db_hash}".encode("utf-8")).digest()
+    return _RUNTIME_SECRET.encode("utf-8")
+
+
+def _get_db_password_hash(sqlite_path: Path) -> str | None:
+    if not sqlite_path.exists():
+        return None
+    con = get_sqlite_connection(sqlite_path)
+    try:
+        row = con.execute(
+            "SELECT value FROM app_settings WHERE key = 'admin_password_hash'"
+        ).fetchone()
+        return str(row["value"]) if row else None
+    except Exception:
+        return None
+    finally:
+        con.close()
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), _PBKDF2_ITERS)
+    return f"pbkdf2_sha256${salt}${digest.hex()}"
+
+
+def _verify_hash(password: str, stored: str) -> bool:
+    try:
+        algo, salt, hex_digest = stored.split("$", 2)
+        if algo != "pbkdf2_sha256":
+            return False
+        calc = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), _PBKDF2_ITERS).hex()
+        return hmac.compare_digest(calc, hex_digest)
+    except Exception:
+        return False
+
+
+def get_auth_source(sqlite_path: Path) -> str:
+    """Return 'env' | 'db' | 'none'."""
+    if ADMIN_PASSWORD:
+        return "env"
+    if _get_db_password_hash(sqlite_path):
+        return "db"
+    return "none"
+
+
+def is_password_configured(sqlite_path: Path) -> bool:
+    return get_auth_source(sqlite_path) != "none"
+
+
+def set_db_admin_password(password: str, sqlite_path: Path) -> None:
+    hashed = hash_password(password)
+    now = datetime.now(timezone.utc).isoformat()
+    con = get_sqlite_connection(sqlite_path)
+    try:
+        con.execute(
+            """
+            INSERT INTO app_settings (key, value, updated_at)
+            VALUES ('admin_password_hash', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+            """,
+            (hashed, now),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def verify_admin_password(password: str, sqlite_path: Path) -> bool:
+    if ADMIN_PASSWORD:
+        return hmac.compare_digest(password.encode("utf-8"), ADMIN_PASSWORD.encode("utf-8"))
+    db_hash = _get_db_password_hash(sqlite_path)
+    if db_hash:
+        return _verify_hash(password, db_hash)
+    return False
+
+
+def _sign_token(issued_ts: int, sqlite_path: Path) -> str:
+    payload = f"admin:{issued_ts}"
+    sig = hmac.new(_get_signing_key(sqlite_path), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{issued_ts}.{sig}"
+
+
+def issue_admin_cookie(response: Response, sqlite_path: Path) -> None:
+    token = _sign_token(int(time.time()), sqlite_path)
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        max_age=SESSION_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=COOKIE_SECURE,
+        path="/",
+    )
+
+
+def clear_admin_cookie(response: Response) -> None:
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+
+
+def is_admin_authenticated(request: Request, sqlite_path: Path) -> bool:
+    if not is_password_configured(sqlite_path):
+        return False
+    token = request.cookies.get(SESSION_COOKIE_NAME, "")
+    if "." not in token:
+        return False
+    ts_str, sig = token.split(".", 1)
+    if not ts_str.isdigit():
+        return False
+    ts = int(ts_str)
+    now = int(time.time())
+    if ts > now + 60 or now - ts > SESSION_TTL_SECONDS:
+        return False
+    expected = _sign_token(ts, sqlite_path).split(".", 1)[1]
+    return hmac.compare_digest(sig, expected)
+
+
+def require_admin(request: Request) -> None:
+    """FastAPI guard for admin endpoints. Strict once a password is configured (env or DB)."""
+    sqlite_path = Path(request.app.state.sqlite_path)
+    if not is_password_configured(sqlite_path):
+        raise HTTPException(status_code=403, detail="请先前往控制中心设置管理密码后再执行管理操作。")
+    if not is_admin_authenticated(request, sqlite_path):
+        raise HTTPException(status_code=401, detail="需要管理员登录，请先在控制中心输入管理密码。")

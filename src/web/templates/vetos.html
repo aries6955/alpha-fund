@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+{% block title %}避雷记录 - 基金推荐与预警助手{% endblock %}
+{% block page_title %}避雷记录{% endblock %}
+{% block topbar_badge %}
+  <span class="badge badge-stone">{{ trade_date or '-' }}</span>
+{% endblock %}
+{% block content %}
+  <div class="card" style="padding:12px 16px; display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px;">
+    <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+      {% for r_code, r_label in [('ALL', '全部'), ('SKIP_TOP5_PCT', '涨太猛'), ('CAP_LIMIT', '限购'), ('SELF_BUY', '自购'), ('GUOXIN_CROWD', '太拥挤'), ('LLM_REPORT_VETO', '季报风险')] %}
+      <a class="btn {% if reason == r_code %}btn-primary{% endif %}" href="/vetos?reason={{ r_code }}&trade_date={{ trade_date or '' }}&q={{ q }}">{{ r_label }}</a>
+      {% endfor %}
+    </div>
+    <form method="get" action="/vetos" style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+      <input type="hidden" name="reason" value="{{ reason }}" />
+      {% if available_dates %}
+      <select name="trade_date" onchange="this.form.submit()">
+        {% for d in available_dates %}
+          <option value="{{ d }}" {% if d == trade_date %}selected{% endif %}>{{ d }}</option>
+        {% endfor %}
+      </select>
+      {% endif %}
+      <input type="text" name="q" value="{{ q }}" placeholder="名称/代码" style="width:130px;" />
+      <button class="btn btn-primary" type="submit">查</button>
+    </form>
+  </div>
+
+  {% if reason_stats %}
+  <div class="card" style="padding:12px 16px;">
+    <div class="muted" style="margin-bottom:4px;">拦截原因分布（共 {{ reason_stats | sum(attribute='count') }} 只高分基金被挡掉）</div>
+    <div id="veto-dist-chart" style="width:100%; height:130px;"></div>
+  </div>
+  {% endif %}
+
+  <div class="card" style="padding:0; overflow:hidden;">
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>基金名称</th>
+            <th class="num"><span class="tip" tabindex="0" data-tip="被拦截前该基金的原始综合评分，越高说明原本越靠前。">原本得分</span></th>
+            <th>拦截原因</th>
+            <th>说明</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for it in items %}
+          {% set v_meta = veto_zh(it.veto_reason) %}
+          <tr>
+            <td><strong>{{ it.fund_name }}</strong> <span class="mono muted" style="margin-left:5px;">{{ it.fund_code }}</span></td>
+            <td class="num mono muted">{{ '%+.3f' % it.comp3_score }}</td>
+            <td>
+              <span class="tip" tabindex="0" data-tip="{{ v_meta[1] }}">
+                <span class="badge badge-red">{{ v_meta[0] }}</span>
+              </span>
+            </td>
+            <td class="subtle">{{ it.detail }}</td>
+          </tr>
+          {% else %}
+          <tr><td colspan="4" class="muted" style="text-align:center; padding:28px;">暂无拦截记录</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    const vetoStats = {{ reason_stats | tojson }};
+    const vEl = document.getElementById("veto-dist-chart");
+    if (typeof echarts !== "undefined" && vEl && vetoStats.length > 0) {
+      const vc = echarts.init(vEl);
+      vc.setOption({
+        tooltip: { trigger: "axis", axisPointer: { type: "shadow" } },
+        grid: { left: 136, right: 24, top: 8, bottom: 20 },
+        xAxis: { type: "value", minInterval: 1 },
+        yAxis: { type: "category", data: vetoStats.map(s => s.name), axisLabel: { fontSize: 12, color: "#564338" } },
+        series: [{
+          type: "bar",
+          barWidth: 16,
+          data: vetoStats.map(s => s.count),
+          itemStyle: { color: "#903F00", borderRadius: [0, 5, 5, 0] }
+        }]
+      });
+    }
+  </script>
+{% endblock %}

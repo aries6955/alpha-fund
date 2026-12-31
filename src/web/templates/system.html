@@ -1,0 +1,420 @@
+{% extends "base.html" %}
+{% block title %}控制中心 - 基金推荐与预警助手{% endblock %}
+{% block page_title %}控制中心{% endblock %}
+{% block topbar_badge %}
+  <span class="badge badge-green">已登录</span>
+{% endblock %}
+{% block topbar_right %}
+  <span class="muted">密码来源：{% if auth_source == 'env' %}环境变量{% else %}本地库{% endif %}</span>
+  <button class="btn" onclick="logoutAdmin()">退出登录</button>
+{% endblock %}
+
+{% block content %}
+  <!-- Primary Action: One-click Data Sync -->
+  <div id="sync-panel" class="card">
+    <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px;">
+      <div>
+        <strong style="font-size:15.5px;">数据更新与重新推荐</strong>
+        <span class="muted" style="margin-left:8px;">最新数据：{{ health.latest_trade_date or '未生成' }} · 合格 {{ health.eligible_fund_count }} 只 · 关注 {{ health.active_tracked_count }} 只</span>
+      </div>
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <label class="muted" style="display:flex; align-items:center; gap:4px; cursor:pointer;">
+          <input type="checkbox" id="sync-force" checked /> 强制重算
+        </label>
+        <button class="btn" id="btn-sync-quick" onclick="triggerSync('quick')">快速更新 (200只)</button>
+        <button class="btn btn-primary" id="btn-sync-full" onclick="triggerSync('full')">全量更新 (全部)</button>
+      </div>
+    </div>
+
+    <div class="card-soft" style="margin-top:12px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+        <div>
+          <span id="job-badge" class="badge {% if job.status == 'running' %}badge-amber{% elif job.status == 'success' %}badge-green{% elif job.status == 'error' %}badge-red{% else %}badge-stone{% endif %}">
+            {% if job.status == 'running' %}运行中{% elif job.status == 'success' %}成功{% elif job.status == 'error' %}失败{% else %}待命{% endif %}
+          </span>
+          <span id="job-msg" class="subtle" style="margin-left:6px;">{{ job.message }}</span>
+        </div>
+        <span id="job-time" class="muted">
+          {% if job.finished_at %}{{ job.finished_at }}{% if job.duration_sec is not none %} · {{ job.duration_sec }}s{% endif %}{% elif job.started_at %}开始于 {{ job.started_at }}{% endif %}
+        </span>
+      </div>
+      <details style="margin-top:6px;" {% if job.status == 'running' or job.status == 'error' %}open{% endif %}>
+        <summary class="muted" style="cursor:pointer;">运行日志</summary>
+        <pre id="job-logs" style="margin:6px 0 0; padding:10px 12px; background:#342F2B; color:#F9EFE8; border-radius:8px; font-size:11.5px; max-height:170px; overflow:auto; white-space:pre-wrap;">{% if job.logs %}{{ job.logs | join('\n') }}{% else %}暂无日志{% endif %}</pre>
+      </details>
+    </div>
+  </div>
+
+  <!-- Compact Automation & Status Strip -->
+  <div class="card" style="padding:13px 18px;">
+    <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; font-size:13px;">
+      <div>
+        <span class="muted">自动运行：</span>
+        <strong>交易日 {{ '%02d:%02d' % (integration.scheduler_hour, integration.scheduler_minute) }}</strong>
+        <span class="muted">（今日{% if integration.is_today_trading_day %}开市{% else %}休市{% endif %} · {{ integration.scheduler_pool_mode }}）</span>
+      </div>
+      <div>
+        <span class="muted">季报 AI：</span>
+        <span class="badge {% if integration.llm_configured %}badge-green{% else %}badge-stone{% endif %}">{% if integration.llm_configured %}已配置{% else %}未配置{% endif %}</span>
+      </div>
+      <div style="display:flex; align-items:center; gap:6px;">
+        <span class="muted">消息推送：</span>
+        <span class="badge {% if integration.webhook_configured %}badge-green{% else %}badge-stone{% endif %}">{% if integration.webhook_configured %}已配置{% else %}未配置{% endif %}</span>
+        <button class="btn" onclick="testWebhook()">测试</button>
+      </div>
+      <div class="muted">库占用：{{ '%.1f' % (health.duckdb_size_mb + health.sqlite_size_mb) }} MB</div>
+    </div>
+  </div>
+
+  <!-- Scoring Weight Strategy Table -->
+  <div class="card">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; flex-wrap:wrap; gap:8px;">
+      <strong style="font-size:15.5px;">评分权重方案</strong>
+      <span class="muted">
+        <span class="tip" tabindex="0" data-tip="每项权重限制在 20%–50% 之间，防止过度拟合历史数据。切换后需重新更新推荐才会按新权重重排。">单项权重范围 20%–50%</span>
+      </span>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>方案</th>
+            <th class="num">独立赚钱</th>
+            <th class="num">跑赢同类</th>
+            <th class="num">抗跌修复</th>
+            <th class="num">
+              <span class="tip" tabindex="0" data-tip="过拟合风险概率（PBO，越低越可靠） / 碰运气概率（SPA p-value，越小越可能真有效）。未做离线检验显示 -。">检验指标</span>
+            </th>
+            <th>说明</th>
+            <th style="width:110px;">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for v in versions %}
+          <tr>
+            <td><strong>{{ v.version_id }}</strong></td>
+            <td class="num mono">{{ '%.0f' % (v.w_fit_etf * 100) }}%</td>
+            <td class="num mono">{{ '%.0f' % (v.w_peer_resid * 100) }}%</td>
+            <td class="num mono">{{ '%.0f' % (v.w_inv_dda * 100) }}%</td>
+            <td class="num muted">{{ v.pbo_score if v.pbo_score is not none else '-' }} / {{ v.spa_pvalue if v.spa_pvalue is not none else '-' }}</td>
+            <td class="muted">{{ v.notes or '-' }}</td>
+            <td>
+              {% if v.is_active %}
+                <span class="badge badge-teal">使用中</span>
+              {% else %}
+                <button class="btn btn-primary" data-version-id="{{ v.version_id }}" onclick="activateVer(this.dataset.versionId)">启用</button>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <details style="margin-top:12px;">
+      <summary class="muted" style="cursor:pointer; color:var(--primary); font-weight:600;">+ 新建自定义权重方案</summary>
+      <form onsubmit="createVersion(event)" style="margin-top:10px; display:flex; flex-wrap:wrap; gap:8px; align-items:end;">
+        <div>
+          <label class="muted" style="display:block;">名称</label>
+          <input type="text" id="ev-id" placeholder="steady-v1" required style="width:120px;" />
+        </div>
+        <div>
+          <label class="muted" style="display:block;">独立赚钱</label>
+          <input type="number" id="ev-fit" step="0.01" min="0.20" max="0.50" value="0.30" required style="width:80px;" />
+        </div>
+        <div>
+          <label class="muted" style="display:block;">跑赢同类</label>
+          <input type="number" id="ev-peer" step="0.01" min="0.20" max="0.50" value="0.25" required style="width:80px;" />
+        </div>
+        <div>
+          <label class="muted" style="display:block;">抗跌修复</label>
+          <input type="number" id="ev-dd" step="0.01" min="0.20" max="0.50" value="0.45" required style="width:80px;" />
+        </div>
+        <div>
+          <label class="muted" style="display:block;">备注</label>
+          <input type="text" id="ev-notes" value="偏好抗跌" style="width:130px;" />
+        </div>
+        <label class="muted" style="padding-bottom:6px;"><input type="checkbox" id="ev-act" checked /> 立即启用</label>
+        <button class="btn btn-primary" type="submit">保存</button>
+      </form>
+    </details>
+  </div>
+
+  <!-- AI / Rule-Based Post-Mortem Review Section -->
+  <div id="review-panel" class="card">
+    <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:10px;">
+      <div>
+        <strong style="font-size:15.5px;">AI 复盘与推荐逻辑体检</strong>
+        <span class="muted" style="margin-left:8px;">只给证据与修改建议，绝不自动改代码或参数，由你决定是否采纳</span>
+      </div>
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <select id="rev-days">
+          <option value="30">复盘近 30 天</option>
+          <option value="90" selected>复盘近 90 天</option>
+          <option value="180">复盘近 180 天</option>
+          <option value="0">复盘全部历史</option>
+        </select>
+        <button class="btn btn-primary" id="btn-run-review" onclick="runProjectReview()">生成复盘报告</button>
+      </div>
+    </div>
+
+    {% set latest_rev = reviews[0] if reviews else None %}
+    <div id="review-detail-box">
+      {% if latest_rev %}
+        {% set v_map = {
+          'HEALTHY': ('badge-green', '逻辑运行健康'),
+          'WATCH': ('badge-yellow', '建议持续观察'),
+          'NEEDS_ATTENTION': ('badge-red', '需要重点调整'),
+          'INSUFFICIENT_DATA': ('badge-stone', '样本不足 · 暂不建议调参')
+        } %}
+        {% set d_map = {
+          'PENDING': ('badge-stone', '待你决定'),
+          'ACCEPTED': ('badge-green', '已采纳待办'),
+          'DEFERRED': ('badge-yellow', '暂缓处理'),
+          'REJECTED': ('badge-red', '已忽略')
+        } %}
+        {% set v_info = v_map.get(latest_rev.overall_verdict, ('badge-stone', latest_rev.overall_verdict)) %}
+        {% set d_info = d_map.get(latest_rev.user_decision, ('badge-stone', latest_rev.user_decision)) %}
+        <div class="card-soft">
+          <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
+            <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap;">
+              <span class="badge {{ v_info[0] }}">{{ v_info[1] }}</span>
+              <span class="badge badge-amber">{% if latest_rev.used_llm %}AI 分析 ({{ latest_rev.model_name }}){% else %}规则引擎诊断{% endif %}</span>
+              <span class="badge {{ d_info[0] }}" id="rev-decision-badge">{{ d_info[1] }}</span>
+            </div>
+            <span class="muted">{{ latest_rev.review_id }} · {{ latest_rev.created_at[:10] }} · 样本 {{ latest_rev.sample_days }} 天</span>
+          </div>
+
+          <p class="subtle" style="margin:6px 0 8px;">{{ latest_rev.summary }}</p>
+          {% if latest_rev.report.sample_warning %}
+            <div style="font-size:12.5px; color:#904D00; background:#FFF2DC; border:1px solid #F3D1A0; padding:7px 10px; border-radius:7px; margin-bottom:8px;">
+              {{ latest_rev.report.sample_warning }}
+            </div>
+          {% endif %}
+
+          {% if latest_rev.report.strengths or latest_rev.report.weaknesses %}
+          <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(240px, 1fr)); gap:10px; margin-bottom:10px;">
+            {% if latest_rev.report.strengths %}
+            <div>
+              <div class="muted" style="font-weight:700; margin-bottom:4px; color:var(--teal);">做得好的地方</div>
+              <ul style="margin:0; padding-left:18px; font-size:12.5px; color:var(--text-secondary);">
+                {% for s in latest_rev.report.strengths %}<li>{{ s }}</li>{% endfor %}
+              </ul>
+            </div>
+            {% endif %}
+            {% if latest_rev.report.weaknesses %}
+            <div>
+              <div class="muted" style="font-weight:700; margin-bottom:4px; color:var(--gain);">潜在问题</div>
+              <ul style="margin:0; padding-left:18px; font-size:12.5px; color:var(--text-secondary);">
+                {% for w in latest_rev.report.weaknesses %}<li>{{ w }}</li>{% endfor %}
+              </ul>
+            </div>
+            {% endif %}
+          </div>
+          {% endif %}
+
+          {% if latest_rev.report.suggestions %}
+            <div class="muted" style="font-weight:700; margin-bottom:6px;">修改建议（由你决定是否执行）</div>
+            <div style="display:flex; flex-direction:column; gap:8px;">
+              {% for sg in latest_rev.report.suggestions %}
+              <div style="background:#fff; border:1px solid var(--border-soft); border-radius:9px; padding:10px 12px;">
+                <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap; margin-bottom:4px;">
+                  <span class="badge {% if sg.priority == 'HIGH' %}badge-red{% elif sg.priority == 'MEDIUM' %}badge-yellow{% else %}badge-stone{% endif %}">{{ sg.priority }}</span>
+                  <strong style="font-size:13.5px;">{{ sg.title }}</strong>
+                  <span class="muted mono">{{ sg.evidence_ref }}</span>
+                </div>
+                <div class="subtle" style="font-size:12.5px;">{{ sg.rationale }}</div>
+                <div style="font-size:12.5px; margin-top:4px;"><strong>建议做法：</strong>{{ sg.proposed_action }}</div>
+                <div class="muted" style="font-size:11.5px; margin-top:2px;">风险提示：{{ sg.risk_note }}</div>
+              </div>
+              {% endfor %}
+            </div>
+          {% endif %}
+
+          <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-top:12px; padding-top:10px; border-top:1px solid var(--border-soft);">
+            <input type="text" id="rev-note" value="{{ latest_rev.user_note or '' }}" placeholder="可选：记录你的判断或待办备注" style="flex:1; min-width:200px;" />
+            <button class="btn btn-primary" onclick="decideReview('{{ latest_rev.review_id }}', 'ACCEPTED')">采纳待办</button>
+            <button class="btn" onclick="decideReview('{{ latest_rev.review_id }}', 'DEFERRED')">暂缓</button>
+            <button class="btn" onclick="decideReview('{{ latest_rev.review_id }}', 'REJECTED')">忽略</button>
+          </div>
+        </div>
+      {% else %}
+        <div class="card-soft muted" style="text-align:center; padding:22px;">
+          尚未生成过复盘报告。点击右上角「生成复盘报告」即可对当前真实运行数据做体检。
+        </div>
+      {% endif %}
+    </div>
+
+    {% if reviews | length > 1 %}
+    <details style="margin-top:10px;">
+      <summary class="muted" style="cursor:pointer;">历史复盘记录（{{ reviews | length }} 份）</summary>
+      <div class="table-wrap" style="margin-top:6px;">
+        <table>
+          <thead><tr><th>编号</th><th>日期</th><th>结论</th><th>来源</th><th>你的决定</th><th>备注</th></tr></thead>
+          <tbody>
+            {% for r in reviews %}
+            <tr>
+              <td class="mono">{{ r.review_id }}</td>
+              <td class="muted">{{ r.created_at[:10] }}</td>
+              <td>{{ r.overall_verdict }}</td>
+              <td class="muted">{% if r.used_llm %}AI{% else %}规则{% endif %}</td>
+              <td>{{ r.user_decision }}</td>
+              <td class="muted">{{ r.user_note or '-' }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </details>
+    {% endif %}
+  </div>
+
+  <script>
+    function setButtonsDisabled(disabled) {
+      document.getElementById("btn-sync-quick").disabled = disabled;
+      document.getElementById("btn-sync-full").disabled = disabled;
+    }
+
+    function renderJobState(s) {
+      const badge = document.getElementById("job-badge");
+      const map = { idle: ["badge-stone", "待命"], running: ["badge-amber", "运行中"], success: ["badge-green", "成功"], error: ["badge-red", "失败"] };
+      const [cls, text] = map[s.status] || map.idle;
+      badge.className = "badge " + cls;
+      badge.textContent = text;
+      document.getElementById("job-msg").textContent = s.message || "";
+      document.getElementById("job-time").textContent = s.finished_at
+        ? `${s.finished_at}` + (s.duration_sec != null ? ` · ${s.duration_sec}s` : "")
+        : (s.started_at ? `开始于 ${s.started_at}` : "");
+      if (s.logs && s.logs.length > 0) {
+        const el = document.getElementById("job-logs");
+        el.textContent = s.logs.join("\n");
+        el.scrollTop = el.scrollHeight;
+      }
+      setButtonsDisabled(s.status === "running");
+    }
+
+    async function pollJob() {
+      const resp = await fetch("/api/v1/system/job-status");
+      if (!resp.ok) return;
+      const s = await resp.json();
+      renderJobState(s);
+      if (s.status === "running") {
+        setTimeout(pollJob, 1500);
+      } else if (s.status === "success") {
+        showToast("更新完成，正在刷新…");
+        setTimeout(() => location.reload(), 900);
+      } else if (s.status === "error") {
+        showToast("更新失败，请查看日志", "err");
+      }
+    }
+
+    async function triggerSync(mode) {
+      const force = document.getElementById("sync-force").checked;
+      setButtonsDisabled(true);
+      const resp = await fetch("/api/v1/system/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode, force })
+      });
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        showToast(err.detail || "启动失败", "err");
+        setButtonsDisabled(false);
+        return;
+      }
+      renderJobState(await resp.json());
+      showToast(mode === "full" ? "已开始全量更新" : "已开始快速更新");
+      pollJob();
+    }
+
+    async function logoutAdmin() {
+      await fetch("/api/v1/auth/logout", { method: "POST" });
+      location.reload();
+    }
+
+    async function testWebhook() {
+      const resp = await fetch("/api/v1/system/test-webhook", { method: "POST" });
+      const data = await resp.json();
+      showToast(data.message || "已检测", data.ok ? "ok" : "err");
+    }
+
+    async function activateVer(verId) {
+      const resp = await fetch(`/api/v1/evolution/activate/${encodeURIComponent(verId)}`, { method: "POST" });
+      if (resp.ok) {
+        showToast(`已启用 ${verId}`);
+        setTimeout(() => location.reload(), 350);
+      } else {
+        showToast("启用失败", "err");
+      }
+    }
+
+    async function runProjectReview() {
+      const btn = document.getElementById("btn-run-review");
+      const days = parseInt(document.getElementById("rev-days").value, 10);
+      btn.disabled = true;
+      btn.textContent = "分析中…";
+      try {
+        const resp = await fetch("/api/v1/reviews/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ lookback_days: days, use_llm: true })
+        });
+        if (resp.ok) {
+          showToast("复盘报告已生成");
+          setTimeout(() => location.reload(), 400);
+        } else {
+          const err = await resp.json().catch(() => ({}));
+          showToast(err.detail || "生成失败", "err");
+          btn.disabled = false;
+          btn.textContent = "生成复盘报告";
+        }
+      } catch (e) {
+        showToast("请求失败", "err");
+        btn.disabled = false;
+        btn.textContent = "生成复盘报告";
+      }
+    }
+
+    async function decideReview(reviewId, decision) {
+      const note = document.getElementById("rev-note").value.trim();
+      const resp = await fetch(`/api/v1/reviews/${encodeURIComponent(reviewId)}/decision`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ decision, note })
+      });
+      if (resp.ok) {
+        showToast("已保存你的决定");
+        setTimeout(() => location.reload(), 350);
+      } else {
+        showToast("保存失败", "err");
+      }
+    }
+
+    async function createVersion(ev) {
+      ev.preventDefault();
+      const body = {
+        version_id: document.getElementById("ev-id").value.trim(),
+        w_fit_etf: parseFloat(document.getElementById("ev-fit").value),
+        w_peer_resid: parseFloat(document.getElementById("ev-peer").value),
+        w_inv_dda: parseFloat(document.getElementById("ev-dd").value),
+        notes: document.getElementById("ev-notes").value.trim(),
+        activate: document.getElementById("ev-act").checked
+      };
+      const resp = await fetch("/api/v1/evolution/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+      if (resp.ok) {
+        showToast(`已保存 ${body.version_id}`);
+        setTimeout(() => location.reload(), 350);
+      } else {
+        const err = await resp.json().catch(() => ({}));
+        showToast(err.detail || "权重须在 0.20–0.50 之间", "err");
+      }
+    }
+
+    {% if job.status == 'running' %}pollJob();{% endif %}
+  </script>
+{% endblock %}

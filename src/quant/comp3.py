@@ -1,0 +1,121 @@
+"""Layer 2: Comp3 cross-sectional active fund scoring engine (Peer_Rep_Resid + fitETF_Alpha_Lasso + Inv_DD_Area)."""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+from sklearn.linear_model import Lasso
+
+
+def compute_avg_dd_area(nav_window: np.ndarray) -> float:
+    """Average underwater drawdown area over trailing window (lower is better)."""
+    if len(nav_window) == 0 or not np.all(np.isfinite(nav_window)):
+        return np.nan
+    peak = np.maximum.accumulate(nav_window)
+    dd = np.maximum(0.0, 1.0 - nav_window / np.maximum(peak, 1e-12))
+    return float(np.mean(dd))
+
+
+def compute_fit_etf_alpha_lasso(fund_r: np.ndarray, etf_mat: np.ndarray) -> float:
+    """Sparse non-negative LASSO (<=4 ETFs) + OLS refit annualized intercept alpha."""
+    if len(fund_r) < 60 or etf_mat.shape[1] == 0:
+        return 0.0
+    model = Lasso(alpha=2.5e-5, positive=True, max_iter=500)
+    model.fit(etf_mat, fund_r)
+    coef = model.coef_
+    top_idx = np.argsort(coef)[::-1]
+    sel = [int(i) for i in top_idx[:4] if coef[i] > 0.03]
+    if not sel:
+        corrs = np.abs(np.corrcoef(etf_mat.T, fund_r)[:-1, -1])
+        corrs = np.nan_to_num(corrs, nan=0.0)
+        sel = [int(np.argmax(corrs))]
+    X = np.column_stack([np.ones(len(fund_r)), etf_mat[:, sel]])
+    beta, _, _, _ = np.linalg.lstsq(X, fund_r, rcond=None)
+    return float(beta[0] * 242.0)
+
+
+def clipped_zscore(series: pd.Series, clip: float = 3.0) -> pd.Series:
+    vals = series.astype(float)
+    m = vals.mean(skipna=True)
+    s = vals.std(skipna=True, ddof=0)
+    if not np.isfinite(s) or s < 1e-12:
+        return pd.Series(0.0, index=series.index)
+    return ((vals - m) / s).clip(-clip, clip).fillna(0.0)
+
+
+def compute_comp3_cross_section(
+    nav_df: pd.DataFrame,
+    etf_ret_df: pd.DataFrame,
+    sector_ret_df: pd.DataFrame,
+    eligible_codes: list[str],
+    weights: tuple[float, float, float] = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
+    window: int = 242,
+) -> pd.DataFrame:
+    """
+    Compute causal Comp3 cross-section at the latest date T of `nav_df`.
+    Returns DataFrame indexed by `fund_code` with raw factors, Z-scores, comp3_score, rank_pct, and primary_sector.
+    """
+    codes = [c for c in eligible_codes if c in nav_df.columns]
+    if len(codes) < 5 or len(nav_df) < window:
+        return pd.DataFrame()
+
+    nav_w = nav_df[codes].iloc[-window:].ffill().bfill()
+    ret_w = nav_w.pct_change().fillna(0.0)
+    W = ret_w.values  # (window, N)
+    N = len(codes)
+
+    # Align ETF replication basis
+    etf_aligned = etf_ret_df.reindex(nav_w.index).fillna(0.0).values
+    sec_aligned = sector_ret_df.reindex(nav_w.index).fillna(0.0)
+
+    # Pairwise correlation matrix for Top-5 Peer Replication Residual
+    corr = np.corrcoef(W.T)
+    corr = np.nan_to_num(corr, nan=0.0)
+    np.fill_diagonal(corr, -999.0)
+
+    # Primary sector mapping via trailing 60d max correlation
+    W60 = W[-60:]
+    S60 = sec_aligned.iloc[-60:].values
+    sec_names = list(sec_aligned.columns)
+    if S60.shape[1] > 0:
+        Wc = W60 - W60.mean(axis=0, keepdims=True)
+        Sc = S60 - S60.mean(axis=0, keepdims=True)
+        denom = np.outer(np.linalg.norm(Wc, axis=0) + 1e-12, np.linalg.norm(Sc, axis=0) + 1e-12)
+        psec_idx = np.argmax((Wc.T @ Sc) / denom, axis=1)
+        primary_sectors = [sec_names[i] for i in psec_idx]
+    else:
+        primary_sectors = ["UNKNOWN"] * N
+
+    fit_etf = np.zeros(N)
+    peer_resid = np.zeros(N)
+    inv_dda = np.zeros(N)
+    vol_242 = np.std(W, axis=0, ddof=1) * np.sqrt(242.0)
+
+    k_peers = min(5, max(1, N - 1))
+    for j in range(N):
+        fit_etf[j] = compute_fit_etf_alpha_lasso(W[:, j], etf_aligned)
+        peers = np.argsort(corr[j])[::-1][:k_peers]
+        Xp = np.column_stack([np.ones(window), W[:, peers]])
+        bp, _, _, _ = np.linalg.lstsq(Xp, W[:, j], rcond=None)
+        peer_resid[j] = float(bp[0] * 242.0)
+        inv_dda[j] = -compute_avg_dd_area(nav_w.values[:, j])
+
+    df = pd.DataFrame(
+        {
+            "vol_242": vol_242,
+            "fit_etf_alpha": fit_etf,
+            "peer_rep_resid": peer_resid,
+            "inv_dd_area": inv_dda,
+            "primary_sector": primary_sectors,
+        },
+        index=pd.Index(codes, name="fund_code"),
+    )
+    df["z_fit_etf"] = clipped_zscore(df["fit_etf_alpha"])
+    df["z_peer_resid"] = clipped_zscore(df["peer_rep_resid"])
+    df["z_inv_dda"] = clipped_zscore(df["inv_dd_area"])
+
+    w1, w2, w3 = weights
+    w_sum = w1 + w2 + w3
+    w1, w2, w3 = w1 / w_sum, w2 / w_sum, w3 / w_sum
+    df["comp3_score"] = w1 * df["z_fit_etf"] + w2 * df["z_peer_resid"] + w3 * df["z_inv_dda"]
+    df["rank_pct"] = df["comp3_score"].rank(ascending=False, pct=True)
+    return df.sort_values("comp3_score", ascending=False)

@@ -1,0 +1,446 @@
+"""Daily End-to-End Recommendation & Turning-Point Alert Pipeline (v2.0)."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+import pandas as pd
+
+from src.config import BENCHMARK_CODE, BOND_PROXY_CODE, DUCKDB_PATH, SECTOR_CODES, SQLITE_PATH
+from src.db.duckdb_client import get_duckdb_connection, init_duckdb
+from src.db.sqlite_client import get_active_evolution_version, get_sqlite_connection, init_sqlite
+from src.llm.report_auditor import load_latest_llm_audits
+from src.quant.comp3 import compute_comp3_cross_section
+from src.quant.crowding import compute_sector_crowding
+from src.quant.thermometer import compute_market_thermometer
+from src.quant.universe import filter_high_equity_by_causal_vol, is_clean_active_equity_name
+from src.quant.veto_and_alerts import (
+    build_active_event_maps,
+    evaluate_tracked_fund_alerts,
+    select_top3_with_vetos,
+)
+
+
+def run_daily_engine(
+    duckdb_path: Path | str = DUCKDB_PATH,
+    sqlite_path: Path | str = SQLITE_PATH,
+    events_df: pd.DataFrame | None = None,
+    event_fetcher: Callable[[list[str]], pd.DataFrame] | None = None,
+    extra_etf_ret_df: pd.DataFrame | None = None,
+    top_k: int = 3,
+    skip_if_already_generated: bool = False,
+) -> dict[str, Any]:
+    """
+    Execute the complete v2.0 daily recommendation & tracked-fund turning-point alert pipeline:
+    1. Load real NAV & sector index history from DuckDB + metadata from SQLite
+    2. Filter strict active equity universe + causal 242d vol >= 12%
+    3. Compute S7 Market Thermometer + Guoxin 4-indicator sector crowding
+    4. Compute Comp3 cross-section using active Layer 4 weights
+    5. Apply 4 hard vetos + LLM quarterly audit -> persist Top-3 recommendations & veto logs
+    6. Update tracked_funds watchlist & emit turning-point / redemption alerts
+    """
+    init_duckdb(duckdb_path)
+    init_sqlite(sqlite_path)
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    dcon = get_duckdb_connection(duckdb_path, read_only=False)
+    try:
+        nav_raw = dcon.execute(
+            "SELECT fund_code, trade_date, adj_nav FROM fund_nav_daily ORDER BY fund_code, trade_date"
+        ).df()
+        idx_raw = dcon.execute(
+            "SELECT index_code, trade_date, close, pct_change, volume, amount, turnover_rate "
+            "FROM index_daily ORDER BY index_code, trade_date"
+        ).df()
+    finally:
+        dcon.close()
+
+    if nav_raw.empty or idx_raw.empty:
+        raise RuntimeError("DuckDB has no real NAV or index data. Run data sync before daily_run.")
+
+    nav_raw["trade_date"] = pd.to_datetime(nav_raw["trade_date"]).dt.date
+    idx_raw["trade_date"] = pd.to_datetime(idx_raw["trade_date"]).dt.date
+
+    scon = get_sqlite_connection(sqlite_path)
+    try:
+        meta_rows = scon.execute("SELECT fund_code, fund_name, fund_type FROM fund_meta").fetchall()
+    finally:
+        scon.close()
+
+    fund_names: dict[str, str] = {}
+    clean_meta_codes: set[str] = set()
+    for r in meta_rows:
+        fc = str(r["fund_code"])
+        fn = str(r["fund_name"] or fc)
+        ft = r["fund_type"]
+        fund_names[fc] = fn
+        if is_clean_active_equity_name(fn, ft):
+            clean_meta_codes.add(fc)
+
+    if clean_meta_codes:
+        nav_raw = nav_raw[nav_raw["fund_code"].isin(clean_meta_codes)]
+
+    f_nav = nav_raw.pivot(index="trade_date", columns="fund_code", values="adj_nav").sort_index().ffill()
+    valid_cols = [c for c in f_nav.columns if f_nav[c].notna().mean() >= 0.85]
+    f_nav = f_nav[valid_cols].bfill()
+
+    eq_sectors = [sc for sc in SECTOR_CODES if sc != BOND_PROXY_CODE]
+    sec_df = idx_raw[idx_raw["index_code"].isin(eq_sectors)]
+    sec_close = sec_df.pivot(index="trade_date", columns="index_code", values="close").sort_index().ffill()
+    sec_ret = sec_df.pivot(index="trade_date", columns="index_code", values="pct_change").sort_index().fillna(0.0)
+    bm_df = idx_raw[idx_raw["index_code"] == BENCHMARK_CODE].set_index("trade_date").sort_index()
+
+    dates = f_nav.index.intersection(sec_close.index).intersection(bm_df.index).sort_values()
+    if len(dates) < 242:
+        raise RuntimeError(f"Insufficient aligned trading days ({len(dates)} < 242).")
+
+    f_nav = f_nav.loc[dates]
+    f_ret = f_nav.pct_change().fillna(0.0)
+    sec_close = sec_close.loc[dates]
+    sec_ret = sec_ret.loc[dates]
+    bm_df = bm_df.loc[dates]
+    latest_date = dates[-1]
+    latest_date_str = str(latest_date)
+
+    # Layer 0: Causal 242d vol >= 12% pseudo-bond filter
+    elig_mask, vol_242 = filter_high_equity_by_causal_vol(f_ret, min_ann_vol=0.12, window=242, min_periods=120)
+    eligible_codes = [c for c in elig_mask.index if bool(elig_mask[c])]
+
+    # Guoxin 4-indicator sector crowding on latest date
+    overheated_sectors: set[str] = set()
+    for sc in sec_close.columns:
+        sub = idx_raw[idx_raw["index_code"] == sc].set_index("trade_date").reindex(dates).ffill().reset_index()
+        sub = sub.rename(columns={"index": "trade_date"})
+        cdf = compute_sector_crowding(sub, pctile_window=242)
+        if not cdf.empty and bool(cdf["is_overheated"].iloc[-1]):
+            overheated_sectors.add(sc)
+
+    # Layer 1: S7 Market Thermometer (display only)
+    thermometer = compute_market_thermometer(sec_close, bm_df, overheated_sectors=list(overheated_sectors))
+
+    # Layer 2: Comp3 cross-section using active Layer 4 weights
+    evo = get_active_evolution_version(sqlite_path)
+    weights = (float(evo["w_fit_etf"]), float(evo["w_peer_resid"]), float(evo["w_inv_dda"]))
+    etf_basis = (
+        pd.concat([sec_ret, extra_etf_ret_df.reindex(dates).fillna(0.0)], axis=1)
+        if extra_etf_ret_df is not None and not extra_etf_ret_df.empty
+        else sec_ret
+    )
+    comp3_df = compute_comp3_cross_section(
+        nav_df=f_nav,
+        etf_ret_df=etf_basis,
+        sector_ret_df=sec_ret,
+        eligible_codes=eligible_codes,
+        weights=weights,
+        window=242,
+    )
+
+    # Persist Comp3 snapshot to DuckDB
+    if not comp3_df.empty:
+        save_df = comp3_df.reset_index().copy()
+        save_df.insert(0, "trade_date", latest_date)
+        dcon = get_duckdb_connection(duckdb_path, read_only=False)
+        try:
+            dcon.execute("DELETE FROM comp3_scores_daily WHERE trade_date = ?", [latest_date])
+            dcon.register("tmp_comp3", save_df)
+            dcon.execute(
+                """
+                INSERT INTO comp3_scores_daily
+                (trade_date, fund_code, vol_242, fit_etf_alpha, peer_rep_resid, inv_dd_area,
+                 z_fit_etf, z_peer_resid, z_inv_dda, comp3_score, rank_pct, primary_sector)
+                SELECT trade_date, fund_code, vol_242, fit_etf_alpha, peer_rep_resid, inv_dd_area,
+                       z_fit_etf, z_peer_resid, z_inv_dda, comp3_score, rank_pct, primary_sector
+                FROM tmp_comp3
+                """
+            )
+        finally:
+            dcon.close()
+
+    # Layer 3: Hard Vetos + LLM Quarterly Audits
+    if skip_if_already_generated:
+        scon = get_sqlite_connection(sqlite_path)
+        try:
+            exists = scon.execute(
+                "SELECT COUNT(*) AS c FROM daily_recommendations WHERE trade_date = ?",
+                (latest_date_str,),
+            ).fetchone()["c"]
+        finally:
+            scon.close()
+        if exists > 0:
+            return {
+                "skipped": True,
+                "reason": f"Recommendations already generated for {latest_date_str}",
+                "trade_date": latest_date_str,
+                "eligible_count": len(eligible_codes),
+                "thermometer": thermometer,
+                "recommendations": [],
+                "veto_count": 0,
+                "alert_count": 0,
+                "evolution_version": evo["version_id"],
+            }
+
+    if events_df is None and event_fetcher is not None and not comp3_df.empty:
+        skip_n = max(1, int(0.05 * len(comp3_df))) if len(comp3_df) >= 10 else 0
+        cand_codes = comp3_df.index[: max(60, skip_n + 80)].astype(str).tolist()
+        scon = get_sqlite_connection(sqlite_path)
+        try:
+            active_codes = [
+                str(r["fund_code"])
+                for r in scon.execute("SELECT fund_code FROM tracked_funds WHERE status = 'ACTIVE'").fetchall()
+            ]
+        finally:
+            scon.close()
+        target_codes = sorted(set(cand_codes) | set(active_codes))
+        events_df = event_fetcher(target_codes)
+
+    cap_map, self_map = build_active_event_maps(events_df, latest_date)
+    llm_veto_map, llm_audit_map = load_latest_llm_audits(sqlite_path)
+    recs, veto_logs = select_top3_with_vetos(
+        comp3_df=comp3_df,
+        fund_names=fund_names,
+        cap_limit_map=cap_map,
+        self_buy_map=self_map,
+        overheated_sectors=overheated_sectors,
+        llm_veto_map=llm_veto_map,
+        top_k=top_k,
+    )
+
+    # Persist to SQLite: thermometer, recommendations, vetos, tracked_funds, turning_point_alerts
+    scon = get_sqlite_connection(sqlite_path)
+    all_alerts: list[dict[str, Any]] = []
+    try:
+        # Reset & update eligibility & vol in fund_meta
+        scon.execute("UPDATE fund_meta SET is_eligible = 0")
+        for fc in f_nav.columns:
+            v = float(vol_242.get(fc, np.nan))
+            el = 1 if fc in eligible_codes else 0
+            scon.execute(
+                """
+                INSERT INTO fund_meta (fund_code, fund_name, is_eligible, latest_vol_242, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(fund_code) DO UPDATE SET
+                    is_eligible=excluded.is_eligible,
+                    latest_vol_242=excluded.latest_vol_242,
+                    updated_at=excluded.updated_at
+                """,
+                (fc, fund_names.get(fc, fc), el, None if not np.isfinite(v) else round(v, 4), now_iso),
+            )
+
+        # Save market thermometer
+        scon.execute(
+            """
+            INSERT INTO market_thermometer
+            (trade_date, regime, breadth_60, csi300_ret, csi300_vol_ratio, overheated_sectors_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(trade_date) DO UPDATE SET
+                regime=excluded.regime,
+                breadth_60=excluded.breadth_60,
+                csi300_ret=excluded.csi300_ret,
+                csi300_vol_ratio=excluded.csi300_vol_ratio,
+                overheated_sectors_json=excluded.overheated_sectors_json
+            """,
+            (
+                latest_date_str,
+                thermometer.regime,
+                thermometer.breadth_60,
+                thermometer.csi300_ret,
+                thermometer.csi300_vol_ratio,
+                json.dumps(thermometer.overheated_sectors, ensure_ascii=False),
+                now_iso,
+            ),
+        )
+
+        # Compute consecutive days from previous trade date
+        prev_row = scon.execute(
+            "SELECT MAX(trade_date) AS dt FROM daily_recommendations WHERE trade_date < ?",
+            (latest_date_str,),
+        ).fetchone()
+        prev_consec: dict[str, int] = {}
+        if prev_row and prev_row["dt"]:
+            for pr in scon.execute(
+                "SELECT fund_code, consecutive_days FROM daily_recommendations WHERE trade_date = ?",
+                (prev_row["dt"],),
+            ).fetchall():
+                prev_consec[pr["fund_code"]] = int(pr["consecutive_days"])
+
+        scon.execute("DELETE FROM daily_recommendations WHERE trade_date = ?", (latest_date_str,))
+        for rec in recs:
+            fc = rec["fund_code"]
+            consec = prev_consec.get(fc, 0) + 1
+            rec["consecutive_days"] = consec
+            llm_sum = llm_audit_map.get(fc, {}).get("summary_zh")
+            scon.execute(
+                """
+                INSERT INTO daily_recommendations (
+                    trade_date, rank, role, fund_code, fund_name, comp3_score,
+                    z_fit_etf, z_peer_resid, z_inv_dda, consecutive_days,
+                    primary_sector, llm_summary, evolution_version, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    latest_date_str,
+                    rec["rank"],
+                    rec["role"],
+                    fc,
+                    rec["fund_name"],
+                    rec["comp3_score"],
+                    rec["z_fit_etf"],
+                    rec["z_peer_resid"],
+                    rec["z_inv_dda"],
+                    consec,
+                    rec["primary_sector"],
+                    llm_sum,
+                    evo["version_id"],
+                    now_iso,
+                ),
+            )
+            # Auto-enroll into tracked_funds watchlist
+            cur_nav = float(f_nav[fc].iloc[-1])
+            existing_tf = scon.execute("SELECT * FROM tracked_funds WHERE fund_code = ?", (fc,)).fetchone()
+            if existing_tf is None:
+                scon.execute(
+                    """
+                    INSERT INTO tracked_funds (
+                        fund_code, fund_name, first_rec_date, last_rec_date, rec_count,
+                        first_rec_nav, latest_nav, cum_return_since_rec, excess_vs_csi300,
+                        latest_rank_pct, alert_level, status, updated_at
+                    ) VALUES (?, ?, ?, ?, 1, ?, ?, 0.0, 0.0, ?, 'GREEN', 'ACTIVE', ?)
+                    """,
+                    (
+                        fc,
+                        rec["fund_name"],
+                        latest_date_str,
+                        latest_date_str,
+                        cur_nav,
+                        cur_nav,
+                        float(comp3_df.loc[fc, "rank_pct"]),
+                        now_iso,
+                    ),
+                )
+            else:
+                new_cnt = int(existing_tf["rec_count"]) + (1 if existing_tf["last_rec_date"] != latest_date_str else 0)
+                scon.execute(
+                    """
+                    UPDATE tracked_funds
+                    SET last_rec_date = ?, rec_count = ?, status = 'ACTIVE', updated_at = ?
+                    WHERE fund_code = ?
+                    """,
+                    (latest_date_str, new_cnt, now_iso, fc),
+                )
+
+        # Persist veto audit logs
+        scon.execute("DELETE FROM veto_audit_log WHERE trade_date = ?", (latest_date_str,))
+        for vl in veto_logs:
+            scon.execute(
+                """
+                INSERT INTO veto_audit_log
+                (trade_date, fund_code, fund_name, comp3_score, veto_reason, detail, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    latest_date_str,
+                    vl["fund_code"],
+                    vl["fund_name"],
+                    vl["comp3_score"],
+                    vl["veto_reason"],
+                    vl["detail"],
+                    now_iso,
+                ),
+            )
+
+        # Refresh ALL ACTIVE tracked funds & emit turning-point / redemption alerts
+        scon.execute("DELETE FROM turning_point_alerts WHERE trade_date = ?", (latest_date_str,))
+        active_tracked = scon.execute("SELECT * FROM tracked_funds WHERE status = 'ACTIVE'").fetchall()
+        bm_close = bm_df["close"].astype(float)
+
+        for tr in active_tracked:
+            tr_d = dict(tr)
+            fc = tr_d["fund_code"]
+            first_dt = pd.to_datetime(tr_d["first_rec_date"]).date()
+            cur_nav = float(f_nav[fc].iloc[-1]) if fc in f_nav.columns else tr_d.get("latest_nav")
+            first_nav = tr_d.get("first_rec_nav") or cur_nav
+            cum_ret = (cur_nav / first_nav - 1.0) if (cur_nav and first_nav and first_nav > 0) else 0.0
+
+            # CSI 300 return over same window
+            bm_idx = bm_close.index.searchsorted(first_dt, side="left")
+            bm_base = float(bm_close.iloc[min(bm_idx, len(bm_close) - 1)])
+            bm_ret_since = float(bm_close.iloc[-1] / bm_base - 1.0) if bm_base > 0 else 0.0
+            excess_bm = cum_ret - bm_ret_since
+
+            c3_row = comp3_df.loc[fc].to_dict() if (not comp3_df.empty and fc in comp3_df.index) else None
+            rank_pct = float(c3_row["rank_pct"]) if c3_row else tr_d.get("latest_rank_pct")
+
+            level, fund_alerts = evaluate_tracked_fund_alerts(
+                tracked_row=tr_d,
+                trade_date=latest_date,
+                comp3_row=c3_row,
+                thermometer=thermometer,
+                cap_limit_map=cap_map,
+                self_buy_map=self_map,
+                overheated_sectors=overheated_sectors,
+                llm_veto_map=llm_veto_map,
+            )
+            scon.execute(
+                """
+                UPDATE tracked_funds
+                SET latest_nav = ?, cum_return_since_rec = ?, excess_vs_csi300 = ?,
+                    latest_rank_pct = ?, alert_level = ?, updated_at = ?
+                WHERE fund_code = ?
+                """,
+                (
+                    cur_nav,
+                    round(cum_ret, 5),
+                    round(excess_bm, 5),
+                    None if rank_pct is None else round(rank_pct, 4),
+                    level,
+                    now_iso,
+                    fc,
+                ),
+            )
+            for al in fund_alerts:
+                all_alerts.append(al)
+                scon.execute(
+                    """
+                    INSERT OR REPLACE INTO turning_point_alerts (
+                        trade_date, fund_code, fund_name, alert_code, severity,
+                        title, detail, days_since_first_rec, fee_tier_hint, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        al["trade_date"],
+                        al["fund_code"],
+                        al["fund_name"],
+                        al["alert_code"],
+                        al["severity"],
+                        al["title"],
+                        al["detail"],
+                        al["days_since_first_rec"],
+                        al["fee_tier_hint"],
+                        now_iso,
+                    ),
+                )
+
+        scon.commit()
+    finally:
+        scon.close()
+
+    return {
+        "trade_date": latest_date_str,
+        "eligible_count": len(eligible_codes),
+        "thermometer": thermometer,
+        "recommendations": recs,
+        "veto_count": len(veto_logs),
+        "alert_count": len(all_alerts),
+        "evolution_version": evo["version_id"],
+    }
+
+
+if __name__ == "__main__":
+    res = run_daily_engine()
+    print(
+        f"[{res['trade_date']}] Eligible={res['eligible_count']} | Regime={res['thermometer'].regime} "
+        f"| Top-3={[r['fund_code'] for r in res['recommendations']]} | Vetos={res['veto_count']} | Alerts={res['alert_count']}"
+    )

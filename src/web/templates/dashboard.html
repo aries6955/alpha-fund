@@ -1,0 +1,351 @@
+{% extends "base.html" %}
+{% block title %}今日推荐工作台 - 基金推荐与预警助手{% endblock %}
+{% block page_title %}今日推荐工作台{% endblock %}
+{% block topbar_badge %}
+  {% if dash.thermometer %}
+    {% set rg = REGIME_LABELS.get(dash.thermometer.regime, {'title': dash.thermometer.regime, 'badge_class': 'badge-stone', 'advice': ''}) %}
+    <span class="tip" tabindex="0" data-tip="{{ rg.advice }}">
+      <span class="badge {% if dash.thermometer.regime == 'OFFENSIVE' %}badge-green{% elif dash.thermometer.regime == 'BREAKOUT_UNLOCK' %}badge-teal{% else %}badge-amber{% endif %}">{{ rg.title }}</span>
+    </span>
+  {% endif %}
+{% endblock %}
+{% block topbar_right %}
+  <span>已避雷 <strong style="color:var(--text);">{{ dash.veto_count }}</strong> 只</span>
+  <span class="sep">|</span>
+  <span>红灯预警 <strong style="color:{% if dash.red_alerts_count > 0 %}var(--gain){% else %}var(--loss){% endif %};">{{ dash.red_alerts_count }}</strong></span>
+  <span class="sep">|</span>
+  <span>数据日期</span>
+  {% if available_dates | length > 1 %}
+    <select onchange="if(this.value) location.href='/?trade_date='+this.value" style="padding:3px 7px; font-size:12px;">
+      {% for d in available_dates %}
+        <option value="{{ d }}" {% if d == dash.trade_date %}selected{% endif %}>{{ d }}</option>
+      {% endfor %}
+    </select>
+  {% else %}
+    <strong style="color:var(--text);">{{ dash.trade_date or '-' }}</strong>
+  {% endif %}
+{% endblock %}
+
+{% block content %}
+  <style>
+    .wb-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.55fr) minmax(310px, 1fr);
+      gap: 18px;
+      align-items: start;
+    }
+    .fund-card {
+      background: var(--surface);
+      border: 1px solid var(--outline-variant);
+      border-radius: var(--radius-lg);
+      padding: 18px 20px;
+      margin-bottom: 14px;
+      box-shadow: var(--shadow-sm);
+    }
+    .fund-card.primary {
+      border: 1.5px solid var(--primary);
+      box-shadow: var(--shadow-active);
+    }
+    .fund-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .fund-name-row {
+      display: flex;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .fund-name { font-size: 19px; font-weight: 700; color: var(--text); line-height: 1.3; }
+    .fund-card:not(.primary) .fund-name { font-size: 17px; }
+    .fund-code-inline {
+      font-size: 13.5px;
+      color: var(--primary);
+      background: var(--primary-soft);
+      padding: 1px 7px;
+      border-radius: 6px;
+      font-weight: 600;
+    }
+    .fund-bars-3 {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 14px;
+      margin: 14px 0 13px;
+    }
+    .fund-note {
+      background: var(--surface-low);
+      border-radius: 9px;
+      padding: 9px 13px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .metric-2x2 {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .metric-box {
+      background: var(--surface-low);
+      border-radius: 9px;
+      padding: 9px 11px;
+    }
+    .sec-row {
+      display: grid;
+      grid-template-columns: 96px 1fr 48px;
+      align-items: center;
+      gap: 8px;
+      font-size: 12.5px;
+      padding: 4px 0;
+    }
+    .sec-track {
+      height: 7px;
+      background: var(--surface-low);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .sec-fill { height: 100%; border-radius: 999px; }
+    @media (max-width: 1080px) {
+      .wb-grid { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 640px) {
+      .fund-bars-3 { grid-template-columns: 1fr; gap: 9px; }
+    }
+  </style>
+
+  <div class="wb-grid">
+    <!-- Left Column: Top-3 Fund Cards (Code inline cleanly after fund name) -->
+    <div>
+      {% if dash.recommendations %}
+        {% for rec in dash.recommendations %}
+          {% set b_etf = score_bar_meta(rec.z_fit_etf) %}
+          {% set b_peer = score_bar_meta(rec.z_peer_resid) %}
+          {% set b_dd = score_bar_meta(rec.z_inv_dda) %}
+          {% set grade = comp3_grade(rec.comp3_score) %}
+          <div class="fund-card {% if rec.role == 'PRIMARY' %}primary{% endif %}">
+            <div class="fund-head">
+              <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap;">
+                {% if rec.role == 'PRIMARY' %}
+                  <span class="badge badge-amber">★ 今日首选</span>
+                {% else %}
+                  <span class="badge badge-stone">备选 #{{ rec.rank }}</span>
+                {% endif %}
+                <span class="badge badge-stone">评级：{{ grade }}</span>
+                <span class="badge badge-stone">连续上榜 {{ rec.consecutive_days }} 天</span>
+              </div>
+              <span class="muted">主投：<strong style="color:var(--text-secondary);">{{ sector_zh(rec.primary_sector) }}</strong></span>
+            </div>
+
+            <!-- Fund Name + inline code directly after name + tiny copy button -->
+            <div class="fund-name-row">
+              <span class="fund-name">{{ rec.fund_name }}</span>
+              <span class="fund-code-inline mono">{{ rec.fund_code }}</span>
+              <button class="btn btn-xs" type="button" onclick="copyFundCode('{{ rec.fund_code }}')">复制</button>
+            </div>
+
+            <!-- 3-column horizontal capability bars (AmberFund tokens) -->
+            <div class="fund-bars-3">
+              <div>
+                <div style="display:flex; justify-content:space-between; font-size:12px; margin-bottom:5px;">
+                  <span class="tip" tabindex="0" data-tip="扣除行业和大盘涨跌后，基金经理自己选股多赚的部分（ETF 拟合纯 Alpha）。">独立赚钱</span>
+                  <strong>{{ b_etf.word }}</strong>
+                </div>
+                <div class="bar-track"><div class="bar-fill" style="width:{{ b_etf.pct }}%; background:#903F00;"></div></div>
+              </div>
+              <div>
+                <div style="display:flex; justify-content:space-between; font-size:12px; margin-bottom:5px;">
+                  <span class="tip" tabindex="0" data-tip="和走势最像的 5 只同类基金对比，长期跑赢的程度（同类复制残差）。">跑赢同类</span>
+                  <strong>{{ b_peer.word }}</strong>
+                </div>
+                <div class="bar-track"><div class="bar-fill" style="width:{{ b_peer.pct }}%; background:#FE932C;"></div></div>
+              </div>
+              <div>
+                <div style="display:flex; justify-content:space-between; font-size:12px; margin-bottom:5px;">
+                  <span class="tip" tabindex="0" data-tip="过去一年跌得深不深、回本快不快（反向平均回撤面积）。">抗跌修复</span>
+                  <strong>{{ b_dd.word }}</strong>
+                </div>
+                <div class="bar-track"><div class="bar-fill" style="width:{{ b_dd.pct }}%; background:#00625B;"></div></div>
+              </div>
+            </div>
+
+            <div class="fund-note">
+              <span class="subtle" style="flex:1; min-width:200px;">{{ build_rec_plain_reason(rec.z_fit_etf, rec.z_peer_resid, rec.z_inv_dda) }}</span>
+              <a href="/tracking" style="font-size:12.5px; font-weight:700; color:var(--primary); text-decoration:none; white-space:nowrap;">查看跟踪与走势 →</a>
+            </div>
+
+            <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px; margin-top:8px; flex-wrap:wrap;">
+              {% if rec.llm_summary %}
+              <details style="font-size:12px; color:var(--text-secondary);">
+                <summary style="cursor:pointer;">季报 AI 摘要</summary>
+                <div style="margin-top:4px;">{{ rec.llm_summary }}</div>
+                {% for q in rec.evidence_quotes %}
+                  <div class="muted" style="margin-top:3px; padding-left:8px; border-left:2px solid var(--outline-variant);">“{{ q }}”</div>
+                {% endfor %}
+              </details>
+              {% else %}
+              <span></span>
+              {% endif %}
+              <details style="font-size:11.5px; color:var(--muted);">
+                <summary style="cursor:pointer;">原始分明细</summary>
+                <div class="mono" style="margin-top:3px;">总分 {{ '%+.2f' % rec.comp3_score }}（{{ '%+.2f' % rec.z_fit_etf }} / {{ '%+.2f' % rec.z_peer_resid }} / {{ '%+.2f' % rec.z_inv_dda }}）</div>
+              </details>
+            </div>
+          </div>
+        {% endfor %}
+      {% else %}
+        <div class="card" style="text-align:center; padding:32px 16px;">
+          <div style="font-weight:700; margin-bottom:8px;">还没有推荐数据</div>
+          <a class="btn btn-primary" href="/system#sync-panel">进入控制中心生成推荐</a>
+        </div>
+      {% endif %}
+
+      {% if red_alerts %}
+      <div class="card" style="border-left:3px solid var(--gain);">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+          <strong style="color:var(--gain);">今日红灯预警（{{ red_alerts | length }}）</strong>
+          <a href="/tracking?alert_level=RED" style="font-size:12.5px; font-weight:600; color:var(--primary); text-decoration:none;">查看全部 →</a>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <tbody>
+              {% for al in red_alerts %}
+              <tr>
+                <td><strong>{{ al.fund_name }}</strong> <span class="mono muted">{{ al.fund_code }}</span></td>
+                <td><span class="badge badge-red">{{ al.title }}</span></td>
+                <td class="subtle">{{ al.detail }}</td>
+                <td class="muted" style="white-space:nowrap;">{{ al.fee_tier_hint }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+      {% endif %}
+    </div>
+
+    <!-- Right Column: Market Thermometer + 17-Sector Strength Vertical Ranking -->
+    <div>
+      {% if dash.thermometer %}
+        {% set rg = REGIME_LABELS.get(dash.thermometer.regime, {'title': dash.thermometer.regime, 'advice': ''}) %}
+        {% set up_cnt = (dash.thermometer.breadth_60 * 17) | round(0) | int %}
+        <div class="card">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+            <strong style="font-size:15px;">市场温度计</strong>
+            <span class="muted">{{ dash.trade_date }}</span>
+          </div>
+
+          <div class="card-soft" style="display:flex; align-items:center; gap:12px; padding:10px 12px;">
+            <div id="amber-gauge" style="width:118px; height:92px; flex-shrink:0;"></div>
+            <div>
+              <div class="muted">上涨行业占比</div>
+              <div style="font-size:14.5px; font-weight:700; color:var(--text); margin-top:2px;">{{ rg.title }}</div>
+              <div class="muted" style="margin-top:3px; line-height:1.4;">{{ rg.advice }}</div>
+            </div>
+          </div>
+
+          <div class="metric-2x2">
+            <div class="metric-box">
+              <div class="muted">上涨行业数</div>
+              <div style="font-size:16px; font-weight:700; margin-top:2px;">{{ up_cnt }}/17 <span style="font-size:12px; font-weight:500;">个</span></div>
+            </div>
+            <div class="metric-box">
+              <div class="muted">沪深300 当日</div>
+              <div style="font-size:16px; font-weight:700; margin-top:2px; color:{% if dash.thermometer.csi300_ret >= 0 %}var(--gain){% else %}var(--loss){% endif %};">
+                {{ '%+.2f' % (dash.thermometer.csi300_ret * 100) }}%
+              </div>
+            </div>
+            <div class="metric-box">
+              <div class="muted"><span class="tip" tabindex="0" data-tip="今日成交量除以过去 20 日均量。>1.5 明显放量，0.8–1.2 正常，<0.8 偏冷清。">成交活跃度</span></div>
+              <div style="font-size:15px; font-weight:700; margin-top:2px;">
+                {{ '%.2f' % dash.thermometer.csi300_vol_ratio }} 倍
+                <span class="muted" style="font-weight:400;">{% if dash.thermometer.csi300_vol_ratio >= 1.5 %}放量{% elif dash.thermometer.csi300_vol_ratio < 0.8 %}冷清{% else %}正常{% endif %}</span>
+              </div>
+            </div>
+            <div class="metric-box">
+              <div class="muted">过热拥挤行业</div>
+              <div style="font-size:14px; font-weight:700; margin-top:3px;">
+                {% if dash.thermometer.overheated_sectors %}
+                  <span style="color:var(--gain);">{% for sc in dash.thermometer.overheated_sectors %}{{ sector_zh(sc) }}{% if not loop.last %}、{% endif %}{% endfor %}</span>
+                {% else %}
+                  <span style="color:var(--teal);">暂无过热</span>
+                {% endif %}
+              </div>
+            </div>
+          </div>
+        </div>
+      {% endif %}
+
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+          <strong style="font-size:14.5px;">17 行业相对 60 日均线强弱榜</strong>
+          <span class="muted"><span style="color:var(--gain);">红强</span> / <span style="color:var(--loss);">绿弱</span></span>
+        </div>
+        {% if sectors %}
+          {% set max_abs = ([sectors | map(attribute='vs_ma60_pct') | map('abs') | max, 5.0] | max) %}
+          {% for s in sectors %}
+            {% set w = ([6, ((s.vs_ma60_pct | abs) / max_abs * 100) | round(0)] | max) %}
+            <div class="sec-row" title="{{ s.name }}｜相对60日均线 {{ '%+.2f' % s.vs_ma60_pct }}%｜当日 {{ '%+.2f' % s.ret_1d_pct }}%">
+              <span class="subtle" style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">{{ s.name }}</span>
+              <div class="sec-track">
+                <div class="sec-fill" style="width:{{ w }}%; background:{% if s.above_ma60 %}var(--gain){% else %}var(--loss){% endif %};"></div>
+              </div>
+              <span class="num mono" style="font-size:12px; font-weight:700; color:{% if s.above_ma60 %}var(--gain){% else %}var(--loss){% endif %};">
+                {{ '%+.1f' % s.vs_ma60_pct }}%
+              </span>
+            </div>
+          {% endfor %}
+        {% else %}
+          <div class="muted" style="padding:18px 0; text-align:center;">暂无行业行情数据</div>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+
+  <script>
+    if (typeof echarts !== "undefined") {
+      const gEl = document.getElementById("amber-gauge");
+      {% if dash.thermometer %}
+      if (gEl) {
+        const gc = echarts.init(gEl);
+        gc.setOption({
+          series: [{
+            type: "gauge",
+            startAngle: 200,
+            endAngle: -20,
+            min: 0,
+            max: 100,
+            radius: "100%",
+            center: ["50%", "64%"],
+            axisLine: {
+              lineStyle: {
+                width: 10,
+                color: [[0.30, "#00625B"], [0.40, "#FE932C"], [1, "#903F00"]]
+              }
+            },
+            pointer: { show: false },
+            progress: { show: false },
+            axisTick: { show: false },
+            splitLine: { show: false },
+            axisLabel: { show: false },
+            detail: {
+              formatter: "{value}%",
+              fontSize: 18,
+              fontWeight: 800,
+              color: "#00625B",
+              offsetCenter: [0, "0%"]
+            },
+            data: [{ value: {{ '%.1f' % (dash.thermometer.breadth_60 * 100) }} }]
+          }]
+        });
+      }
+      {% endif %}
+    }
+  </script>
+{% endblock %}
