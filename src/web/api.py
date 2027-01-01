@@ -16,7 +16,14 @@ from pydantic import BaseModel, Field
 from src.config import BENCHMARK_CODE, BOND_PROXY_CODE, DUCKDB_PATH, SECTOR_CODES, SQLITE_PATH, WEBHOOK_URL
 from src.data.calendar import is_a_share_trading_day, today_shanghai
 from src.db.duckdb_client import get_duckdb_connection
-from src.db.sqlite_client import activate_evolution_version, get_active_evolution_version, get_sqlite_connection
+from src.db.sqlite_client import (
+    activate_evolution_version,
+    get_active_evolution_version,
+    get_sqlite_connection,
+    get_sync_health,
+    list_system_logs,
+    record_system_log,
+)
 from src.evolution.ai_reviewer import (
     get_review_report,
     list_review_reports,
@@ -50,6 +57,7 @@ from src.web.schemas import (
     NavPointOut,
     RecommendationOut,
     SystemHealthOut,
+    SystemLogOut,
     ThermometerOut,
     TrackedFundDetailOut,
     TrackedFundOut,
@@ -119,6 +127,7 @@ def api_health(request: Request):
     finally:
         con.close()
     evo = get_active_evolution_version(sqlite_p)
+    sync_health = get_sync_health(sqlite_p)
     d_mb = round(duckdb_p.stat().st_size / (1024 * 1024), 2) if duckdb_p.exists() else 0.0
     s_mb = round(sqlite_p.stat().st_size / (1024 * 1024), 2) if sqlite_p.exists() else 0.0
     return SystemHealthOut(
@@ -130,6 +139,9 @@ def api_health(request: Request):
         active_evolution_version=str(evo["version_id"]),
         duckdb_size_mb=d_mb,
         sqlite_size_mb=s_mb,
+        sync_status=str(sync_health.get("status") or "unknown"),
+        sync_error_message=sync_health.get("message") if sync_health.get("status") == "error" else None,
+        sync_updated_at=sync_health.get("updated_at"),
     )
 
 
@@ -429,6 +441,16 @@ def api_evolution_activate(request: Request, version_id: str):
     updated = activate_evolution_version(version_id, db_path=sqlite_p)
     if updated is None:
         raise HTTPException(status_code=404, detail=f"Evolution version {version_id} not found")
+    record_system_log(
+        sqlite_p,
+        level="INFO",
+        category="EVOLUTION",
+        title=f"切换权重方案为 {updated['version_id']}",
+        detail=(
+            f"独立赚钱 {updated['w_fit_etf']:.0%} / 跑赢同类 {updated['w_peer_resid']:.0%} / "
+            f"抗跌修复 {updated['w_inv_dda']:.0%}"
+        ),
+    )
     return EvolutionVersionOut(
         version_id=updated["version_id"],
         w_fit_etf=float(updated["w_fit_etf"]),
@@ -574,6 +596,19 @@ def api_system_job_status(request: Request):
     return get_job_status(sqlite_p)
 
 
+@router.get("/system/logs", response_model=list[SystemLogOut])
+def api_system_logs(
+    request: Request,
+    level: str = Query(default="ALL"),
+    category: str = Query(default="ALL"),
+    limit: int = Query(default=50, ge=1, le=200),
+):
+    require_admin(request)
+    sqlite_p, _ = _paths(request)
+    rows = list_system_logs(sqlite_p, level=level, category=category, limit=limit)
+    return [SystemLogOut(**r) for r in rows]
+
+
 @router.get("/system/integration-status")
 def api_system_integration_status(request: Request):
     require_admin(request)
@@ -589,8 +624,8 @@ def api_system_integration_status(request: Request):
     return {
         "today_shanghai": today.isoformat(),
         "is_today_trading_day": is_a_share_trading_day(today, allow_network=False),
-        "scheduler_hour": int(os.getenv("DAILY_RUN_HOUR", "22")),
-        "scheduler_minute": int(os.getenv("DAILY_RUN_MINUTE", "30")),
+        "scheduler_hour": int(os.getenv("DAILY_RUN_HOUR", "8")),
+        "scheduler_minute": int(os.getenv("DAILY_RUN_MINUTE", "15")),
         "scheduler_pool_mode": "全量合格池" if int(os.getenv("DAILY_RUN_LIMIT", "0")) <= 0 else f"抽样 {os.getenv('DAILY_RUN_LIMIT')} 只",
         "llm_configured": llm_conf.configured,
         "llm_base_url": llm_conf.base_url,

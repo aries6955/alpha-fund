@@ -161,6 +161,7 @@ def review_events_with_llm(
     sqlite_path: Path | str = SQLITE_PATH,
     max_new_audits: int = LLM_MAX_DAILY_EVENT_AUDITS,
     lookback_days: int = 60,
+    inclusive: bool = False,
     text_fetcher: Callable[..., str] | None = None,
     llm_auditor: Callable[..., AnnouncementAuditSchema | None] | None = None,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
@@ -169,7 +170,7 @@ def review_events_with_llm(
     - When LLM is unconfigured, drops REVIEW_CANDIDATE rows and keeps deterministic rule events intact.
     - Clears high-confidence false positives (e.g., cap relaxation misread as CAP_LIMIT).
     - Promotes confirmed disguised CAP_LIMIT / SELF_BUY and severe FUND_RISK notices.
-    - Strictly point-in-time: only audits announcements with `event_date < as_of_date`.
+    - Strictly point-in-time: audits `event_date < as_of_date` by default (`event_date <= as_of_date` when `inclusive=True` for live runs).
     """
     init_sqlite(sqlite_path)
     if events_df is None or events_df.empty:
@@ -212,9 +213,9 @@ def review_events_with_llm(
         except ValueError:
             continue
 
-        # Never inspect future/same-day or expired announcements
+        # Never inspect future (or same-day in strict backtest mode) or expired announcements
         age = (as_of_date - ev_dt).days
-        if ev_dt >= as_of_date or age > lookback_days:
+        if (ev_dt > as_of_date if inclusive else ev_dt >= as_of_date) or age > lookback_days:
             continue
 
         ev_key = _make_event_key(row)

@@ -12,8 +12,12 @@ SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 DEFAULT_CALENDAR_CACHE = DATA_DIR / "trade_dates.json"
 
 
+def now_shanghai() -> datetime:
+    return datetime.now(SHANGHAI_TZ)
+
+
 def today_shanghai() -> date:
-    return datetime.now(SHANGHAI_TZ).date()
+    return now_shanghai().date()
 
 
 def _refresh_calendar_cache(cache_path: Path) -> set[date]:
@@ -92,3 +96,21 @@ def latest_trading_day_on_or_before(
         if is_a_share_trading_day(cand, cache_path=cache_path, allow_network=allow_network):
             return cand
     return d
+
+
+def expected_nav_trade_date(
+    now: datetime | None = None,
+    market_close_hour: int = 15,
+    cache_path: Path | str = DEFAULT_CALENDAR_CACHE,
+    allow_network: bool = True,
+) -> date:
+    """
+    Return the latest A-share trading day whose post-close fund NAV should be published.
+    - Before `market_close_hour` (default 15:00 Asia/Shanghai), today's close has not occurred,
+      so the expected NAV date is the previous trading day (`cur.date() - 1 day` or earlier).
+    - At or after `market_close_hour`, today's close has occurred (on a trading day),
+      so the expected NAV date is `latest_trading_day_on_or_before(cur.date())`.
+    """
+    cur = now.astimezone(SHANGHAI_TZ) if now else now_shanghai()
+    ref_date = cur.date() - timedelta(days=1) if cur.hour < market_close_hour else cur.date()
+    return latest_trading_day_on_or_before(ref_date, cache_path=cache_path, allow_network=allow_network)

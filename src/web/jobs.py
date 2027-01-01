@@ -207,8 +207,15 @@ def run_pending_job(duckdb_path: Path | str, sqlite_path: Path | str) -> bool:
                 force=force,
                 duckdb_path=duckdb_path,
                 sqlite_path=sqlite_path,
+                source="manual",
             )
-        if res.get("skipped"):
+        if res.get("stale") or res.get("integrity_failed"):
+            final = {
+                "status": "error",
+                "message": f"数据下载失败：{res.get('reason', '数据未完整对齐')}",
+                "summary": {"skipped": True, "integrity_failed": True},
+            }
+        elif res.get("skipped"):
             final = {
                 "status": "success",
                 "message": f"已跳过：{res.get('reason', '非交易日或已更新')}",
@@ -230,8 +237,14 @@ def run_pending_job(duckdb_path: Path | str, sqlite_path: Path | str) -> bool:
                 },
             }
     except Exception as exc:  # noqa: BLE001 - report every failure to the UI
-        final = {"status": "error", "message": f"更新失败：{exc}", "summary": None}
+        from src.db.sqlite_client import get_sync_health, record_system_log, set_sync_health
+
+        final = {"status": "error", "message": f"数据下载失败：{exc}", "summary": None}
         cap._pending.append(f"[ERROR] {exc}")
+        cur_health = get_sync_health(sqlite_path)
+        if cur_health.get("status") != "error":
+            set_sync_health(sqlite_path, status="error", message=f"手动更新数据下载失败：{exc}", source="manual")
+            record_system_log(sqlite_path, level="ERROR", category="SYNC", title="手动更新任务失败", detail=str(exc))
     finally:
         cap.flush()
 

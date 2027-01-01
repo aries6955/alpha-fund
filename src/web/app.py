@@ -9,7 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from src.config import DUCKDB_PATH, SQLITE_PATH
-from src.db.sqlite_client import get_sqlite_connection, init_sqlite
+from src.db.sqlite_client import get_sqlite_connection, get_sync_health, init_sqlite, list_system_logs
 from src.evolution.ai_reviewer import list_review_reports
 from src.web.api import (
     api_alerts,
@@ -83,6 +83,7 @@ def _get_sidebar_stats(sqlite_path: Path) -> dict[str, object]:
         "active_count": active_cnt,
         "red_count": red_cnt,
         "veto_count": veto_cnt,
+        "sync_health": get_sync_health(sqlite_path),
     }
 
 
@@ -232,6 +233,7 @@ def create_app(
         integration = api_system_integration_status(request=request)
         job = get_job_status(sqlite_p)
         reviews = list_review_reports(sqlite_path=sqlite_p, limit=15)
+        system_logs = list_system_logs(sqlite_p, limit=50)
         return templates.TemplateResponse(
             request=request,
             name="system.html",
@@ -242,6 +244,7 @@ def create_app(
                 "integration": integration,
                 "job": job,
                 "reviews": reviews,
+                "system_logs": system_logs,
                 "auth_source": get_auth_source(sqlite_p),
                 "sidebar": sidebar,
             },

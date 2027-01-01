@@ -441,6 +441,37 @@
     #toast.ok { background: var(--primary); color: #fff; }
     #toast.err { background: var(--gain); color: #fff; }
 
+    /* Sync Error Alert Banner */
+    .sync-error-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      background: var(--error-container);
+      border: 1px solid rgba(191, 7, 21, 0.35);
+      border-left: 4px solid var(--error);
+      color: var(--on-error-container);
+      border-radius: var(--radius-md);
+      padding: 14px 18px;
+      margin-bottom: 18px;
+      box-shadow: var(--shadow-sm);
+    }
+    .sync-error-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      font-size: 14px;
+      color: var(--error);
+    }
+    .sync-error-msg {
+      margin-top: 4px;
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--on-error-container);
+    }
+
     /* Two-column Grids */
     .grid-7-5 { display: grid; grid-template-columns: minmax(0, 7fr) minmax(320px, 5fr); gap: 36px; align-items: start; }
     .grid-8-4 { display: grid; grid-template-columns: minmax(0, 8fr) minmax(290px, 4fr); gap: 24px; align-items: start; }
@@ -499,6 +530,11 @@
 
         <div class="topbar-right">
           {% block topbar_right %}
+            {% if sidebar and sidebar.sync_health and sidebar.sync_health.status == 'error' %}
+              <a href="/system#important-logs" class="badge badge-red" style="text-decoration:none;" title="点击前往控制中心查看数据下载失败日志">
+                <span class="dot dot-red"></span>数据下载失败
+              </a>
+            {% endif %}
             {% if sidebar and sidebar.latest_date %}
               <span class="topbar-date">数据日期 {{ sidebar.latest_date }}</span>
             {% endif %}
@@ -516,6 +552,32 @@
     </header>
 
     <main class="main-container">
+      {% if sidebar and sidebar.sync_health and sidebar.sync_health.status == 'error' %}
+        <div class="sync-error-banner" role="alert" id="global-sync-error-banner">
+          <div style="min-width:0; flex:1;">
+            <div class="sync-error-title">
+              <span class="dot dot-red"></span>
+              <span>数据下载失败 · 本次未交付新推荐</span>
+              {% if sidebar.sync_health.updated_at %}
+                <span class="mono" style="font-size:12px; font-weight:500; opacity:0.85;">{{ sidebar.sync_health.updated_at }}</span>
+              {% endif %}
+            </div>
+            <div class="sync-error-msg">
+              {{ sidebar.sync_health.message or '最近一次数据同步未通过完整性校验，系统已中止推荐交付。' }}
+              {% if sidebar.latest_date %}
+                <span style="opacity:0.85;">（当前仍展示上次有效数据：{{ sidebar.latest_date }}）</span>
+              {% endif %}
+            </div>
+          </div>
+          <div style="display:flex; gap:8px; flex-shrink:0;">
+            {% if active_nav != 'system' %}
+              <a href="/system#important-logs" class="btn btn-primary">前往控制中心查看日志 / 重试</a>
+            {% else %}
+              <a href="#important-logs" class="btn">查看重要日志</a>
+            {% endif %}
+          </div>
+        </div>
+      {% endif %}
       {% block content %}{% endblock %}
     </main>
 

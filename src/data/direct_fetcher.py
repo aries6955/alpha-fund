@@ -6,10 +6,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
+import random
 import re
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, TypeVar
 
 import akshare as ak
 import numpy as np
@@ -17,10 +18,26 @@ import pandas as pd
 import requests
 
 from src.config import BENCHMARK_CODE, DUCKDB_PATH, SECTOR_ETF_PROXIES, SQLITE_PATH
-from src.data.calendar import is_a_share_trading_day, latest_trading_day_on_or_before, today_shanghai
+from src.data.calendar import (
+    SHANGHAI_TZ,
+    is_a_share_trading_day,
+    latest_trading_day_on_or_before,
+    now_shanghai,
+    today_shanghai,
+)
 from src.db.duckdb_client import get_duckdb_connection, init_duckdb
-from src.db.sqlite_client import get_sqlite_connection, init_sqlite
+from src.db.sqlite_client import get_sqlite_connection, init_sqlite, record_system_log, set_sync_health
 from src.quant.universe import is_clean_active_equity_name
+
+_T = TypeVar("_T")
+
+
+class DataIntegrityError(RuntimeError):
+    """Raised when market data sync fails completeness or alignment gates (fail-closed: never emit recommendations)."""
+
+
+_RETRYABLE_STATUS_CODES = {403, 408, 429, 500, 502, 503, 504}
+_RATE_LIMIT_STATUS_CODES = {403, 429}
 
 DEFAULT_HEADERS = {
     "User-Agent": (
@@ -107,27 +124,103 @@ def _get_session() -> requests.Session:
     return sess
 
 
+def _backoff_seconds(
+    attempt: int,
+    *,
+    base_delay: float = 0.4,
+    rate_limited: bool = False,
+    retry_after: str | None = None,
+) -> float:
+    if retry_after:
+        try:
+            ra = float(retry_after)
+            if np.isfinite(ra) and ra > 0:
+                return min(max(ra, 1.0), 15.0)
+        except ValueError:
+            pass
+    if rate_limited:
+        return min(12.0, 1.5 * (2**attempt) + random.uniform(0.2, 0.8))
+    return min(8.0, base_delay * (2**attempt) + random.uniform(0.05, 0.35))
+
+
+def _call_with_retry(
+    fn: Callable[[], _T],
+    *,
+    retries: int = 3,
+    base_delay: float = 0.6,
+    label: str = "",
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> _T:
+    """Retry AkShare / upstream calls with exponential backoff + jitter on transient network or rate-limit errors."""
+    last_exc: Exception | None = None
+    for attempt in range(retries + 1):
+        try:
+            res = fn()
+            if isinstance(res, pd.DataFrame) and res.empty:
+                raise RuntimeError(f"{label or 'upstream'} returned empty DataFrame")
+            if res is None:
+                raise RuntimeError(f"{label or 'upstream'} returned None")
+            return res
+        except Exception as exc:
+            last_exc = exc
+            if attempt < retries:
+                msg = str(exc).lower()
+                is_rl = ("429" in msg) or ("403" in msg) or ("too many" in msg) or ("rate" in msg)
+                sleep_fn(_backoff_seconds(attempt, base_delay=base_delay, rate_limited=is_rl))
+    assert last_exc is not None
+    raise last_exc
+
+
 def fetch_pingzhongdata_nav(
     fund_code: str,
     min_date: date | None = None,
     timeout: float = 10.0,
-    retries: int = 2,
+    retries: int = 3,
+    status: dict[str, Any] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> pd.DataFrame:
     """
     Fetch cumulative NAV series directly from Eastmoney pingzhongdata (thread-safe, zero py_mini_racer).
+    Distinguishes network/HTTP/rate-limit failures (`status["failed"] = True`) from legitimate empty/new funds.
     Returns DataFrame with columns: [fund_code, trade_date, adj_nav, adj_return].
     """
     url = f"https://fund.eastmoney.com/pingzhongdata/{fund_code}.js"
     sess = _get_session()
+    if status is not None:
+        status.setdefault("failed", False)
+        status.setdefault("rate_limited", False)
+
     for attempt in range(retries + 1):
         try:
-            resp = sess.get(url, timeout=timeout)
+            resp = sess.get(url, timeout=min(timeout, 10.0))
+            if resp.status_code in _RETRYABLE_STATUS_CODES:
+                is_rl = resp.status_code in _RATE_LIMIT_STATUS_CODES
+                if status is not None and is_rl:
+                    status["rate_limited"] = True
+                if attempt < retries:
+                    sleep_fn(
+                        _backoff_seconds(
+                            attempt,
+                            base_delay=0.5,
+                            rate_limited=is_rl,
+                            retry_after=resp.headers.get("Retry-After"),
+                        )
+                    )
+                    continue
+                if status is not None:
+                    status["failed"] = True
+                    status["reason"] = f"HTTP {resp.status_code}"
+                return pd.DataFrame()
             resp.raise_for_status()
             m = _ACWORTH_RE.search(resp.text)
             if not m:
+                if status is not None:
+                    status["failed"] = False
                 return pd.DataFrame()
             raw = json.loads(m.group(1))
             if not raw:
+                if status is not None:
+                    status["failed"] = False
                 return pd.DataFrame()
             rows = []
             for item in raw:
@@ -140,6 +233,8 @@ def fetch_pingzhongdata_nav(
                 if min_date is not None and dt < min_date:
                     continue
                 rows.append((dt, val))
+            if status is not None:
+                status["failed"] = False
             if not rows:
                 return pd.DataFrame()
             df = pd.DataFrame(rows, columns=["trade_date", "adj_nav"]).drop_duplicates("trade_date", keep="last")
@@ -147,9 +242,13 @@ def fetch_pingzhongdata_nav(
             df["adj_return"] = df["adj_nav"].pct_change().fillna(0.0)
             df.insert(0, "fund_code", str(fund_code))
             return df
-        except Exception:
+        except Exception as exc:
             if attempt < retries:
-                time.sleep(0.3 * (attempt + 1))
+                sleep_fn(_backoff_seconds(attempt, base_delay=0.4))
+            else:
+                if status is not None:
+                    status["failed"] = True
+                    status["reason"] = str(exc)
     return pd.DataFrame()
 
 
@@ -159,9 +258,10 @@ def fetch_jjgg_events(
     max_pages: int = 2,
     page_size: int = 20,
     timeout: float = 10.0,
-    retries: int = 2,
+    retries: int = 3,
     status: dict[str, Any] | None = None,
     include_review_candidates: bool = False,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> list[dict[str, Any]]:
     """Fetch fund announcements from Eastmoney JJGG API (type=0) and extract CAP_LIMIT & SELF_BUY events."""
     url = "https://api.fund.eastmoney.com/f10/JJGG"
@@ -169,6 +269,9 @@ def fetch_jjgg_events(
     sess = _get_session()
     events: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
+    if status is not None:
+        status.setdefault("failed", False)
+        status.setdefault("rate_limited", False)
 
     for page in range(1, max_pages + 1):
         params = {
@@ -180,14 +283,31 @@ def fetch_jjgg_events(
         data: list[dict[str, Any]] = []
         for attempt in range(retries + 1):
             try:
-                resp = sess.get(url, params=params, headers=headers, timeout=timeout)
+                resp = sess.get(url, params=params, headers=headers, timeout=min(timeout, 10.0))
+                if resp.status_code in _RETRYABLE_STATUS_CODES:
+                    is_rl = resp.status_code in _RATE_LIMIT_STATUS_CODES
+                    if status is not None and is_rl:
+                        status["rate_limited"] = True
+                    if attempt < retries:
+                        sleep_fn(
+                            _backoff_seconds(
+                                attempt,
+                                base_delay=0.4,
+                                rate_limited=is_rl,
+                                retry_after=resp.headers.get("Retry-After"),
+                            )
+                        )
+                        continue
+                    if status is not None:
+                        status["failed"] = True
+                    return events
                 resp.raise_for_status()
                 payload = resp.json()
                 data = payload.get("Data") or []
                 break
             except Exception:
                 if attempt < retries:
-                    time.sleep(0.25 * (attempt + 1))
+                    sleep_fn(_backoff_seconds(attempt, base_delay=0.35))
                 else:
                     if status is not None:
                         status["failed"] = True
@@ -256,31 +376,49 @@ def fetch_jjgg_events_batch(
     since_date: date | None = None,
     max_workers: int = 10,
     include_review_candidates: bool = False,
+    recovery_cooldown_sec: float = 1.5,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> pd.DataFrame:
-    """Thread-safe batch fetcher for JJGG CAP_LIMIT / SELF_BUY (+ optional semantic review candidate) events."""
+    """Thread-safe batch fetcher for JJGG events with automatic low-concurrency recovery pass on failures."""
     if not fund_codes:
         return pd.DataFrame(columns=["fund_code", "date", "event", "title"])
     if since_date is None:
         since_date = today_shanghai() - timedelta(days=90)
     all_events: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        statuses: dict[str, dict[str, Any]] = {c: {} for c in fund_codes}
-        if include_review_candidates:
-            futs = {
-                pool.submit(
-                    fetch_jjgg_events, c, since_date, status=statuses[c], include_review_candidates=True
-                ): c
-                for c in fund_codes
-            }
-        else:
-            futs = {pool.submit(fetch_jjgg_events, c, since_date, status=statuses[c]): c for c in fund_codes}
-        for fut in as_completed(futs):
-            try:
-                all_events.extend(fut.result())
-            except Exception:
-                statuses[futs[fut]]["failed"] = True
+    statuses: dict[str, dict[str, Any]] = {c: {} for c in fund_codes}
+
+    def _run_pass(codes: list[str], workers: int) -> None:
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            if include_review_candidates:
+                futs = {
+                    pool.submit(
+                        fetch_jjgg_events, c, since_date, status=statuses[c], include_review_candidates=True
+                    ): c
+                    for c in codes
+                }
+            else:
+                futs = {pool.submit(fetch_jjgg_events, c, since_date, status=statuses[c]): c for c in codes}
+            for fut in as_completed(futs):
+                code = futs[fut]
+                try:
+                    all_events.extend(fut.result())
+                except Exception:
+                    statuses[code]["failed"] = True
+
+    _run_pass(list(fund_codes), max_workers)
+    retry_codes = sorted(c for c, s in statuses.items() if s.get("failed"))
+    if retry_codes:
+        is_rl = any(statuses[c].get("rate_limited") for c in retry_codes)
+        if recovery_cooldown_sec > 0:
+            sleep_fn(recovery_cooldown_sec * (2.0 if is_rl else 1.0))
+        for c in retry_codes:
+            statuses[c] = {}
+        _run_pass(retry_codes, max(2, max_workers // 3))
+
     failed_codes = sorted(c for c, s in statuses.items() if s.get("failed"))
     out = pd.DataFrame(all_events) if all_events else pd.DataFrame(columns=["fund_code", "date", "event", "title"])
+    if not out.empty:
+        out = out.drop_duplicates(subset=["fund_code", "date", "event", "title"]).reset_index(drop=True)
     # Callers MUST check `failed_codes`: an empty event list for a failed fetch means "unverified", not "clean".
     out.attrs["failed_codes"] = failed_codes
     out.attrs["requested_codes"] = list(fund_codes)
@@ -318,27 +456,65 @@ def _normalize_index_df(
 def sync_indices_to_duckdb(
     duckdb_path: Path | str = DUCKDB_PATH,
     min_date: date | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[int, date]:
-    """Sync 17 sector ETFs + bond proxy + CSI 300 benchmark via Sina endpoints. Returns (rows, latest_bm_date)."""
+    """
+    Sync 17 sector ETFs + bond proxy + CSI 300 benchmark via Sina endpoints with retries & recovery pass.
+    Fail-closed: raises DataIntegrityError if benchmark or any required sector/bond ETF fails after recovery.
+    Returns (rows, latest_bm_date).
+    """
     init_duckdb(duckdb_path)
     if min_date is None:
         min_date = today_shanghai() - timedelta(days=600)
 
     frames: list[pd.DataFrame] = []
-    bm_raw = ak.index_zh_daily_sina(symbol=BENCHMARK_CODE)
-    if bm_raw is None or bm_raw.empty:
-        raise RuntimeError("Failed to fetch CSI 300 benchmark from ak.index_zh_daily_sina.")
+    try:
+        bm_raw = _call_with_retry(
+            lambda: ak.index_zh_daily_sina(symbol=BENCHMARK_CODE),
+            retries=3,
+            base_delay=0.6,
+            label=BENCHMARK_CODE,
+            sleep_fn=sleep_fn,
+        )
+    except Exception as exc:
+        raise DataIntegrityError(f"沪深300基准拉取失败 ({BENCHMARK_CODE}): {exc}") from exc
+
     bm_norm = _normalize_index_df(bm_raw, BENCHMARK_CODE, "沪深300", "BENCHMARK", min_date)
     latest_bm_date = bm_norm["trade_date"].max()
     frames.append(bm_norm)
 
+    failed_etfs: list[tuple[str, str, str]] = []
     for sec_code, (etf_sym, sec_name) in SECTOR_ETF_PROXIES.items():
         try:
-            raw = ak.fund_etf_hist_sina(symbol=etf_sym)
-            if raw is not None and not raw.empty:
-                frames.append(_normalize_index_df(raw, sec_code, sec_name, "SECTOR", min_date))
+            raw = _call_with_retry(
+                lambda s=etf_sym: ak.fund_etf_hist_sina(symbol=s),
+                retries=3,
+                base_delay=0.5,
+                label=f"{sec_code}({etf_sym})",
+                sleep_fn=sleep_fn,
+            )
+            frames.append(_normalize_index_df(raw, sec_code, sec_name, "SECTOR", min_date))
         except Exception as exc:
-            print(f"[WARN] Failed to fetch ETF {sec_code} ({etf_sym}): {exc}")
+            print(f"[WARN] Pass-1 failed to fetch ETF {sec_code} ({etf_sym}): {exc}")
+            failed_etfs.append((sec_code, etf_sym, sec_name))
+
+    # Second-pass cooldown recovery for any failed sector/bond ETFs
+    still_missing: list[str] = []
+    if failed_etfs:
+        sleep_fn(2.0)
+        for sec_code, etf_sym, sec_name in failed_etfs:
+            try:
+                raw = _call_with_retry(
+                    lambda s=etf_sym: ak.fund_etf_hist_sina(symbol=s),
+                    retries=3,
+                    base_delay=1.0,
+                    label=f"{sec_code}({etf_sym})-recovery",
+                    sleep_fn=sleep_fn,
+                )
+                frames.append(_normalize_index_df(raw, sec_code, sec_name, "SECTOR", min_date))
+            except Exception as exc:
+                print(f"[ERROR] Recovery failed for ETF {sec_code} ({etf_sym}): {exc}")
+                still_missing.append(sec_code)
 
     combined = pd.concat(frames, ignore_index=True)
     fetched_codes = sorted(combined["index_code"].unique().tolist())
@@ -360,17 +536,33 @@ def sync_indices_to_duckdb(
         )
     finally:
         con.close()
+
+    if still_missing:
+        raise DataIntegrityError(
+            f"行业/代理ETF拉取缺失 ({len(still_missing)}/{len(SECTOR_ETF_PROXIES)}): {', '.join(still_missing)}，"
+            "已中止以避免温度计和Comp3回归基底残缺。"
+        )
     return len(combined), latest_bm_date
 
 
-def select_candidate_funds(limit: int | None = None) -> pd.DataFrame:
+def select_candidate_funds(
+    limit: int | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> pd.DataFrame:
     """
-    Select clean open-ended active equity/hybrid primary-share funds from ak.fund_purchase_em().
+    Select clean open-ended active equity/hybrid primary-share funds from ak.fund_purchase_em() (with retries).
     When `limit` is None or <= 0, returns the FULL qualified universe (no code-order truncation bias).
     """
-    raw = ak.fund_purchase_em()
-    if raw is None or raw.empty:
-        raise RuntimeError("ak.fund_purchase_em() returned empty DataFrame.")
+    try:
+        raw = _call_with_retry(
+            ak.fund_purchase_em,
+            retries=3,
+            base_delay=0.8,
+            label="ak.fund_purchase_em",
+            sleep_fn=sleep_fn,
+        )
+    except Exception as exc:
+        raise DataIntegrityError(f"基金申赎清单拉取失败 (ak.fund_purchase_em): {exc}") from exc
 
     df = raw.copy()
     df["fund_code"] = df["基金代码"].astype(str).str.zfill(6)
@@ -393,7 +585,11 @@ def select_candidate_funds(limit: int | None = None) -> pd.DataFrame:
     return df.reset_index(drop=True)
 
 
-def _flush_nav_batch(duckdb_path: Path | str, frames: list[pd.DataFrame]) -> int:
+def _flush_nav_batch(
+    duckdb_path: Path | str,
+    frames: list[pd.DataFrame],
+    realign_codes: set[str] | None = None,
+) -> int:
     if not frames:
         return 0
     batch = pd.concat(frames, ignore_index=True)
@@ -404,8 +600,13 @@ def _flush_nav_batch(duckdb_path: Path | str, frames: list[pd.DataFrame]) -> int
     batch = batch[
         ["fund_code", "trade_date", "unit_nav", "cum_nav", "cash_dividend", "split_ratio", "adj_nav", "adj_return"]
     ]
+    realign_list = sorted(realign_codes or set())
     con = get_duckdb_connection(duckdb_path, read_only=False)
     try:
+        con.execute("BEGIN TRANSACTION")
+        if realign_list:
+            placeholders = ",".join(["?"] * len(realign_list))
+            con.execute(f"DELETE FROM fund_nav_daily WHERE fund_code IN ({placeholders})", realign_list)
         con.register("tmp_nav", batch)
         con.execute(
             """
@@ -415,25 +616,70 @@ def _flush_nav_batch(duckdb_path: Path | str, frames: list[pd.DataFrame]) -> int
             FROM tmp_nav
             """
         )
+        con.execute("COMMIT")
+    except Exception:
+        try:
+            con.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
     finally:
         con.close()
     return len(batch)
 
 
-def _load_existing_nav_stats(duckdb_path: Path | str) -> dict[str, tuple[date, int]]:
+def _load_existing_nav_stats(duckdb_path: Path | str) -> dict[str, tuple[date, int, float]]:
+    """Return {fund_code: (max_trade_date, row_count, adj_nav_at_max_date)} for incremental sync & anchor check."""
     con = get_duckdb_connection(duckdb_path, read_only=True)
     try:
         rows = con.execute(
-            "SELECT fund_code, MAX(trade_date) AS max_dt, COUNT(*) AS cnt FROM fund_nav_daily GROUP BY fund_code"
+            """
+            SELECT
+                fund_code,
+                MAX(trade_date) AS max_dt,
+                COUNT(*) AS cnt,
+                arg_max(adj_nav, trade_date) AS last_adj_nav
+            FROM fund_nav_daily
+            GROUP BY fund_code
+            """
         ).fetchall()
     finally:
         con.close()
-    stats: dict[str, tuple[date, int]] = {}
-    for fc, max_dt, cnt in rows:
+    stats: dict[str, tuple[date, int, float]] = {}
+    for fc, max_dt, cnt, last_nav in rows:
         if max_dt is not None:
             d = max_dt if isinstance(max_dt, date) else pd.to_datetime(max_dt).date()
-            stats[str(fc)] = (d, int(cnt))
+            val = float(last_nav) if last_nav is not None and np.isfinite(float(last_nav)) else 0.0
+            stats[str(fc)] = (d, int(cnt), val)
     return stats
+
+
+def _resolve_expected_nav_date(now: datetime | None = None, market_close_hour: int = 15) -> date:
+    """Resolve expected latest NAV date using module-level latest_trading_day_on_or_before (pre-market -> prev trading day)."""
+    cur = now.astimezone(SHANGHAI_TZ) if now else now_shanghai()
+    ref_date = cur.date() - timedelta(days=1) if cur.hour < market_close_hour else cur.date()
+    return latest_trading_day_on_or_before(ref_date)
+
+
+def _check_index_alignment(
+    duckdb_path: Path | str,
+    expected_date: date,
+    required_indices: list[str] | None = None,
+) -> tuple[date | None, list[str]]:
+    """Check whether benchmark and all required sector/bond ETFs in DuckDB have reached `expected_date`."""
+    req = required_indices if required_indices is not None else [BENCHMARK_CODE, *SECTOR_ETF_PROXIES.keys()]
+    con = get_duckdb_connection(duckdb_path, read_only=True)
+    try:
+        rows = con.execute("SELECT index_code, MAX(trade_date) AS max_dt FROM index_daily GROUP BY index_code").fetchall()
+    finally:
+        con.close()
+    max_map: dict[str, date] = {}
+    for code, max_dt in rows:
+        if max_dt is not None:
+            max_map[str(code)] = max_dt if isinstance(max_dt, date) else pd.to_datetime(max_dt).date()
+    bm_dt = max_map.get(BENCHMARK_CODE)
+    stale = [c for c in req if (c not in max_map or max_map[c] < expected_date)]
+    return bm_dt, stale
 
 
 def sync_real_market_data(
@@ -445,43 +691,54 @@ def sync_real_market_data(
     incremental: bool = True,
     fetch_all_events: bool = False,
     chunk_size: int = 400,
+    recovery_cooldown_sec: float = 2.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """
     Sync real market indices & FULL (or capped) active equity fund NAVs incrementally into DuckDB/SQLite.
-    When `fetch_all_events` is False (recommended for full universe), callers pass `event_fetcher`
-    into `run_daily_engine` so JJGG requests only target top Comp3 candidates + ACTIVE tracked funds.
+    - First run downloads full `lookback_days` history in atomic DuckDB chunks (resumable after interruption).
+    - Subsequent runs skip up-to-date funds and incrementally append only new dates, while verifying the
+      overlap anchor `adj_nav` (auto-rewriting a fund's full lookback history if a dividend/split/restatement
+      caused >0.01% anchor drift).
+    - Failed/rate-limited funds automatically enter a low-concurrency cooldown recovery pass.
     """
     t0 = time.time()
     init_duckdb(duckdb_path)
     init_sqlite(sqlite_path)
     today = today_shanghai()
     min_date = today - timedelta(days=lookback_days)
-    expected_latest = latest_trading_day_on_or_before(today)
+    expected_latest = _resolve_expected_nav_date()
 
     print(f"[1/4] Syncing CSI 300 & {len(SECTOR_ETF_PROXIES)} sector/bond ETFs (since {min_date})...")
-    idx_rows, latest_bm_date = sync_indices_to_duckdb(duckdb_path=duckdb_path, min_date=min_date)
-    print(f"      -> Stored {idx_rows} index_daily rows (latest benchmark date={latest_bm_date}).")
+    idx_rows, latest_bm_date = sync_indices_to_duckdb(
+        duckdb_path=duckdb_path, min_date=min_date, sleep_fn=sleep_fn
+    )
+    _, stale_indices = _check_index_alignment(duckdb_path, latest_bm_date)
+    print(
+        f"      -> Stored {idx_rows} index_daily rows "
+        f"(latest benchmark date={latest_bm_date}, stale_vs_bm={len(stale_indices)})."
+    )
 
     scope_label = "FULL universe" if (limit is None or limit <= 0) else f"up to {limit} funds"
     print(f"[2/4] Selecting {scope_label} from ak.fund_purchase_em()...")
-    cand_df = select_candidate_funds(limit=limit)
+    cand_df = select_candidate_funds(limit=limit, sleep_fn=sleep_fn)
     codes = cand_df["fund_code"].tolist()
     print(f"      -> Selected {len(codes)} clean active equity primary-share funds.")
 
-    # Determine incremental fetch plan
+    # Determine full vs incremental fetch plan
     existing_stats = _load_existing_nav_stats(duckdb_path) if incremental else {}
     target_date = min(latest_bm_date, expected_latest)
     to_fetch: list[tuple[str, date, bool]] = []
     skipped_up_to_date = 0
     for c in codes:
         if c in existing_stats:
-            max_dt, cnt = existing_stats[c]
+            max_dt, cnt, _ = existing_stats[c]
             if cnt >= 242 and max_dt >= target_date:
                 skipped_up_to_date += 1
                 continue
             if cnt >= 242:
-                # Fetch from max_dt - 5d to preserve pct_change continuity safely
-                to_fetch.append((c, max_dt - timedelta(days=5), True))
+                # pingzhongdata returns the full JS anyway; parsing from min_date lets us self-heal anchor drift
+                to_fetch.append((c, min_date, True))
                 continue
         to_fetch.append((c, min_date, False))
 
@@ -490,37 +747,99 @@ def sync_real_market_data(
         f"fetch={len(to_fetch)}, already_fresh={skipped_up_to_date}..."
     )
     buffer: list[pd.DataFrame] = []
+    realign_buf: set[str] = set()
     total_nav_written = 0
-    qualified_codes: set[str] = {c for c, (dt, cnt) in existing_stats.items() if cnt >= 242 and c in set(codes)}
-    done_cnt = 0
+    realigned_count = 0
+    qualified_codes: set[str] = {c for c, (_dt, cnt, _nav) in existing_stats.items() if cnt >= 242 and c in set(codes)}
 
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futs = {pool.submit(fetch_pingzhongdata_nav, c, s_dt): (c, is_inc) for c, s_dt, is_inc in to_fetch}
-        for fut in as_completed(futs):
-            c, is_inc = futs[fut]
-            done_cnt += 1
-            df = fut.result()
-            if df.empty:
-                continue
-            if is_inc or len(df) >= 242:
-                if is_inc and c in existing_stats:
-                    max_dt, _ = existing_stats[c]
-                    df = df[df["trade_date"] > max_dt]
-                    if df.empty:
-                        continue
-                buffer.append(df)
-                qualified_codes.add(c)
-            if len(buffer) >= chunk_size:
-                total_nav_written += _flush_nav_batch(duckdb_path, buffer)
-                buffer.clear()
-                print(f"      ...progress {done_cnt}/{len(to_fetch)} fetched, {total_nav_written} rows written")
+    def _consume_df(c: str, is_inc: bool, df: pd.DataFrame) -> None:
+        nonlocal total_nav_written, realigned_count
+        if df.empty:
+            return
+        if is_inc and c in existing_stats:
+            max_dt, _, prev_anchor_nav = existing_stats[c]
+            anchor_rows = df[df["trade_date"] == max_dt]
+            anchor_ok = (
+                not anchor_rows.empty
+                and prev_anchor_nav > 0
+                and abs(float(anchor_rows["adj_nav"].iloc[-1]) / prev_anchor_nav - 1.0) <= 1e-4
+            )
+            if anchor_ok:
+                df_write = df[df["trade_date"] > max_dt]
+            else:
+                # Retroactive restatement / split / dividend change -> rewrite full lookback history cleanly
+                realign_buf.add(c)
+                realigned_count += 1
+                df_write = df
+            qualified_codes.add(c)
+            if df_write.empty:
+                return
+            buffer.append(df_write)
+        elif len(df) >= 242:
+            buffer.append(df)
+            qualified_codes.add(c)
+
+        if len(buffer) >= chunk_size:
+            total_nav_written += _flush_nav_batch(duckdb_path, buffer, realign_codes=realign_buf)
+            buffer.clear()
+            realign_buf.clear()
+
+    def _fetch_pass(items: list[tuple[str, date, bool]], workers: int, retries: int) -> tuple[list[tuple[str, date, bool]], int]:
+        statuses: dict[str, dict[str, Any]] = {c: {} for c, _, _ in items}
+        done_cnt = 0
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            futs = {
+                pool.submit(
+                    fetch_pingzhongdata_nav, c, s_dt, retries=retries, status=statuses[c], sleep_fn=sleep_fn
+                ): (c, s_dt, is_inc)
+                for c, s_dt, is_inc in items
+            }
+            for fut in as_completed(futs):
+                c, s_dt, is_inc = futs[fut]
+                done_cnt += 1
+                try:
+                    df = fut.result()
+                except Exception as exc:
+                    statuses[c]["failed"] = True
+                    statuses[c]["reason"] = str(exc)
+                    continue
+                if not statuses[c].get("failed"):
+                    _consume_df(c, is_inc, df)
+                if done_cnt % chunk_size == 0:
+                    print(f"      ...progress {done_cnt}/{len(items)} fetched, {total_nav_written} rows written")
+        failed_items = [(c, s_dt, is_inc) for c, s_dt, is_inc in items if statuses[c].get("failed")]
+        rl_cnt = sum(1 for s in statuses.values() if s.get("rate_limited"))
+        return failed_items, rl_cnt
+
+    failed_pass1, rl_pass1 = _fetch_pass(to_fetch, max_workers, retries=3)
+    recovered_count = 0
+    rl_total = rl_pass1
+    final_failed_items = failed_pass1
+    if failed_pass1:
+        cooldown = recovery_cooldown_sec * (2.5 if rl_pass1 > 0 else 1.0)
+        rec_workers = max(2, max_workers // 3)
+        print(
+            f"      [RECOVERY] {len(failed_pass1)} funds failed in pass-1 (rate_limited={rl_pass1}); "
+            f"cooling down {cooldown:.1f}s then retrying at {rec_workers} threads..."
+        )
+        if cooldown > 0:
+            sleep_fn(cooldown)
+        final_failed_items, rl_pass2 = _fetch_pass(failed_pass1, rec_workers, retries=3)
+        rl_total += rl_pass2
+        recovered_count = len(failed_pass1) - len(final_failed_items)
 
     if buffer:
-        total_nav_written += _flush_nav_batch(duckdb_path, buffer)
+        total_nav_written += _flush_nav_batch(duckdb_path, buffer, realign_codes=realign_buf)
         buffer.clear()
+        realign_buf.clear()
+
+    failed_codes = sorted(c for c, _, _ in final_failed_items)
+    attempted_count = len(to_fetch)
+    failure_rate = (len(failed_codes) / attempted_count) if attempted_count > 0 else 0.0
     print(
         f"      -> Wrote {total_nav_written} fund_nav_daily rows; "
-        f"total qualified funds in pool={len(qualified_codes)}."
+        f"qualified={len(qualified_codes)}, realigned={realigned_count}, "
+        f"recovered={recovered_count}, failed={len(failed_codes)}/{attempted_count} ({failure_rate:.1%})."
     )
 
     # Persist real fund_meta in SQLite
@@ -571,15 +890,26 @@ def sync_real_market_data(
     return {
         "index_rows": idx_rows,
         "latest_bm_date": latest_bm_date,
+        "stale_indices": stale_indices,
         "fund_count": len(qualified_codes),
         "nav_rows_written": total_nav_written,
         "skipped_fresh": skipped_up_to_date,
+        "attempted_count": attempted_count,
+        "failed_count": len(failed_codes),
+        "failed_codes": failed_codes,
+        "failure_rate": round(failure_rate, 5),
+        "recovered_count": recovered_count,
+        "rate_limited_count": rl_total,
+        "realigned_count": realigned_count,
         "events_df": events_df,
     }
 
 
-def latest_fund_nav_date(duckdb_path: Path | str = DUCKDB_PATH) -> date | None:
-    """Latest date on which at least half of the peak daily fund coverage has a NAV (robust to a few laggards)."""
+def latest_fund_nav_date(
+    duckdb_path: Path | str = DUCKDB_PATH,
+    min_coverage_ratio: float = 0.85,
+) -> date | None:
+    """Latest date on which at least `min_coverage_ratio` (default 85%) of peak daily fund coverage has a NAV."""
     con = get_duckdb_connection(duckdb_path, read_only=True)
     try:
         rows = con.execute(
@@ -592,7 +922,7 @@ def latest_fund_nav_date(duckdb_path: Path | str = DUCKDB_PATH) -> date | None:
         return None
     peak = max(int(c) for _, c in rows)
     for d, c in rows:
-        if int(c) >= 0.5 * peak:
+        if int(c) >= min_coverage_ratio * peak:
             return d if isinstance(d, date) else pd.to_datetime(d).date()
     return None
 
@@ -607,85 +937,263 @@ def run_sync_and_daily(
     duckdb_path: Path | str = DUCKDB_PATH,
     sqlite_path: Path | str = SQLITE_PATH,
     require_fresh: bool = False,
-    retry_interval_sec: int = 1800,
+    retry_interval_sec: int = 900,
     max_retries: int = 4,
+    max_nav_failure_rate: float = 0.05,
     sleep_fn: Callable[[float], None] = time.sleep,
     notify: bool = True,
+    source: str = "cli",
 ) -> dict[str, Any]:
     """
-    Unified entry point for CLI and automated daily scheduler.
+    Unified entry point for CLI and automated daily scheduler (strict fail-closed delivery).
 
-    `require_fresh`: vendor NAVs are often published late at night. If the latest synced NAV date is older than the
-    expected trading day, re-sync every `retry_interval_sec` (up to `max_retries`) instead of silently producing
-    yesterday's recommendations; if still stale, skip + send a failure webhook.
+    Refuses to emit recommendations if ANY data completeness or alignment gate fails:
+    1. Benchmark or any required sector/bond ETF failed to download or lags behind `expected`.
+    2. Fund NAV download failure rate exceeds `max_nav_failure_rate` (default 5%, or 10% for small batches < 20).
+    3. Synced fund NAV coverage (>=85% of peak) has not reached `expected` (when `require_fresh` and not `force`).
+    `expected` is locked once before the retry loop so retries across midnight never jump to an unopened day.
     """
     from src.notify.dispatch import notify_daily_result, notify_failure
 
-    today = today_shanghai()
+    run_started_at = now_shanghai()
+    today = run_started_at.date()
     if respect_calendar and not force and not is_a_share_trading_day(today):
         msg = f"[SKIP] {today} is a non-trading day (A-share holiday/weekend)."
         print(msg)
         return {"skipped": True, "reason": msg, "date": today.isoformat()}
 
+    expected = _resolve_expected_nav_date(run_started_at) if (require_fresh and not force) else None
     attempt = 0
     while True:
-        sync_res = sync_real_market_data(
-            duckdb_path=duckdb_path,
-            sqlite_path=sqlite_path,
-            limit=limit,
-            lookback_days=lookback_days,
-            max_workers=max_workers,
-            incremental=True,
-            fetch_all_events=False,
-        )
+        issues: list[str] = []
+        sync_res: dict[str, Any] = {}
+        try:
+            sync_res = sync_real_market_data(
+                duckdb_path=duckdb_path,
+                sqlite_path=sqlite_path,
+                limit=limit,
+                lookback_days=lookback_days,
+                max_workers=max_workers,
+                incremental=True,
+                fetch_all_events=False,
+                sleep_fn=sleep_fn,
+            )
+        except DataIntegrityError as exc:
+            issues.append(str(exc))
+        except Exception as exc:
+            issues.append(f"数据下载异常：{exc}")
+
+        if not issues:
+            attempted = int(sync_res.get("attempted_count") or 0)
+            failed_cnt = int(sync_res.get("failed_count") or 0)
+            failure_rate = float(sync_res.get("failure_rate") or 0.0)
+            allowed_rate = max_nav_failure_rate if attempted >= 20 else max(max_nav_failure_rate, 0.10)
+            if failed_cnt > 0 and failure_rate > allowed_rate:
+                issues.append(
+                    f"基金净值抓取失败率过高 ({failed_cnt}/{attempted} = {failure_rate:.1%} > {allowed_rate:.0%})"
+                )
+
+            stale_vs_bm = list(sync_res.get("stale_indices") or [])
+            if stale_vs_bm:
+                issues.append(f"行业/代理ETF日期落后于沪深300基准: {', '.join(stale_vs_bm)}")
+
+            if require_fresh and not force and expected is not None:
+                bm_dt = sync_res.get("latest_bm_date")
+                if bm_dt is not None and bm_dt < expected:
+                    issues.append(f"沪深300基准日期 {bm_dt} 早于应有交易日 {expected}")
+                got = latest_fund_nav_date(duckdb_path)
+                if got is None or got < expected:
+                    issues.append(f"最新基金净值日期 {got} 早于应有交易日 {expected}（要求>=85%覆盖）")
+
+        if not issues:
+            break
+
+        detail = "；".join(issues)
+        expected_str = expected.isoformat() if expected else None
+        # Automated scheduled runs retry with interval; manual/forced runs fail fast without emitting broken recs.
         if not require_fresh or force:
-            break
-        expected = latest_trading_day_on_or_before(today_shanghai())
-        got = latest_fund_nav_date(duckdb_path)
-        if got is not None and got >= expected:
-            break
-        if attempt >= max_retries:
-            msg = f"[STALE] 最新基金净值日期 {got} 早于应有交易日 {expected}，数据源未更新，已跳过本次推荐。"
+            msg = f"[INTEGRITY FAILED] {detail}，已中止推荐交付。"
             print(msg)
-            notify_failure(msg)
-            return {"skipped": True, "stale": True, "reason": msg, "date": today.isoformat()}
+            set_sync_health(
+                sqlite_path,
+                status="error",
+                message=f"数据下载失败：{detail}",
+                source=source,
+                expected_date=expected_str,
+            )
+            record_system_log(
+                sqlite_path,
+                level="ERROR",
+                category="INTEGRITY",
+                title="数据下载失败 · 已中止推荐交付",
+                detail=detail,
+                trade_date=expected_str,
+            )
+            if notify:
+                notify_failure(msg)
+            raise DataIntegrityError(msg)
+
+        if attempt >= max_retries:
+            msg = f"[STALE] {detail}，重试 {max_retries} 次后仍未就绪，已跳过本次推荐交付。"
+            print(msg)
+            set_sync_health(
+                sqlite_path,
+                status="error",
+                message=f"数据下载失败（重试 {max_retries} 次未就绪）：{detail}",
+                source=source,
+                expected_date=expected_str,
+            )
+            record_system_log(
+                sqlite_path,
+                level="ERROR",
+                category="INTEGRITY",
+                title=f"数据下载失败 · 重试 {max_retries} 次后跳过交付",
+                detail=detail,
+                trade_date=expected_str,
+            )
+            if notify:
+                notify_failure(msg)
+            return {"skipped": True, "stale": True, "integrity_failed": True, "reason": msg, "date": today.isoformat()}
+
         attempt += 1
-        print(f"[WAIT] 净值尚未更新 (latest={got}, expected={expected})，{retry_interval_sec}s 后重试 {attempt}/{max_retries}...")
+        print(f"[WAIT] 数据尚未完整对齐 ({detail})，{retry_interval_sec}s 后增量补抓重试 {attempt}/{max_retries}...")
+        record_system_log(
+            sqlite_path,
+            level="WARN",
+            category="SYNC",
+            title=f"数据未完整对齐 · 将执行第 {attempt}/{max_retries} 次补抓",
+            detail=detail,
+            trade_date=expected_str,
+        )
         sleep_fn(retry_interval_sec)
+
+    # Record notable sync recovery / rate-limit / split-realignment events for Control Center visibility
+    rec_cnt = int(sync_res.get("recovered_count") or 0)
+    rl_cnt = int(sync_res.get("rate_limited_count") or 0)
+    realign_cnt = int(sync_res.get("realigned_count") or 0)
+    if rec_cnt > 0 or rl_cnt > 0 or realign_cnt > 0:
+        notes = []
+        if rec_cnt > 0 or rl_cnt > 0:
+            notes.append(f"触发限流 {rl_cnt} 次，二轮低并发补抓恢复 {rec_cnt} 只基金")
+        if realign_cnt > 0:
+            notes.append(f"检测到分红/拆分锚点漂移，已自动重写对齐 {realign_cnt} 只基金历史序列")
+        record_system_log(
+            sqlite_path,
+            level="WARN" if rl_cnt > 0 else "INFO",
+            category="SYNC",
+            title="数据同步自动恢复与锚点对齐",
+            detail="；".join(notes),
+            trade_date=str(sync_res.get("latest_bm_date")) if sync_res.get("latest_bm_date") else None,
+        )
 
     from src.llm.client import is_llm_configured
     from src.llm.event_auditor import review_events_with_llm
     from src.llm.report_auditor import sync_quarterly_report_audits
     from src.pipeline.daily_run import run_daily_engine
 
-    jjgg_since = today - timedelta(days=90)
+    event_today = today_shanghai()
+    jjgg_since = event_today - timedelta(days=90)
     llm_ready = is_llm_configured()
     print(f"[PIPELINE] Running daily_run with real data & targeted JJGG events (llm={'ON' if llm_ready else 'OFF'})...")
-    res = run_daily_engine(
-        duckdb_path=duckdb_path,
-        sqlite_path=sqlite_path,
-        event_fetcher=lambda codes: fetch_jjgg_events_batch(
-            codes,
-            since_date=jjgg_since,
-            max_workers=max_workers,
-            include_review_candidates=llm_ready,
-        ),
-        report_auditor=(
-            (lambda codes, as_of: sync_quarterly_report_audits(codes, as_of_date=as_of, sqlite_path=sqlite_path))
-            if llm_ready
-            else None
-        ),
-        event_reviewer=(
-            (lambda ev_df, as_of: review_events_with_llm(ev_df, as_of_date=as_of, sqlite_path=sqlite_path))
-            if llm_ready
-            else None
-        ),
-        briefing_use_llm=llm_ready,
-        skip_if_already_generated=skip_if_already_generated and not force,
-    )
+    try:
+        res = run_daily_engine(
+            duckdb_path=duckdb_path,
+            sqlite_path=sqlite_path,
+            event_fetcher=lambda codes: fetch_jjgg_events_batch(
+                codes,
+                since_date=jjgg_since,
+                max_workers=max_workers,
+                include_review_candidates=llm_ready,
+            ),
+            report_auditor=(
+                (
+                    lambda codes, as_of: sync_quarterly_report_audits(
+                        codes, as_of_date=as_of + timedelta(days=1), sqlite_path=sqlite_path
+                    )
+                )
+                if llm_ready
+                else None
+            ),
+            event_reviewer=(
+                (
+                    lambda ev_df, as_of: review_events_with_llm(
+                        ev_df, as_of_date=as_of, sqlite_path=sqlite_path, inclusive=True
+                    )
+                )
+                if llm_ready
+                else None
+            ),
+            event_as_of_date=event_today,
+            event_inclusive=True,
+            briefing_use_llm=llm_ready,
+            skip_if_already_generated=skip_if_already_generated and not force,
+        )
+    except Exception as exc:
+        err_msg = f"数据校验或推荐流水线失败：{exc}"
+        set_sync_health(
+            sqlite_path,
+            status="error",
+            message=err_msg,
+            source=source,
+            expected_date=expected.isoformat() if expected else None,
+        )
+        record_system_log(
+            sqlite_path,
+            level="ERROR",
+            category="PIPELINE",
+            title="数据下载/推荐流水线失败 · 未交付新推荐",
+            detail=str(exc),
+            trade_date=expected.isoformat() if expected else None,
+        )
+        raise
+
     if res.get("skipped"):
         print(f"[SKIP] {res['reason']}")
+        set_sync_health(
+            sqlite_path,
+            status="ok",
+            message=f"数据已是最新（{res.get('trade_date')}），无需重复生成。",
+            source=source,
+            trade_date=res.get("trade_date"),
+        )
         return res
+
+    red_cnt = sum(1 for a in (res.get("alerts") or []) if a.get("severity") == "RED")
+    top_codes = ", ".join(f"{r['fund_code']} {r['fund_name']}" for r in (res.get("recommendations") or []))
+    set_sync_health(
+        sqlite_path,
+        status="ok",
+        message=f"同步与推荐完成（{res['trade_date']}）：合格 {res['eligible_count']} 只，避雷 {res['veto_count']} 只，红灯预警 {red_cnt} 条。",
+        source=source,
+        trade_date=res["trade_date"],
+        stats={
+            "eligible_count": res["eligible_count"],
+            "veto_count": res["veto_count"],
+            "red_alerts": red_cnt,
+            "failed_nav_count": int(sync_res.get("failed_count") or 0),
+        },
+    )
+    record_system_log(
+        sqlite_path,
+        level="INFO",
+        category="PIPELINE",
+        title=f"数据同步与推荐交付完成（{res['trade_date']}）",
+        detail=(
+            f"合格池 {res['eligible_count']} 只 · Top-3: {top_codes or '无'} · "
+            f"避雷 {res['veto_count']} 只 · 红灯预警 {red_cnt} 条"
+        ),
+        trade_date=res["trade_date"],
+    )
+    ev_failed = int(res.get("event_fetch_failed") or 0)
+    if ev_failed > 0:
+        record_system_log(
+            sqlite_path,
+            level="WARN",
+            category="SYNC",
+            title=f"{ev_failed} 只基金公告核验失败",
+            detail="公告接口单只抓取失败，已按保守风控规则标为“未核验”并排除出今日推荐。",
+            trade_date=res["trade_date"],
+        )
 
     print(
         f"[DONE] trade_date={res['trade_date']} | eligible={res['eligible_count']} | "

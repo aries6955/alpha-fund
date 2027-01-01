@@ -1,7 +1,13 @@
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import sqlite3
+from typing import Any
+from zoneinfo import ZoneInfo
 from src.config import SQLITE_PATH
+
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+_SYNC_HEALTH_KEY = "sync_health_status"
 
 SQLITE_DDL = """
 PRAGMA journal_mode = WAL;
@@ -173,6 +179,18 @@ CREATE TABLE IF NOT EXISTS ai_review_reports (
     user_decision TEXT NOT NULL DEFAULT 'PENDING',
     user_note TEXT
 );
+
+CREATE TABLE IF NOT EXISTS system_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    level TEXT NOT NULL,
+    category TEXT NOT NULL,
+    title TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    trade_date TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_system_logs_id_desc ON system_logs(id DESC);
 """
 
 
@@ -253,3 +271,153 @@ def activate_evolution_version(version_id: str, db_path: Path | str = SQLITE_PAT
         return dict(row) if row else None
     finally:
         con.close()
+
+
+def _now_shanghai_str() -> str:
+    return datetime.now(_SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def record_system_log(
+    db_path: Path | str = SQLITE_PATH,
+    *,
+    level: str,
+    category: str,
+    title: str,
+    detail: str,
+    trade_date: str | None = None,
+    max_rows: int = 500,
+) -> None:
+    """Persist an important operational event (sync failure, recovery, alignment, schedule, config) to SQLite."""
+    lvl = str(level or "INFO").upper()
+    if lvl not in {"ERROR", "WARN", "INFO"}:
+        lvl = "INFO"
+    cat = str(category or "SYSTEM").upper()[:24]
+    title_s = str(title or "").strip()[:160]
+    detail_s = str(detail or "").strip()[:1200]
+    ts = _now_shanghai_str()
+    try:
+        init_sqlite(db_path)
+        con = get_sqlite_connection(db_path)
+        try:
+            con.execute(
+                """
+                INSERT INTO system_logs (level, category, title, detail, trade_date, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (lvl, cat, title_s, detail_s, trade_date, ts),
+            )
+            if max_rows > 0:
+                con.execute(
+                    """
+                    DELETE FROM system_logs
+                    WHERE id NOT IN (SELECT id FROM system_logs ORDER BY id DESC LIMIT ?)
+                    """,
+                    (max_rows,),
+                )
+            con.commit()
+        finally:
+            con.close()
+    except Exception:
+        # Logging must never break the main pipeline
+        pass
+
+
+def list_system_logs(
+    db_path: Path | str = SQLITE_PATH,
+    *,
+    level: str = "ALL",
+    category: str = "ALL",
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Return newest-first important system logs for the admin Control Center."""
+    init_sqlite(db_path)
+    clauses: list[str] = []
+    params: list[Any] = []
+    lvl = str(level or "ALL").upper()
+    if lvl in {"ERROR", "WARN", "INFO"}:
+        clauses.append("level = ?")
+        params.append(lvl)
+    cat = str(category or "ALL").upper()
+    if cat and cat != "ALL":
+        clauses.append("category = ?")
+        params.append(cat)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    lim = max(1, min(int(limit), 200))
+    con = get_sqlite_connection(db_path)
+    try:
+        rows = con.execute(
+            f"SELECT id, level, category, title, detail, trade_date, created_at FROM system_logs {where} ORDER BY id DESC LIMIT ?",
+            (*params, lim),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+def set_sync_health(
+    db_path: Path | str = SQLITE_PATH,
+    *,
+    status: str,
+    message: str,
+    source: str = "scheduler",
+    trade_date: str | None = None,
+    expected_date: str | None = None,
+    stats: dict[str, Any] | None = None,
+) -> None:
+    """Persist latest data sync health status in app_settings so Web pages can display download failure banners."""
+    st = "error" if str(status).lower() == "error" else "ok"
+    ts = _now_shanghai_str()
+    payload = {
+        "status": st,
+        "message": str(message or "").strip()[:500],
+        "source": str(source or "scheduler")[:24],
+        "trade_date": trade_date,
+        "expected_date": expected_date,
+        "updated_at": ts,
+        "stats": stats or {},
+    }
+    try:
+        init_sqlite(db_path)
+        con = get_sqlite_connection(db_path)
+        try:
+            con.execute(
+                """
+                INSERT INTO app_settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+                """,
+                (_SYNC_HEALTH_KEY, json.dumps(payload, ensure_ascii=False), ts),
+            )
+            con.commit()
+        finally:
+            con.close()
+    except Exception:
+        pass
+
+
+def get_sync_health(db_path: Path | str = SQLITE_PATH) -> dict[str, Any]:
+    """Return latest persisted data sync health status (safe for public banner display)."""
+    default = {
+        "status": "unknown",
+        "message": "",
+        "source": None,
+        "trade_date": None,
+        "expected_date": None,
+        "updated_at": None,
+        "stats": {},
+    }
+    try:
+        init_sqlite(db_path)
+        con = get_sqlite_connection(db_path)
+        try:
+            row = con.execute("SELECT value FROM app_settings WHERE key = ?", (_SYNC_HEALTH_KEY,)).fetchone()
+        finally:
+            con.close()
+        if not row or not row["value"]:
+            return default
+        data = json.loads(row["value"])
+        if not isinstance(data, dict):
+            return default
+        return {**default, **data}
+    except Exception:
+        return default

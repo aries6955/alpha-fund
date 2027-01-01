@@ -124,3 +124,16 @@ class SystemHealthOut(BaseModel):
     active_evolution_version: str
     duckdb_size_mb: float
     sqlite_size_mb: float
+    sync_status: str = "unknown"
+    sync_error_message: str | None = None
+    sync_updated_at: str | None = None
+
+
+class SystemLogOut(BaseModel):
+    id: int
+    level: str
+    category: str
+    title: str
+    detail: str
+    trade_date: str | None = None
+    created_at: str

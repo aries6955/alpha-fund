@@ -17,7 +17,7 @@
 | `src/llm/report_auditor.py` | Stage-1 严格 JSON Schema 季报 PDF 抽取（正向语义、盈利投资者占比、风格漂移、经理变更 + 原文引用） | VPS 季报窗口 |
 | `src/notify/webhook.py` | 可选 Webhook 通知卡片推送（飞书等） | VPS 盘后调度容器 |
 | `src/pipeline/daily_run.py` | 每日收盘后一键编排：清洗 → 打分 → 精准公告抓取 → 否决 → 产出 Top-3 推荐 → 刷新跟踪池与预警 | VPS 盘后调度容器 |
-| `src/pipeline/scheduler.py` | 纯标准库每日交易日定时调度守护进程（`Asia/Shanghai 21:30`，非交易日自动跳过） | VPS 常驻调度容器 |
+| `src/pipeline/scheduler.py` | 纯标准库每日交易日盘前定时调度守护进程（`Asia/Shanghai 08:15`，非交易日自动跳过） | VPS 常驻调度容器 |
 | `src/web/` | 轻量 `FastAPI + Jinja2 + AmberFund CSS + ECharts` 浅色侧边栏工作台（`app.py`、`api.py`、`auth.py`、`jobs.py`、`labels.py`、`schemas.py`），`< 150MB` RSS；`/system` 及全部写接口启用管理员密码鉴权 | VPS 常驻 Web 容器 |
 | `src/evolution/` | Layer 4 离线慢进化（`slow_evolve.py`、`gates.py`）与人工闭环复盘体检（`ai_reviewer.py`，反事实避雷检验 + 因子 Rank IC + 规则/AI 双模式建议） | 本地 PC / Web 控制中心 |
 

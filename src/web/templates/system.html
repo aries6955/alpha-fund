@@ -62,11 +62,89 @@
         <button class="btn" onclick="testLlm()">测试</button>
       </div>
       <div style="display:flex; align-items:center; gap:6px;">
+        <span class="muted">数据同步：</span>
+        {% if health.sync_status == 'error' %}
+          <span class="badge badge-red"><span class="dot dot-red"></span>数据下载失败</span>
+        {% elif health.sync_status == 'ok' %}
+          <span class="badge badge-green"><span class="dot dot-green"></span>正常</span>
+        {% else %}
+          <span class="badge badge-stone">待首次同步</span>
+        {% endif %}
+      </div>
+      {% if integration.webhook_configured %}
+      <div style="display:flex; align-items:center; gap:6px;">
         <span class="muted">消息推送：</span>
-        <span class="badge {% if integration.webhook_configured %}badge-green{% else %}badge-stone{% endif %}">{% if integration.webhook_configured %}已配置{% else %}未配置{% endif %}</span>
+        <span class="badge badge-green">已配置</span>
         <button class="btn btn-xs" type="button" onclick="testWebhook()">测试</button>
       </div>
+      {% endif %}
       <div class="muted">库占用：<strong class="mono" style="color:var(--text);">{{ '%.1f' % (health.duckdb_size_mb + health.sqlite_size_mb) }} MB</strong></div>
+    </div>
+  </div>
+
+  <!-- Important Persistent System Logs -->
+  <div id="important-logs" class="card card-lg">
+    <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; margin-bottom:12px;">
+      <div>
+        <h2 class="font-display" style="margin:0; font-size:18px; font-weight:600;">重要运行日志</h2>
+        <div class="muted" style="margin-top:2px;">记录定时调度、数据下载失败、限流补抓恢复、锚点自愈对齐与方案变更（自动保留最近 500 条）</div>
+      </div>
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <div class="seg-group" id="log-level-tabs" role="tablist" aria-label="日志级别筛选">
+          <button type="button" class="seg-item active" data-level="ALL" onclick="loadSystemLogs('ALL', this)">全部</button>
+          <button type="button" class="seg-item" data-level="ERROR" onclick="loadSystemLogs('ERROR', this)">错误</button>
+          <button type="button" class="seg-item" data-level="WARN" onclick="loadSystemLogs('WARN', this)">警告</button>
+          <button type="button" class="seg-item" data-level="INFO" onclick="loadSystemLogs('INFO', this)">信息</button>
+        </div>
+        <button type="button" class="btn" onclick="loadSystemLogs(currentLogLevel)">刷新日志</button>
+      </div>
+    </div>
+
+    {% set _cat_map = {
+      'INTEGRITY': '数据校验',
+      'SYNC': '数据同步',
+      'PIPELINE': '推荐流水线',
+      'SCHEDULER': '定时调度',
+      'EVOLUTION': '权重方案'
+    } %}
+    <div class="table-wrap" style="border:1px solid var(--outline-variant); border-radius:var(--radius); max-height:360px; overflow-y:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:155px;">时间</th>
+            <th style="width:76px;">级别</th>
+            <th style="width:96px;">模块</th>
+            <th>事件与详情</th>
+          </tr>
+        </thead>
+        <tbody id="system-logs-tbody">
+          {% if system_logs %}
+            {% for log in system_logs %}
+              <tr>
+                <td class="mono muted" style="white-space:nowrap;">{{ log.created_at }}</td>
+                <td>
+                  {% if log.level == 'ERROR' %}
+                    <span class="badge badge-red">错误</span>
+                  {% elif log.level == 'WARN' %}
+                    <span class="badge badge-yellow">警告</span>
+                  {% else %}
+                    <span class="badge badge-green">信息</span>
+                  {% endif %}
+                </td>
+                <td><span class="badge badge-stone badge-sm">{{ _cat_map.get(log.category, log.category) }}</span></td>
+                <td>
+                  <div style="font-weight:600; color:var(--text);">{{ log.title }}</div>
+                  <div class="muted" style="margin-top:2px; word-break:break-word;">{{ log.detail }}</div>
+                </td>
+              </tr>
+            {% endfor %}
+          {% else %}
+            <tr>
+              <td colspan="4" class="muted" style="text-align:center; padding:22px;">暂无重要运行日志（执行一次数据同步或定时调度后将自动记录）</td>
+            </tr>
+          {% endif %}
+        </tbody>
+      </table>
     </div>
   </div>
 
@@ -310,6 +388,7 @@
         setTimeout(() => location.reload(), 900);
       } else if (s.status === "error") {
         showToast("更新失败，请查看日志", "err");
+        loadSystemLogs(currentLogLevel);
       }
     }
 
@@ -330,6 +409,79 @@
       renderJobState(await resp.json());
       showToast(mode === "full" ? "已排队全量更新" : "已排队快速更新");
       pollJob();
+    }
+
+    const LOG_CAT_ZH = {
+      INTEGRITY: "数据校验",
+      SYNC: "数据同步",
+      PIPELINE: "推荐流水线",
+      SCHEDULER: "定时调度",
+      EVOLUTION: "权重方案"
+    };
+    let currentLogLevel = "ALL";
+
+    async function loadSystemLogs(level = "ALL", tabEl = null) {
+      currentLogLevel = level;
+      if (tabEl) {
+        document.querySelectorAll("#log-level-tabs .seg-item").forEach(b => b.classList.remove("active"));
+        tabEl.classList.add("active");
+      }
+      const resp = await fetch(`/api/v1/system/logs?level=${encodeURIComponent(level)}&limit=50`);
+      if (!resp.ok) {
+        showToast("加载日志失败", "err");
+        return;
+      }
+      const rows = await resp.json();
+      const tbody = document.getElementById("system-logs-tbody");
+      tbody.innerHTML = "";
+      if (!rows.length) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 4;
+        td.className = "muted";
+        td.style.textAlign = "center";
+        td.style.padding = "22px";
+        td.textContent = "当前筛选条件下暂无重要运行日志";
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+        return;
+      }
+      for (const r of rows) {
+        const tr = document.createElement("tr");
+
+        const tdTime = document.createElement("td");
+        tdTime.className = "mono muted";
+        tdTime.style.whiteSpace = "nowrap";
+        tdTime.textContent = r.created_at;
+
+        const tdLvl = document.createElement("td");
+        const lvlBadge = document.createElement("span");
+        lvlBadge.className = r.level === "ERROR" ? "badge badge-red" : (r.level === "WARN" ? "badge badge-yellow" : "badge badge-green");
+        lvlBadge.textContent = r.level === "ERROR" ? "错误" : (r.level === "WARN" ? "警告" : "信息");
+        tdLvl.appendChild(lvlBadge);
+
+        const tdCat = document.createElement("td");
+        const catBadge = document.createElement("span");
+        catBadge.className = "badge badge-stone badge-sm";
+        catBadge.textContent = LOG_CAT_ZH[r.category] || r.category;
+        tdCat.appendChild(catBadge);
+
+        const tdMsg = document.createElement("td");
+        const titleDiv = document.createElement("div");
+        titleDiv.style.fontWeight = "600";
+        titleDiv.style.color = "var(--text)";
+        titleDiv.textContent = r.title;
+        const detailDiv = document.createElement("div");
+        detailDiv.className = "muted";
+        detailDiv.style.marginTop = "2px";
+        detailDiv.style.wordBreak = "break-word";
+        detailDiv.textContent = r.detail;
+        tdMsg.appendChild(titleDiv);
+        tdMsg.appendChild(detailDiv);
+
+        tr.append(tdTime, tdLvl, tdCat, tdMsg);
+        tbody.appendChild(tr);
+      }
     }
 
     async function logoutAdmin() {

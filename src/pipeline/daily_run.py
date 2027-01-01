@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 
 from src.config import BENCHMARK_CODE, BOND_PROXY_CODE, DUCKDB_PATH, SECTOR_CODES, SQLITE_PATH
+from src.data.direct_fetcher import DataIntegrityError
 from src.db.duckdb_client import get_duckdb_connection, init_duckdb
 from src.db.sqlite_client import get_active_evolution_version, get_sqlite_connection, init_sqlite
 from src.llm.daily_briefing import generate_and_save_daily_briefing
@@ -36,7 +37,10 @@ def run_daily_engine(
     skip_if_already_generated: bool = False,
     report_auditor: Callable[[list[str], date], dict[str, Any]] | None = None,
     event_reviewer: Callable[[pd.DataFrame | None, date], tuple[pd.DataFrame, dict[str, Any]]] | None = None,
+    event_as_of_date: date | None = None,
+    event_inclusive: bool = False,
     briefing_use_llm: bool = False,
+    min_latest_nav_coverage: float = 0.85,
 ) -> dict[str, Any]:
     """
     Execute the complete v2.0 daily recommendation & tracked-fund turning-point alert pipeline:
@@ -100,7 +104,8 @@ def run_daily_engine(
 
     eq_sectors = [sc for sc in SECTOR_CODES if sc != BOND_PROXY_CODE]
     sec_df = idx_raw[idx_raw["index_code"].isin(eq_sectors)]
-    sec_close = sec_df.pivot(index="trade_date", columns="index_code", values="close").sort_index().ffill()
+    sec_close_raw = sec_df.pivot(index="trade_date", columns="index_code", values="close").sort_index()
+    sec_close = sec_close_raw.ffill()
     sec_ret = sec_df.pivot(index="trade_date", columns="index_code", values="pct_change").sort_index().fillna(0.0)
     bm_df = idx_raw[idx_raw["index_code"] == BENCHMARK_CODE].set_index("trade_date").sort_index()
 
@@ -116,12 +121,33 @@ def run_daily_engine(
     latest_date = dates[-1]
     latest_date_str = str(latest_date)
 
+    # Strict fail-closed alignment & completeness gate on latest_date (never deliver recommendations on broken data)
+    missing_sec_latest = [
+        str(c)
+        for c in sec_close_raw.columns
+        if latest_date not in sec_close_raw.index or pd.isna(sec_close_raw.loc[latest_date, c])
+    ]
+    if missing_sec_latest:
+        raise DataIntegrityError(
+            f"最新交易日 {latest_date_str} 行业指数未对齐/缺失 ({', '.join(missing_sec_latest)})，已拒绝交付推荐。"
+        )
+
+    raw_latest_notna = f_nav_raw.loc[latest_date, valid_cols].notna() if valid_cols else pd.Series(dtype=bool)
+    latest_nav_coverage = float(raw_latest_notna.mean()) if len(valid_cols) else 0.0
+    if latest_nav_coverage < min_latest_nav_coverage:
+        raise DataIntegrityError(
+            f"最新交易日 {latest_date_str} 真实基金净值覆盖率不足 "
+            f"({latest_nav_coverage:.1%} < {min_latest_nav_coverage:.0%})，已拒绝交付推荐。"
+        )
+
     # Layer 0: Causal 242d vol >= 12% pseudo-bond filter
     elig_mask, vol_242 = filter_high_equity_by_causal_vol(f_ret, min_ann_vol=0.12, window=242, min_periods=120)
     eligible_codes = [c for c in elig_mask.index if bool(elig_mask[c])]
-    # Require a complete (gap-free) trailing window so Comp3 never needs back-filled data.
+    # Require a complete trailing window AND a real (non-ffilled) NAV on latest_date so no fund gets a fake 0% return.
     full_window = f_nav.iloc[-242:].notna().all()
-    eligible_codes = [c for c in eligible_codes if bool(full_window.get(c, False))]
+    eligible_codes = [
+        c for c in eligible_codes if bool(full_window.get(c, False)) and bool(raw_latest_notna.get(c, False))
+    ]
 
     # Guoxin 4-indicator sector crowding on latest date
     overheated_sectors: set[str] = set()
@@ -221,10 +247,11 @@ def run_daily_engine(
         unverified_codes = failed_codes & set(cand_codes)
 
     # Optional LLM semantic second-review on complex/risk announcements (never blocks pipeline on failure)
+    ev_ref_date = event_as_of_date or latest_date
     event_audit_stats: dict[str, Any] = {"skipped": True}
     if event_reviewer is not None and events_df is not None:
         try:
-            events_df, event_audit_stats = event_reviewer(events_df, latest_date)
+            events_df, event_audit_stats = event_reviewer(events_df, ev_ref_date)
         except Exception as exc:
             event_audit_stats = {"skipped": False, "error": str(exc)}
 
@@ -235,12 +262,12 @@ def run_daily_engine(
             dict.fromkeys(cand_codes[skip_n : skip_n + 25] + active_codes)
         )
         try:
-            report_audit_stats = report_auditor(priority_report_codes, latest_date)
+            report_audit_stats = report_auditor(priority_report_codes, ev_ref_date)
         except Exception as exc:
             report_audit_stats = {"skipped": False, "error": str(exc)}
 
-    cap_map, self_map = build_active_event_maps(events_df, latest_date)
-    fund_risk_map = build_active_risk_event_map(events_df, latest_date)
+    cap_map, self_map = build_active_event_maps(events_df, ev_ref_date, inclusive=event_inclusive)
+    fund_risk_map = build_active_risk_event_map(events_df, ev_ref_date, inclusive=event_inclusive)
     llm_veto_map, llm_audit_map = load_latest_llm_audits(sqlite_path)
     recs, veto_logs = select_top3_with_vetos(
         comp3_df=comp3_df,

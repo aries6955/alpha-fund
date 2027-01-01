@@ -20,9 +20,17 @@ def csrc_2026_fee_tier_hint(days_since_first_rec: int) -> str:
     return f"距首推 {days_since_first_rec} 天 (满180天, 0%惩罚赎回费)"
 
 
-def build_active_event_maps(events_df: pd.DataFrame, trade_date: date) -> tuple[dict[str, str], dict[str, str]]:
+def build_active_event_maps(
+    events_df: pd.DataFrame,
+    trade_date: date,
+    *,
+    inclusive: bool = False,
+) -> tuple[dict[str, str], dict[str, str]]:
     """
-    Build active CAP_LIMIT (40d window) and SELF_BUY (60d window) maps strictly causal (event_date < trade_date).
+    Build active CAP_LIMIT (40d window) and SELF_BUY (60d window) maps.
+    - Default (`inclusive=False`): strictly causal `event_date < trade_date` for offline backtests.
+    - Live pre-market / post-close (`inclusive=True`): includes already-published `event_date <= trade_date`
+      (e.g., T+1 07:30 pre-market limit notices before T+1 15:00 order cutoff).
     Returns (cap_limit_map, self_buy_map) mapping fund_code -> event title + date.
     """
     cap_map: dict[str, str] = {}
@@ -33,8 +41,8 @@ def build_active_event_maps(events_df: pd.DataFrame, trade_date: date) -> tuple[
     for _, row in events_df.iterrows():
         fc = str(row["fund_code"])
         ev_dt = pd.to_datetime(row["date"]).date()
-        if ev_dt >= trade_date:
-            continue  # strict T+1 causality
+        if ev_dt > trade_date if inclusive else ev_dt >= trade_date:
+            continue
         age = (trade_date - ev_dt).days
         etype = str(row["event"])
         desc = f"{ev_dt} {row.get('title', etype)}"
@@ -49,8 +57,10 @@ def build_active_risk_event_map(
     events_df: pd.DataFrame | None,
     trade_date: date,
     window_days: int = 45,
+    *,
+    inclusive: bool = False,
 ) -> dict[str, str]:
-    """Build active FUND_RISK event map (manager departure, liquidation warning, massive redemption) strictly causal."""
+    """Build active FUND_RISK event map (manager departure, liquidation warning, massive redemption)."""
     risk_map: dict[str, str] = {}
     if events_df is None or events_df.empty:
         return risk_map
@@ -60,8 +70,8 @@ def build_active_risk_event_map(
             continue
         fc = str(row["fund_code"])
         ev_dt = pd.to_datetime(row["date"]).date()
-        if ev_dt >= trade_date:
-            continue  # strict T+1 causality
+        if ev_dt > trade_date if inclusive else ev_dt >= trade_date:
+            continue
         age = (trade_date - ev_dt).days
         if age <= window_days:
             desc = f"{ev_dt} {row.get('title', 'FUND_RISK')}"

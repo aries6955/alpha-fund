@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from src.data.calendar import is_a_share_trading_day
 from src.config import DUCKDB_PATH, SQLITE_PATH
 from src.data.direct_fetcher import run_sync_and_daily
+from src.db.sqlite_client import record_system_log, set_sync_health
 from src.notify.dispatch import notify_failure
 from src.web.jobs import run_pending_job
 
@@ -51,12 +52,13 @@ def _scheduled_run(limit, lookback_days, max_workers) -> None:
         respect_calendar=True,
         skip_if_already_generated=True,
         require_fresh=True,
+        source="scheduler",
     )
 
 
 def run_scheduler_loop(
-    hour: int = 22,
-    minute: int = 30,
+    hour: int = 8,
+    minute: int = 15,
     limit: int | None = None,
     lookback_days: int = 600,
     max_workers: int = 12,
@@ -76,6 +78,8 @@ def run_scheduler_loop(
             _scheduled_run(limit, lookback_days, max_workers)
         except Exception as exc:
             print(f"[SCHEDULER][ERROR] Startup run failed: {exc}", flush=True)
+            set_sync_health(SQLITE_PATH, status="error", message=f"启动补跑失败：{exc}", source="scheduler")
+            record_system_log(SQLITE_PATH, level="ERROR", category="SCHEDULER", title="启动补跑任务失败", detail=str(exc))
             notify_failure(f"启动补跑失败：{exc}")
 
     while not _STOP:
@@ -100,13 +104,15 @@ def run_scheduler_loop(
             _scheduled_run(limit, lookback_days, max_workers)
         except Exception as exc:
             print(f"[SCHEDULER][ERROR] Daily job failed for {today}: {exc}", flush=True)
+            set_sync_health(SQLITE_PATH, status="error", message=f"{today} 定时数据下载失败：{exc}", source="scheduler")
+            record_system_log(SQLITE_PATH, level="ERROR", category="SCHEDULER", title=f"{today} 定时调度任务失败", detail=str(exc))
             notify_failure(f"{today} 每日任务失败：{exc}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Daily A-share trading-day scheduler")
-    parser.add_argument("--hour", type=int, default=int(os.getenv("DAILY_RUN_HOUR", "22")))
-    parser.add_argument("--minute", type=int, default=int(os.getenv("DAILY_RUN_MINUTE", "30")))
+    parser.add_argument("--hour", type=int, default=int(os.getenv("DAILY_RUN_HOUR", "8")))
+    parser.add_argument("--minute", type=int, default=int(os.getenv("DAILY_RUN_MINUTE", "15")))
     parser.add_argument("--limit", type=int, default=int(os.getenv("DAILY_RUN_LIMIT", "0")))
     parser.add_argument("--lookback-days", type=int, default=int(os.getenv("DAILY_RUN_LOOKBACK_DAYS", "600")))
     parser.add_argument("--workers", type=int, default=int(os.getenv("DAILY_RUN_WORKERS", "12")))
