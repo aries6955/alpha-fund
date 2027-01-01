@@ -1,16 +1,22 @@
 """Layer 3 (Stage-1 Only): Strict Schema-Bound LLM Quarterly Report Auditor with Citation-Span Guardrail."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import argparse
+from datetime import date, datetime, timedelta, timezone
 import json
+import logging
 from pathlib import Path
-from typing import Literal
+from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, Field, field_validator
-import requests
 
-from src.config import LLM_API_KEY, LLM_BASE_URL, LLM_FAST_MODEL, SQLITE_PATH
-from src.db.sqlite_client import get_sqlite_connection
+from src.config import LLM_MAX_DAILY_REPORT_AUDITS, SQLITE_PATH
+from src.data.calendar import today_shanghai
+from src.data.report_fetcher import fetch_document_text, fetch_jjgg_periodic_reports
+from src.db.sqlite_client import get_sqlite_connection, init_sqlite
+from src.llm.client import chat_completion_json, get_llm_config
+
+logger = logging.getLogger(__name__)
 
 
 class QuarterlyReportAuditSchema(BaseModel):
@@ -32,7 +38,9 @@ class QuarterlyReportAuditSchema(BaseModel):
     def quotes_must_be_non_empty(cls, v: list[str]) -> list[str]:
         cleaned = [q.strip() for q in v if q and len(q.strip()) >= 8]
         if not cleaned:
-            raise ValueError("evidence_quotes must contain at least one verbatim quote (>=8 chars) to prevent hallucination.")
+            raise ValueError(
+                "evidence_quotes must contain at least one verbatim quote (>=8 chars) to prevent hallucination."
+            )
         return cleaned
 
     def triggers_hard_veto(self) -> bool:
@@ -118,48 +126,188 @@ def load_latest_llm_audits(db_path: Path | str = SQLITE_PATH) -> tuple[dict[str,
     return veto_map, audit_map
 
 
+def _load_existing_audit_keys(db_path: Path | str = SQLITE_PATH) -> set[tuple[str, str]]:
+    con = get_sqlite_connection(db_path)
+    try:
+        rows = con.execute("SELECT fund_code, report_period FROM llm_report_audits").fetchall()
+    finally:
+        con.close()
+    return {(str(r["fund_code"]), str(r["report_period"])) for r in rows}
+
+
 def audit_report_text_with_llm(
     fund_code: str,
     report_period: str,
     report_excerpt: str,
-    api_key: str = LLM_API_KEY,
-    base_url: str = LLM_BASE_URL,
-    model: str = LLM_FAST_MODEL,
+    api_key: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
 ) -> QuarterlyReportAuditSchema | None:
     """Call OpenAI-compatible LLM strictly for Stage-1 JSON extraction; returns None if API key unset or invalid."""
-    if not api_key or not report_excerpt.strip():
+    conf = get_llm_config(api_key=api_key, base_url=base_url)
+    if not conf.api_key or not report_excerpt.strip():
         return None
 
     system_prompt = (
         "你是公募基金定期报告风控审计员。请严格根据提供的报告原文抽取结构化 JSON，"
-        "不得编造原文中不存在的数字或句子。evidence_quotes 必须逐字摘录原文句子。"
+        "不得编造原文中不存在的数字或句子，绝不预测未来净值也不给仓位建议。"
+        "evidence_quotes 必须逐字摘录原文句子（每条至少 8 个字符）。"
+        "判断要点：是否发生风格大幅漂移（style_drift_risk=HIGH）、基金经理离任/变更（manager_change_risk=true）、"
+        "清盘预警/连续低于5000万元/单一持有人占比过高等重大风险（veto_recommended=true）。"
         "仅返回合法 JSON，字段包含: fund_code, report_period, pos_tone_score(0-1), "
         "profitable_investor_ratio(0-1或null), stock_turnover_pct(数值或null), "
         "style_drift_risk(LOW/MEDIUM/HIGH), manager_change_risk(bool), "
-        "veto_recommended(bool), summary_zh, evidence_quotes(非空字符串数组)。"
+        "veto_recommended(bool), summary_zh(简洁中文摘要), evidence_quotes(非空字符串数组)。"
     )
     user_prompt = f"基金代码: {fund_code}\n报告期: {report_period}\n报告节选:\n{report_excerpt[:6000]}"
 
-    try:
-        resp = requests.post(
-            f"{base_url.rstrip('/')}/v1/chat/completions",
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json={
-                "model": model,
-                "temperature": 0.0,
-                "response_format": {"type": "json_object"},
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-            },
-            timeout=25,
-        )
-        resp.raise_for_status()
-        content = resp.json()["choices"][0]["message"]["content"]
-        parsed = json.loads(content)
-        parsed["fund_code"] = fund_code
-        parsed["report_period"] = report_period
-        return QuarterlyReportAuditSchema.model_validate(parsed)
-    except Exception:
+    parsed = chat_completion_json(
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        model=model or conf.fast_model,
+        temperature=0.0,
+        timeout=conf.timeout_sec,
+        api_key=conf.api_key,
+        base_url=conf.base_url,
+    )
+    if not parsed:
         return None
+    try:
+        parsed["fund_code"] = str(fund_code)
+        parsed["report_period"] = str(report_period)
+        return QuarterlyReportAuditSchema.model_validate(parsed)
+    except Exception as exc:
+        logger.warning("Quarterly report audit schema validation failed for %s: %s", fund_code, exc)
+        return None
+
+
+def sync_quarterly_report_audits(
+    fund_codes: list[str],
+    *,
+    as_of_date: date | None = None,
+    sqlite_path: Path | str = SQLITE_PATH,
+    max_new_audits: int = LLM_MAX_DAILY_REPORT_AUDITS,
+    lookback_days: int = 160,
+    report_list_fetcher: Callable[..., list[dict[str, Any]]] | None = None,
+    document_text_fetcher: Callable[..., str] | None = None,
+    llm_auditor: Callable[..., QuarterlyReportAuditSchema | None] | None = None,
+) -> dict[str, Any]:
+    """
+    Incrementally fetch and audit the latest causal periodic report for prioritized funds.
+    - Strictly point-in-time: only audits reports published strictly before `as_of_date`.
+    - Cached by `(fund_code, report_period)` in SQLite: zero duplicate LLM calls.
+    - Single fund failure never interrupts the batch.
+    """
+    init_sqlite(sqlite_path)
+    if llm_auditor is None and not get_llm_config().configured:
+        return {
+            "skipped": True,
+            "reason": "llm_not_configured",
+            "audited": 0,
+            "skipped_cached": 0,
+            "skipped_no_report": 0,
+            "failed": 0,
+            "vetoed": 0,
+        }
+
+    ref_dt = as_of_date or today_shanghai()
+    since_dt = ref_dt - timedelta(days=lookback_days)
+    existing_keys = _load_existing_audit_keys(sqlite_path)
+    list_fn = report_list_fetcher or fetch_jjgg_periodic_reports
+    text_fn = document_text_fetcher or fetch_document_text
+    audit_fn = llm_auditor or audit_report_text_with_llm
+
+    audited = 0
+    skipped_cached = 0
+    skipped_no_report = 0
+    failed = 0
+    vetoed = 0
+    seen_codes: set[str] = set()
+
+    for raw_code in fund_codes:
+        fc = str(raw_code).strip()
+        if not fc or fc in seen_codes:
+            continue
+        seen_codes.add(fc)
+        if max_new_audits > 0 and audited >= max_new_audits:
+            break
+
+        try:
+            reports = list_fn(fc, since_date=since_dt, before_date=ref_dt)
+            if not reports:
+                skipped_no_report += 1
+                continue
+            latest = reports[0]
+            period = str(latest["report_period"])
+            if (fc, period) in existing_keys:
+                skipped_cached += 1
+                continue
+
+            excerpt = text_fn(
+                latest["art_id"],
+                pdf_url=latest.get("pdf_url"),
+                fund_code=fc,
+                report_period=period,
+                is_periodic_report=True,
+                max_chars=6000,
+            )
+            if not excerpt or len(excerpt.strip()) < 80:
+                skipped_no_report += 1
+                continue
+
+            result = audit_fn(fc, period, excerpt)
+            if result is None:
+                failed += 1
+                continue
+
+            save_llm_report_audit(result, db_path=sqlite_path)
+            existing_keys.add((fc, period))
+            audited += 1
+            if result.triggers_hard_veto():
+                vetoed += 1
+        except Exception as exc:
+            failed += 1
+            logger.warning("Periodic report audit failed for %s: %s", fc, exc)
+
+    return {
+        "skipped": False,
+        "audited": audited,
+        "skipped_cached": skipped_cached,
+        "skipped_no_report": skipped_no_report,
+        "failed": failed,
+        "vetoed": vetoed,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Incremental Stage-1 LLM periodic report auditor")
+    parser.add_argument("--codes", type=str, default="", help="Comma-separated fund codes (default: ACTIVE tracked + top eligible)")
+    parser.add_argument("--max-new", type=int, default=LLM_MAX_DAILY_REPORT_AUDITS, help="Max new LLM calls in this run")
+    parser.add_argument("--lookback-days", type=int, default=160, help="Report publish date lookback days")
+    args = parser.parse_args()
+
+    init_sqlite(SQLITE_PATH)
+    if args.codes.strip():
+        codes = [c.strip() for c in args.codes.split(",") if c.strip()]
+    else:
+        con = get_sqlite_connection(SQLITE_PATH)
+        try:
+            active = [str(r["fund_code"]) for r in con.execute("SELECT fund_code FROM tracked_funds WHERE status = 'ACTIVE'").fetchall()]
+            recent = [
+                str(r["fund_code"])
+                for r in con.execute(
+                    "SELECT DISTINCT fund_code FROM daily_recommendations ORDER BY trade_date DESC LIMIT 30"
+                ).fetchall()
+            ]
+        finally:
+            con.close()
+        codes = list(dict.fromkeys(active + recent))
+
+    res = sync_quarterly_report_audits(codes, max_new_audits=args.max_new, lookback_days=args.lookback_days)
+    print(f"[REPORT_AUDITOR] {res}")
+
+
+if __name__ == "__main__":
+    main()

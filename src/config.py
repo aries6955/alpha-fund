@@ -44,11 +44,33 @@ CSRC_2026_ACTIVE_REDEMPTION_TIERS = [
     (180, 0.005),  # 30-179 calendar days: >= 0.50%
 ]
 
-# LLM API settings (OpenAI-compatible DeepSeek / Qwen)
-LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://api.deepseek.com")
-LLM_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
-LLM_FAST_MODEL = os.getenv("LLM_FAST_MODEL", "deepseek-chat")
-LLM_REASONING_MODEL = os.getenv("LLM_REASONING_MODEL", "deepseek-reasoner")
+# LLM API settings (any OpenAI-compatible API: OpenAI, DeepSeek, Qwen/DashScope, OpenRouter, Ollama, vLLM, etc.)
+LLM_BASE_URL = (
+    os.getenv("LLM_BASE_URL")
+    or os.getenv("OPENAI_BASE_URL")
+    or "https://api.deepseek.com"
+)
+LLM_API_KEY = (
+    os.getenv("LLM_API_KEY")
+    or os.getenv("OPENAI_API_KEY")
+    or os.getenv("DEEPSEEK_API_KEY")
+    or ""
+)
+LLM_FAST_MODEL = (
+    os.getenv("LLM_FAST_MODEL")
+    or os.getenv("LLM_MODEL")
+    or os.getenv("OPENAI_MODEL")
+    or "deepseek-chat"
+)
+LLM_REASONING_MODEL = (
+    os.getenv("LLM_REASONING_MODEL")
+    or os.getenv("LLM_MODEL")
+    or os.getenv("OPENAI_MODEL")
+    or ("deepseek-reasoner" if "deepseek" in LLM_BASE_URL.lower() else LLM_FAST_MODEL)
+)
+LLM_TIMEOUT_SEC = float(os.getenv("LLM_TIMEOUT_SEC", "35"))
+LLM_MAX_DAILY_REPORT_AUDITS = int(os.getenv("LLM_MAX_DAILY_REPORT_AUDITS", "15"))
+LLM_MAX_DAILY_EVENT_AUDITS = int(os.getenv("LLM_MAX_DAILY_EVENT_AUDITS", "25"))
 WEBHOOK_URL = os.getenv("WEBHOOK_URL", "")
 
 # Web admin protection for /system & mutating API endpoints (public deployment safety)

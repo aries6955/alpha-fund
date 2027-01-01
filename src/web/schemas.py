@@ -31,6 +31,14 @@ class RecommendationOut(BaseModel):
     evolution_version: str
 
 
+class DailyBriefingOut(BaseModel):
+    trade_date: str
+    headline: str
+    summary_md: str
+    used_llm: bool
+    model_name: str | None = None
+
+
 class DashboardOut(BaseModel):
     trade_date: str | None
     thermometer: ThermometerOut | None
@@ -38,6 +46,7 @@ class DashboardOut(BaseModel):
     red_alerts_count: int
     yellow_alerts_count: int
     veto_count: int
+    daily_briefing: DailyBriefingOut | None = None
 
 
 class TrackedFundOut(BaseModel):

@@ -63,7 +63,7 @@
 
       <div style="margin-bottom:14px;">
         <div class="seg-group">
-          {% for r_code, r_label in [('ALL', '全部'), ('SKIP_TOP5_PCT', '涨太猛'), ('CAP_LIMIT', '限购'), ('SELF_BUY', '自购'), ('GUOXIN_CROWD', '太拥挤'), ('LLM_REPORT_VETO', '季报风险'), ('EVENT_UNVERIFIED', '公告未核验')] %}
+          {% for r_code, r_label in [('ALL', '全部'), ('SKIP_TOP5_PCT', '涨太猛'), ('CAP_LIMIT', '限购'), ('SELF_BUY', '自购'), ('GUOXIN_CROWD', '太拥挤'), ('LLM_REPORT_VETO', '季报风险'), ('EVENT_LLM_RISK', '公告风险'), ('EVENT_UNVERIFIED', '公告未核验')] %}
             <a class="seg-item {% if reason == r_code %}active{% endif %}" href="/vetos?reason={{ r_code }}&trade_date={{ trade_date or '' }}&q={{ q }}">{{ r_label }}</a>
           {% endfor %}
         </div>

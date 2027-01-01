@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 import pandas as pd
 from pydantic import BaseModel, Field
 
-from src.config import BENCHMARK_CODE, BOND_PROXY_CODE, DUCKDB_PATH, LLM_API_KEY, SECTOR_CODES, SQLITE_PATH, WEBHOOK_URL
+from src.config import BENCHMARK_CODE, BOND_PROXY_CODE, DUCKDB_PATH, SECTOR_CODES, SQLITE_PATH, WEBHOOK_URL
 from src.data.calendar import is_a_share_trading_day, today_shanghai
 from src.db.duckdb_client import get_duckdb_connection
 from src.db.sqlite_client import activate_evolution_version, get_active_evolution_version, get_sqlite_connection
@@ -24,6 +24,7 @@ from src.evolution.ai_reviewer import (
     update_review_decision,
 )
 from src.evolution.slow_evolve import register_evolution_candidate
+from src.llm.client import get_llm_config, test_llm_connection
 from src.notify.webhook import send_webhook_card
 from src.quant.veto_and_alerts import csrc_2026_fee_tier_hint
 from src.web.auth import (
@@ -43,6 +44,7 @@ from src.web.labels import sector_zh
 from src.web.schemas import (
     AlertOut,
     ArchiveStatusRequest,
+    DailyBriefingOut,
     DashboardOut,
     EvolutionVersionOut,
     NavPointOut,
@@ -209,6 +211,18 @@ def api_dashboard(request: Request, trade_date: str | None = Query(default=None)
         veto_cnt = int(
             con.execute("SELECT COUNT(*) AS c FROM veto_audit_log WHERE trade_date = ?", (dt,)).fetchone()["c"]
         )
+        b_row = con.execute("SELECT * FROM daily_briefings WHERE trade_date = ?", (dt,)).fetchone()
+        briefing = (
+            DailyBriefingOut(
+                trade_date=b_row["trade_date"],
+                headline=b_row["headline"],
+                summary_md=b_row["summary_md"],
+                used_llm=bool(b_row["used_llm"]),
+                model_name=b_row["model_name"],
+            )
+            if b_row
+            else None
+        )
     finally:
         con.close()
 
@@ -219,6 +233,7 @@ def api_dashboard(request: Request, trade_date: str | None = Query(default=None)
         red_alerts_count=red_cnt,
         yellow_alerts_count=yel_cnt,
         veto_count=veto_cnt,
+        daily_briefing=briefing,
     )
 
 
@@ -562,16 +577,36 @@ def api_system_job_status(request: Request):
 @router.get("/system/integration-status")
 def api_system_integration_status(request: Request):
     require_admin(request)
+    sqlite_p, _ = _paths(request)
     today = today_shanghai()
+    llm_conf = get_llm_config()
+    con = get_sqlite_connection(sqlite_p)
+    try:
+        report_audit_cnt = int(con.execute("SELECT COUNT(*) AS c FROM llm_report_audits").fetchone()["c"])
+        event_audit_cnt = int(con.execute("SELECT COUNT(*) AS c FROM llm_event_audits").fetchone()["c"])
+    finally:
+        con.close()
     return {
         "today_shanghai": today.isoformat(),
         "is_today_trading_day": is_a_share_trading_day(today, allow_network=False),
         "scheduler_hour": int(os.getenv("DAILY_RUN_HOUR", "22")),
         "scheduler_minute": int(os.getenv("DAILY_RUN_MINUTE", "30")),
         "scheduler_pool_mode": "全量合格池" if int(os.getenv("DAILY_RUN_LIMIT", "0")) <= 0 else f"抽样 {os.getenv('DAILY_RUN_LIMIT')} 只",
-        "llm_configured": bool(LLM_API_KEY),
+        "llm_configured": llm_conf.configured,
+        "llm_base_url": llm_conf.base_url,
+        "llm_fast_model": llm_conf.fast_model,
+        "llm_reasoning_model": llm_conf.reasoning_model,
+        "llm_report_audit_count": report_audit_cnt,
+        "llm_event_audit_count": event_audit_cnt,
         "webhook_configured": bool(WEBHOOK_URL),
     }
+
+
+@router.post("/system/test-llm")
+def api_system_test_llm(request: Request):
+    require_admin(request)
+    ok, msg = test_llm_connection()
+    return {"ok": ok, "message": msg}
 
 
 @router.post("/system/test-webhook")

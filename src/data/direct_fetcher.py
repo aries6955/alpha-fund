@@ -36,6 +36,40 @@ _CAP_LIMIT_EXCLUDE = ("恢复", "取消", "放宽", "解除")
 # Own-money *redemption / selling* announcements must NOT be treated as self-purchase.
 _SELF_BUY_EXCLUDE = ("赎回", "卖出", "减持", "转出")
 _SELF_BUY_CONTEXT = ("申购", "认购", "投资", "买入", "增持", "持有")
+_AMBIGUOUS_OR_RISK_KEYWORDS = (
+    "暂停申购",
+    "限制申购",
+    "申购限额",
+    "大额申购",
+    "固有资金",
+    "自购",
+    "基金经理变更",
+    "解聘基金经理",
+    "基金经理离任",
+    "清盘",
+    "基金合同终止",
+    "资产净值连续低于",
+    "低于五千万元",
+    "低于5000万元",
+    "持有人数量连续",
+    "巨额赎回",
+    "暂停赎回",
+    "延期办理赎回",
+)
+_SEVERE_RISK_KEYWORDS = (
+    "基金经理变更",
+    "解聘基金经理",
+    "基金经理离任",
+    "清盘",
+    "基金合同终止",
+    "资产净值连续低于",
+    "低于五千万元",
+    "低于5000万元",
+    "持有人数量连续",
+    "巨额赎回",
+    "暂停赎回",
+    "延期办理赎回",
+)
 
 
 def is_cap_limit_title(title: str) -> bool:
@@ -49,6 +83,18 @@ def is_self_buy_title(title: str) -> bool:
     if "自购" in title:
         return True
     return any(k in title for k in ("固有资金", "运用固有资金")) and any(k in title for k in _SELF_BUY_CONTEXT)
+
+
+def is_ambiguous_or_risk_announcement_title(title: str) -> bool:
+    """Flag complex/disguised limit, manager-change, liquidation, or redemption notices for LLM semantic review."""
+    t = str(title or "").strip()
+    if not t:
+        return False
+    if any(k in t for k in _SEVERE_RISK_KEYWORDS):
+        return True
+    if any(k in t for k in _CAP_LIMIT_EXCLUDE) and "调整" not in t:
+        return False
+    return any(k in t for k in _AMBIGUOUS_OR_RISK_KEYWORDS)
 _THREAD_LOCAL = threading.local()
 
 
@@ -115,6 +161,7 @@ def fetch_jjgg_events(
     timeout: float = 10.0,
     retries: int = 2,
     status: dict[str, Any] | None = None,
+    include_review_candidates: bool = False,
 ) -> list[dict[str, Any]]:
     """Fetch fund announcements from Eastmoney JJGG API (type=0) and extract CAP_LIMIT & SELF_BUY events."""
     url = "https://api.fund.eastmoney.com/f10/JJGG"
@@ -163,18 +210,40 @@ def fetch_jjgg_events(
             title = str(item.get("TITLE") or "").strip()
             if not title:
                 continue
+            art_id = str(item.get("ID") or "").strip()
+            matched_rule = False
 
             if is_cap_limit_title(title):
+                matched_rule = True
                 key = (str(fund_code), pub_raw, "CAP_LIMIT")
                 if key not in seen:
                     seen.add(key)
-                    events.append({"fund_code": str(fund_code), "date": pub_raw, "event": "CAP_LIMIT", "title": title})
+                    events.append(
+                        {"fund_code": str(fund_code), "date": pub_raw, "event": "CAP_LIMIT", "title": title, "art_id": art_id}
+                    )
 
             if is_self_buy_title(title):
+                matched_rule = True
                 key = (str(fund_code), pub_raw, "SELF_BUY")
                 if key not in seen:
                     seen.add(key)
-                    events.append({"fund_code": str(fund_code), "date": pub_raw, "event": "SELF_BUY", "title": title})
+                    events.append(
+                        {"fund_code": str(fund_code), "date": pub_raw, "event": "SELF_BUY", "title": title, "art_id": art_id}
+                    )
+
+            if include_review_candidates and not matched_rule and is_ambiguous_or_risk_announcement_title(title):
+                key = (str(fund_code), pub_raw, f"CAND:{art_id or title[:30]}")
+                if key not in seen:
+                    seen.add(key)
+                    events.append(
+                        {
+                            "fund_code": str(fund_code),
+                            "date": pub_raw,
+                            "event": "REVIEW_CANDIDATE",
+                            "title": title,
+                            "art_id": art_id,
+                        }
+                    )
 
         if stop_paging:
             break
@@ -186,8 +255,9 @@ def fetch_jjgg_events_batch(
     fund_codes: list[str],
     since_date: date | None = None,
     max_workers: int = 10,
+    include_review_candidates: bool = False,
 ) -> pd.DataFrame:
-    """Thread-safe batch fetcher for JJGG CAP_LIMIT / SELF_BUY events."""
+    """Thread-safe batch fetcher for JJGG CAP_LIMIT / SELF_BUY (+ optional semantic review candidate) events."""
     if not fund_codes:
         return pd.DataFrame(columns=["fund_code", "date", "event", "title"])
     if since_date is None:
@@ -195,7 +265,15 @@ def fetch_jjgg_events_batch(
     all_events: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         statuses: dict[str, dict[str, Any]] = {c: {} for c in fund_codes}
-        futs = {pool.submit(fetch_jjgg_events, c, since_date, status=statuses[c]): c for c in fund_codes}
+        if include_review_candidates:
+            futs = {
+                pool.submit(
+                    fetch_jjgg_events, c, since_date, status=statuses[c], include_review_candidates=True
+                ): c
+                for c in fund_codes
+            }
+        else:
+            futs = {pool.submit(fetch_jjgg_events, c, since_date, status=statuses[c]): c for c in fund_codes}
         for fut in as_completed(futs):
             try:
                 all_events.extend(fut.result())
@@ -575,14 +653,34 @@ def run_sync_and_daily(
         print(f"[WAIT] 净值尚未更新 (latest={got}, expected={expected})，{retry_interval_sec}s 后重试 {attempt}/{max_retries}...")
         sleep_fn(retry_interval_sec)
 
+    from src.llm.client import is_llm_configured
+    from src.llm.event_auditor import review_events_with_llm
+    from src.llm.report_auditor import sync_quarterly_report_audits
     from src.pipeline.daily_run import run_daily_engine
 
     jjgg_since = today - timedelta(days=90)
-    print("[PIPELINE] Running daily_run with real data & targeted JJGG events...")
+    llm_ready = is_llm_configured()
+    print(f"[PIPELINE] Running daily_run with real data & targeted JJGG events (llm={'ON' if llm_ready else 'OFF'})...")
     res = run_daily_engine(
         duckdb_path=duckdb_path,
         sqlite_path=sqlite_path,
-        event_fetcher=lambda codes: fetch_jjgg_events_batch(codes, since_date=jjgg_since, max_workers=max_workers),
+        event_fetcher=lambda codes: fetch_jjgg_events_batch(
+            codes,
+            since_date=jjgg_since,
+            max_workers=max_workers,
+            include_review_candidates=llm_ready,
+        ),
+        report_auditor=(
+            (lambda codes, as_of: sync_quarterly_report_audits(codes, as_of_date=as_of, sqlite_path=sqlite_path))
+            if llm_ready
+            else None
+        ),
+        event_reviewer=(
+            (lambda ev_df, as_of: review_events_with_llm(ev_df, as_of_date=as_of, sqlite_path=sqlite_path))
+            if llm_ready
+            else None
+        ),
+        briefing_use_llm=llm_ready,
         skip_if_already_generated=skip_if_already_generated and not force,
     )
     if res.get("skipped"):

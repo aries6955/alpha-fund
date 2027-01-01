@@ -15,9 +15,10 @@ from pydantic import BaseModel, Field
 import requests
 from scipy.stats import spearmanr
 
-from src.config import BENCHMARK_CODE, DUCKDB_PATH, LLM_API_KEY, LLM_BASE_URL, LLM_REASONING_MODEL, SQLITE_PATH
+from src.config import BENCHMARK_CODE, DUCKDB_PATH, SQLITE_PATH
 from src.db.duckdb_client import get_duckdb_connection
 from src.db.sqlite_client import get_active_evolution_version, get_sqlite_connection, init_sqlite
+from src.llm.client import chat_completion_json, get_llm_config
 
 
 class ReviewSuggestionSchema(BaseModel):
@@ -342,7 +343,7 @@ def generate_rule_based_review(snapshot: dict[str, Any]) -> ProjectReviewSchema:
                 title="可按需接入季报 AI 排雷",
                 rationale="目前尚未积累季度报告结构化审计记录，无法在风格漂移或经理变动早期提前拦截。",
                 evidence_ref="llm_audit_count=0",
-                proposed_action="在 .env 配置 DEEPSEEK_API_KEY 后，在季报窗口对前列候选启用 report_auditor。",
+                proposed_action="在 .env 配置 OpenAI 兼容接口（LLM_API_KEY / LLM_BASE_URL / LLM_FAST_MODEL）后，每日更新会自动对前列候选与关注池做季报增量排雷。",
                 risk_note="产生少量 API 调用费用；若暂不需要，可继续仅用量化排雷规则。",
             )
         )
@@ -438,11 +439,12 @@ def generate_rule_based_review(snapshot: dict[str, Any]) -> ProjectReviewSchema:
 
 def _call_llm_for_review(
     snapshot: dict[str, Any],
-    api_key: str = LLM_API_KEY,
-    base_url: str = LLM_BASE_URL,
-    model: str = LLM_REASONING_MODEL,
+    api_key: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
 ) -> ProjectReviewSchema | None:
-    if not api_key:
+    conf = get_llm_config(api_key=api_key, base_url=base_url)
+    if not conf.api_key:
         return None
     system_prompt = (
         "你是严谨的公募基金量化系统复盘顾问。你只能基于提供的真实 JSON 诊断快照评估「基金推荐与预警助手」的推荐逻辑，"
@@ -458,24 +460,22 @@ def _call_llm_for_review(
         "title, rationale, evidence_ref, proposed_action, risk_note)。请使用简洁通俗中文。"
     )
     user_prompt = f"以下是系统真实复盘快照 JSON：\n{json.dumps(snapshot, ensure_ascii=False, indent=2)}"
+    parsed = chat_completion_json(
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        model=model or conf.reasoning_model,
+        reasoning=True,
+        temperature=0.2,
+        timeout=max(conf.timeout_sec, 45.0),
+        api_key=conf.api_key,
+        base_url=conf.base_url,
+    )
+    if not parsed:
+        return None
     try:
-        resp = requests.post(
-            f"{base_url.rstrip('/')}/v1/chat/completions",
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json={
-                "model": model,
-                "temperature": 0.2,
-                "response_format": {"type": "json_object"},
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-            },
-            timeout=45,
-        )
-        resp.raise_for_status()
-        content = resp.json()["choices"][0]["message"]["content"]
-        return ProjectReviewSchema.model_validate(json.loads(content))
+        return ProjectReviewSchema.model_validate(parsed)
     except Exception:
         return None
 
@@ -493,12 +493,13 @@ def run_and_save_project_review(
     used_llm = False
     model_name = "deterministic-rules"
     report: ProjectReviewSchema | None = None
+    conf = get_llm_config()
 
-    if use_llm and LLM_API_KEY:
+    if use_llm and conf.configured:
         report = _call_llm_for_review(snapshot)
         if report is not None:
             used_llm = True
-            model_name = LLM_REASONING_MODEL
+            model_name = conf.reasoning_model
 
     if report is None:
         report = generate_rule_based_review(snapshot)

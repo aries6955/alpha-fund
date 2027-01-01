@@ -1,7 +1,7 @@
 """Daily End-to-End Recommendation & Turning-Point Alert Pipeline (v2.0)."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import json
 from pathlib import Path
 from typing import Any, Callable
@@ -12,6 +12,7 @@ import pandas as pd
 from src.config import BENCHMARK_CODE, BOND_PROXY_CODE, DUCKDB_PATH, SECTOR_CODES, SQLITE_PATH
 from src.db.duckdb_client import get_duckdb_connection, init_duckdb
 from src.db.sqlite_client import get_active_evolution_version, get_sqlite_connection, init_sqlite
+from src.llm.daily_briefing import generate_and_save_daily_briefing
 from src.llm.report_auditor import load_latest_llm_audits
 from src.quant.comp3 import compute_comp3_cross_section
 from src.quant.crowding import compute_sector_crowding
@@ -19,6 +20,7 @@ from src.quant.thermometer import compute_market_thermometer
 from src.quant.universe import filter_high_equity_by_causal_vol, is_clean_active_equity_name
 from src.quant.veto_and_alerts import (
     build_active_event_maps,
+    build_active_risk_event_map,
     evaluate_tracked_fund_alerts,
     select_top3_with_vetos,
 )
@@ -32,6 +34,9 @@ def run_daily_engine(
     extra_etf_ret_df: pd.DataFrame | None = None,
     top_k: int = 3,
     skip_if_already_generated: bool = False,
+    report_auditor: Callable[[list[str], date], dict[str, Any]] | None = None,
+    event_reviewer: Callable[[pd.DataFrame | None, date], tuple[pd.DataFrame, dict[str, Any]]] | None = None,
+    briefing_use_llm: bool = False,
 ) -> dict[str, Any]:
     """
     Execute the complete v2.0 daily recommendation & tracked-fund turning-point alert pipeline:
@@ -193,17 +198,18 @@ def run_daily_engine(
 
     unverified_codes: set[str] = set()
     event_failed_cnt = 0
+    skip_n = max(1, int(0.05 * len(comp3_df))) if len(comp3_df) >= 10 else 0
+    cand_codes = comp3_df.index[: max(60, skip_n + 80)].astype(str).tolist() if not comp3_df.empty else []
+    scon = get_sqlite_connection(sqlite_path)
+    try:
+        active_codes = [
+            str(r["fund_code"])
+            for r in scon.execute("SELECT fund_code FROM tracked_funds WHERE status = 'ACTIVE'").fetchall()
+        ]
+    finally:
+        scon.close()
+
     if events_df is None and event_fetcher is not None and not comp3_df.empty:
-        skip_n = max(1, int(0.05 * len(comp3_df))) if len(comp3_df) >= 10 else 0
-        cand_codes = comp3_df.index[: max(60, skip_n + 80)].astype(str).tolist()
-        scon = get_sqlite_connection(sqlite_path)
-        try:
-            active_codes = [
-                str(r["fund_code"])
-                for r in scon.execute("SELECT fund_code FROM tracked_funds WHERE status = 'ACTIVE'").fetchall()
-            ]
-        finally:
-            scon.close()
         target_codes = sorted(set(cand_codes) | set(active_codes))
         events_df = event_fetcher(target_codes)
         failed_codes = {str(c) for c in getattr(events_df, "attrs", {}).get("failed_codes", [])}
@@ -214,7 +220,27 @@ def run_daily_engine(
             )
         unverified_codes = failed_codes & set(cand_codes)
 
+    # Optional LLM semantic second-review on complex/risk announcements (never blocks pipeline on failure)
+    event_audit_stats: dict[str, Any] = {"skipped": True}
+    if event_reviewer is not None and events_df is not None:
+        try:
+            events_df, event_audit_stats = event_reviewer(events_df, latest_date)
+        except Exception as exc:
+            event_audit_stats = {"skipped": False, "error": str(exc)}
+
+    # Optional incremental Stage-1 periodic report audit on prioritized candidates + ACTIVE tracked funds
+    report_audit_stats: dict[str, Any] = {"skipped": True}
+    if report_auditor is not None and not comp3_df.empty:
+        priority_report_codes = list(
+            dict.fromkeys(cand_codes[skip_n : skip_n + 25] + active_codes)
+        )
+        try:
+            report_audit_stats = report_auditor(priority_report_codes, latest_date)
+        except Exception as exc:
+            report_audit_stats = {"skipped": False, "error": str(exc)}
+
     cap_map, self_map = build_active_event_maps(events_df, latest_date)
+    fund_risk_map = build_active_risk_event_map(events_df, latest_date)
     llm_veto_map, llm_audit_map = load_latest_llm_audits(sqlite_path)
     recs, veto_logs = select_top3_with_vetos(
         comp3_df=comp3_df,
@@ -225,6 +251,7 @@ def run_daily_engine(
         llm_veto_map=llm_veto_map,
         top_k=top_k,
         unverified_codes=unverified_codes,
+        fund_risk_map=fund_risk_map,
     )
 
     # Persist to SQLite: thermometer, recommendations, vetos, tracked_funds, turning_point_alerts
@@ -414,6 +441,7 @@ def run_daily_engine(
                 self_buy_map=self_map,
                 overheated_sectors=overheated_sectors,
                 llm_veto_map=llm_veto_map,
+                fund_risk_map=fund_risk_map,
             )
             scon.execute(
                 """
@@ -459,6 +487,18 @@ def run_daily_engine(
     finally:
         scon.close()
 
+    # Presentation-only plain-Chinese daily briefing (never alters recommendations or outputs position sizing)
+    daily_briefing = generate_and_save_daily_briefing(
+        trade_date=latest_date_str,
+        thermometer=thermometer,
+        recommendations=recs,
+        veto_logs=veto_logs,
+        alerts=all_alerts,
+        eligible_count=len(eligible_codes),
+        sqlite_path=sqlite_path,
+        use_llm=briefing_use_llm,
+    )
+
     return {
         "trade_date": latest_date_str,
         "eligible_count": len(eligible_codes),
@@ -469,6 +509,9 @@ def run_daily_engine(
         "alerts": all_alerts,
         "event_fetch_failed": event_failed_cnt,
         "evolution_version": evo["version_id"],
+        "report_audit_stats": report_audit_stats,
+        "event_audit_stats": event_audit_stats,
+        "daily_briefing": daily_briefing,
     }
 
 

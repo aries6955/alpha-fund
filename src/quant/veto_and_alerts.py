@@ -45,6 +45,30 @@ def build_active_event_maps(events_df: pd.DataFrame, trade_date: date) -> tuple[
     return cap_map, self_map
 
 
+def build_active_risk_event_map(
+    events_df: pd.DataFrame | None,
+    trade_date: date,
+    window_days: int = 45,
+) -> dict[str, str]:
+    """Build active FUND_RISK event map (manager departure, liquidation warning, massive redemption) strictly causal."""
+    risk_map: dict[str, str] = {}
+    if events_df is None or events_df.empty:
+        return risk_map
+
+    for _, row in events_df.iterrows():
+        if str(row.get("event") or "") != "FUND_RISK":
+            continue
+        fc = str(row["fund_code"])
+        ev_dt = pd.to_datetime(row["date"]).date()
+        if ev_dt >= trade_date:
+            continue  # strict T+1 causality
+        age = (trade_date - ev_dt).days
+        if age <= window_days:
+            desc = f"{ev_dt} {row.get('title', 'FUND_RISK')}"
+            risk_map[fc] = desc
+    return risk_map
+
+
 def select_top3_with_vetos(
     comp3_df: pd.DataFrame,
     fund_names: dict[str, str],
@@ -54,9 +78,10 @@ def select_top3_with_vetos(
     llm_veto_map: dict[str, str] | None = None,
     top_k: int = 3,
     unverified_codes: set[str] | None = None,
+    fund_risk_map: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """
-    Apply 4 empirically verified hard vetos + LLM quarterly audit veto and select Top-K (default Top-3).
+    Apply 4 empirically verified hard vetos + LLM quarterly audit & semantic announcement risk vetos and select Top-K.
     Returns (recommendations, veto_logs).
     """
     if comp3_df.empty:
@@ -64,6 +89,7 @@ def select_top3_with_vetos(
 
     llm_veto_map = llm_veto_map or {}
     unverified_codes = unverified_codes or set()
+    fund_risk_map = fund_risk_map or {}
     ranked = comp3_df.sort_values("comp3_score", ascending=False)
     n_total = len(ranked)
     skip_n = max(1, int(0.05 * n_total)) if n_total >= 10 else 0
@@ -148,6 +174,18 @@ def select_top3_with_vetos(
             )
             continue
 
+        if fc in fund_risk_map:
+            veto_logs.append(
+                {
+                    "fund_code": fc,
+                    "fund_name": fname,
+                    "comp3_score": round(score, 4),
+                    "veto_reason": "EVENT_LLM_RISK",
+                    "detail": f"公告语义排雷拦截: {fund_risk_map[fc]}",
+                }
+            )
+            continue
+
         if len(recs) < top_k:
             rank_num = len(recs) + 1
             recs.append(
@@ -179,12 +217,14 @@ def evaluate_tracked_fund_alerts(
     self_buy_map: dict[str, str],
     overheated_sectors: set[str],
     llm_veto_map: dict[str, str] | None = None,
+    fund_risk_map: dict[str, str] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """
     Evaluate turning-point / redemption warning signals for a single ACTIVE tracked fund.
     Returns (alert_level: GREEN|YELLOW|RED, alerts: list[dict]).
     """
     llm_veto_map = llm_veto_map or {}
+    fund_risk_map = fund_risk_map or {}
     fc = str(tracked_row["fund_code"])
     fname = str(tracked_row["fund_name"])
     first_dt = pd.to_datetime(tracked_row["first_rec_date"]).date()
@@ -239,6 +279,14 @@ def evaluate_tracked_fund_alerts(
             "RED",
             "红灯·季报基本面异动",
             f"最新季报AI排雷检出风险: {llm_veto_map[fc]}，建议重新评估持有逻辑。",
+        )
+
+    if fc in fund_risk_map:
+        add_alert(
+            "ALERT_EVENT_RISK",
+            "RED",
+            "红灯·重大风险公告预警",
+            f"公告语义核验检出重大风险 ({fund_risk_map[fc]})，建议尽快核实基金经理变更、清盘或巨额赎回情况。",
         )
 
     if comp3_row is not None:

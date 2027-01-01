@@ -291,6 +291,18 @@
         {% endif %}
       </div>
 
+      {% if dash.daily_briefing %}
+        <div class="card-soft" style="margin-bottom:20px; padding:15px 18px; border:1px solid var(--outline-variant); border-left:3px solid var(--primary); border-radius:var(--radius-md);">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:6px;">
+            <strong class="font-display" style="font-size:15px; color:var(--text);">{{ dash.daily_briefing.headline }}</strong>
+            <span class="badge badge-sm {% if dash.daily_briefing.used_llm %}badge-amber{% else %}badge-stone{% endif %}">
+              {% if dash.daily_briefing.used_llm %}AI 简报{% else %}今日简报{% endif %}
+            </span>
+          </div>
+          <div class="subtle" style="font-size:13.5px; line-height:1.65; white-space:pre-line;">{{ dash.daily_briefing.summary_md }}</div>
+        </div>
+      {% endif %}
+
       {% if dash.recommendations %}
         {% set primary = dash.recommendations[0] %}
         {% set b_etf = score_bar_meta(primary.z_fit_etf) %}

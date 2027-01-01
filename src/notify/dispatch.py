@@ -16,6 +16,10 @@ def build_daily_card(res: dict[str, Any]) -> tuple[str, str]:
     therm = res.get("thermometer")
     regime = getattr(therm, "regime", "-")
     lines = [f"**交易日**：{res.get('trade_date')}  |  **市场温度**：{regime}"]
+    briefing = res.get("daily_briefing")
+    if isinstance(briefing, dict) and briefing.get("summary_md"):
+        tag = "AI 简报" if briefing.get("used_llm") else "今日简报"
+        lines.append(f"**{tag}**：{briefing['summary_md']}")
     recs = res.get("recommendations") or []
     if recs:
         lines.append("**今日 Top-3**")

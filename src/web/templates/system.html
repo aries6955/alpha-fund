@@ -55,9 +55,11 @@
         <strong class="mono">交易日 {{ '%02d:%02d' % (integration.scheduler_hour, integration.scheduler_minute) }}</strong>
         <span class="muted">（今日{% if integration.is_today_trading_day %}开市{% else %}休市{% endif %} · {{ integration.scheduler_pool_mode }}）</span>
       </div>
-      <div>
-        <span class="muted">季报 AI：</span>
-        <span class="badge {% if integration.llm_configured %}badge-green{% else %}badge-stone{% endif %}">{% if integration.llm_configured %}已配置{% else %}未配置{% endif %}</span>
+      <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+        <span class="muted">OpenAI 兼容 AI：</span>
+        <span class="badge {% if integration.llm_configured %}badge-green{% else %}badge-stone{% endif %}">{% if integration.llm_configured %}已配置 ({{ integration.llm_fast_model }}){% else %}未配置{% endif %}</span>
+        <span class="muted" style="font-size:12px;">季报 {{ integration.llm_report_audit_count }} · 公告 {{ integration.llm_event_audit_count }}</span>
+        <button class="btn" onclick="testLlm()">测试</button>
       </div>
       <div style="display:flex; align-items:center; gap:6px;">
         <span class="muted">消息推送：</span>
@@ -337,6 +339,13 @@
 
     async function testWebhook() {
       const resp = await fetch("/api/v1/system/test-webhook", { method: "POST" });
+      const data = await resp.json();
+      showToast(data.message || "已检测", data.ok ? "ok" : "err");
+    }
+
+    async function testLlm() {
+      showToast("正在测试 OpenAI 兼容接口…");
+      const resp = await fetch("/api/v1/system/test-llm", { method: "POST" });
       const data = await resp.json();
       showToast(data.message || "已检测", data.ok ? "ok" : "err");
     }

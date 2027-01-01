@@ -113,6 +113,32 @@ CREATE TABLE IF NOT EXISTS llm_report_audits (
     UNIQUE(fund_code, report_period)
 );
 
+CREATE TABLE IF NOT EXISTS llm_event_audits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fund_code TEXT NOT NULL,
+    event_key TEXT NOT NULL,
+    art_id TEXT,
+    event_date TEXT NOT NULL,
+    title TEXT NOT NULL,
+    raw_event TEXT,
+    audited_event TEXT NOT NULL,
+    is_confirmed INTEGER NOT NULL DEFAULT 0,
+    confidence REAL NOT NULL DEFAULT 0.0,
+    reason_zh TEXT,
+    evidence_quote TEXT,
+    audited_at TEXT NOT NULL,
+    UNIQUE(fund_code, event_key)
+);
+
+CREATE TABLE IF NOT EXISTS daily_briefings (
+    trade_date TEXT PRIMARY KEY,
+    headline TEXT NOT NULL,
+    summary_md TEXT NOT NULL,
+    used_llm INTEGER NOT NULL DEFAULT 0,
+    model_name TEXT,
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS evolution_versions (
     version_id TEXT PRIMARY KEY,
     w_fit_etf REAL NOT NULL,
