@@ -58,7 +58,12 @@ def compute_comp3_cross_section(
     if len(codes) < 5 or len(nav_df) < window:
         return pd.DataFrame()
 
-    nav_w = nav_df[codes].iloc[-window:].ffill().bfill()
+    nav_w = nav_df[codes].iloc[-window:].ffill()
+    # No bfill: funds with leading gaps inside the window are dropped rather than given fake zero returns.
+    nav_w = nav_w.loc[:, nav_w.notna().all()]
+    codes = list(nav_w.columns)
+    if len(codes) < 5:
+        return pd.DataFrame()
     ret_w = nav_w.pct_change().fillna(0.0)
     W = ret_w.values  # (window, N)
     N = len(codes)

@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS tracked_funds (
     last_rec_date TEXT NOT NULL,
     rec_count INTEGER DEFAULT 1,
     first_rec_nav REAL,
+    entry_nav_date TEXT,
     latest_nav REAL,
     cum_return_since_rec REAL DEFAULT 0.0,
     excess_vs_csi300 REAL DEFAULT 0.0,
@@ -167,6 +168,9 @@ def init_sqlite(db_path: Path | str = SQLITE_PATH) -> None:
             con.execute("ALTER TABLE fund_meta ADD COLUMN is_eligible INTEGER DEFAULT 1")
         if "latest_vol_242" not in cols:
             con.execute("ALTER TABLE fund_meta ADD COLUMN latest_vol_242 REAL")
+        tf_cols = {r["name"] for r in con.execute("PRAGMA table_info(tracked_funds)").fetchall()}
+        if "entry_nav_date" not in tf_cols:
+            con.execute("ALTER TABLE tracked_funds ADD COLUMN entry_nav_date TEXT")
         # Seed default v2.0.0 equal-weight evolution version if empty
         row = con.execute("SELECT COUNT(*) AS cnt FROM evolution_versions").fetchone()
         if row["cnt"] == 0:

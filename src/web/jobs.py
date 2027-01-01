@@ -1,23 +1,138 @@
-"""Single-flight background task runner for triggering sync & daily recommendations from the Web UI."""
+"""SQLite-backed single-flight job queue for manual sync / daily recommendation runs.
+
+The web process only *enqueues* a request (tiny, keeps web RSS < 150MB and never writes DuckDB).
+The scheduler container polls the queue and executes the heavy job (`run_pending_job`).
+State is shared through the `app_settings` table (key `sync_job_state`), so both containers see it.
+"""
 from __future__ import annotations
 
-from collections import deque
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
 import io
+import json
 from pathlib import Path
-import threading
 import time
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from src.db.sqlite_client import get_sqlite_connection, init_sqlite
+
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+STATE_KEY = "sync_job_state"
+MAX_LOG_LINES = 60
+STALE_SECONDS = 4 * 3600  # a queued/running job without heartbeat this long is considered dead
+
+_DEFAULT_STATE: dict[str, Any] = {
+    "status": "idle",  # idle | running (queued or executing) | success | error
+    "queued": False,
+    "mode": None,
+    "force": True,
+    "requested_ts": None,
+    "heartbeat_ts": None,
+    "started_at": None,
+    "finished_at": None,
+    "duration_sec": None,
+    "message": "尚未从网页触发过数据更新。",
+    "summary": None,
+    "logs": [],
+}
+
+
+def _now_str() -> str:
+    return datetime.now(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _load(con) -> dict[str, Any]:
+    row = con.execute("SELECT value FROM app_settings WHERE key = ?", (STATE_KEY,)).fetchone()
+    if not row:
+        return dict(_DEFAULT_STATE)
+    try:
+        return {**_DEFAULT_STATE, **json.loads(row["value"])}
+    except Exception:
+        return dict(_DEFAULT_STATE)
+
+
+def _save(con, state: dict[str, Any]) -> None:
+    con.execute(
+        """
+        INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+        """,
+        (STATE_KEY, json.dumps(state, ensure_ascii=False), datetime.now(SHANGHAI_TZ).isoformat()),
+    )
+
+
+def _mutate(sqlite_path: Path | str, fn) -> tuple[Any, dict[str, Any]]:
+    """Run `fn(state) -> (result, new_state | None)` inside one BEGIN IMMEDIATE transaction."""
+    con = get_sqlite_connection(sqlite_path)
+    con.isolation_level = None  # manual transaction control
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            state = _load(con)
+            result, new_state = fn(state)
+            if new_state is not None:
+                _save(con, new_state)
+                state = new_state
+            con.execute("COMMIT")
+        except Exception:
+            con.execute("ROLLBACK")
+            raise
+        return result, state
+    finally:
+        con.close()
+
+
+def _is_stale(state: dict[str, Any]) -> bool:
+    hb = state.get("heartbeat_ts") or state.get("requested_ts")
+    return bool(hb) and (time.time() - float(hb)) > STALE_SECONDS
+
+
+def get_job_status(sqlite_path: Path | str) -> dict[str, Any]:
+    init_sqlite(sqlite_path)
+    con = get_sqlite_connection(sqlite_path)
+    try:
+        state = _load(con)
+    finally:
+        con.close()
+    if state["status"] == "running" and _is_stale(state):
+        state = {**state, "status": "error", "queued": False, "message": "任务心跳超时，scheduler 可能已退出，请检查其日志后重试。"}
+    return state
+
+
+def request_sync_job(sqlite_path: Path | str, mode: str = "quick", force: bool = True) -> tuple[bool, dict[str, Any]]:
+    """Enqueue a sync request. Returns (accepted, state). Rejected while another job is queued/running."""
+
+    def _fn(state: dict[str, Any]):
+        if state["status"] == "running" and not _is_stale(state):
+            return False, None
+        now = time.time()
+        new = {
+            **_DEFAULT_STATE,
+            "status": "running",
+            "queued": True,
+            "mode": mode,
+            "force": bool(force),
+            "requested_ts": now,
+            "heartbeat_ts": now,
+            "message": "已提交，等待 scheduler 容器执行…",
+            "logs": [f"[{datetime.now(SHANGHAI_TZ).strftime('%H:%M:%S')}] 已排队（{mode}）"],
+        }
+        return True, new
+
+    init_sqlite(sqlite_path)
+    accepted, state = _mutate(sqlite_path, _fn)
+    return accepted, state
 
 
 class _LogCapture(io.TextIOBase):
-    def __init__(self, target: deque[str]) -> None:
-        self._target = target
+    """Captures stdout/stderr lines into the shared job state (throttled DB writes)."""
+
+    def __init__(self, sqlite_path: Path | str) -> None:
+        self._path = sqlite_path
         self._buf = ""
+        self._pending: list[str] = []
+        self._last_flush = 0.0
 
     def write(self, s: str) -> int:
         if not s:
@@ -28,116 +143,103 @@ class _LogCapture(io.TextIOBase):
             line = line.strip()
             if line:
                 ts = datetime.now(SHANGHAI_TZ).strftime("%H:%M:%S")
-                self._target.append(f"[{ts}] {line}")
+                self._pending.append(f"[{ts}] {line}")
+        if time.time() - self._last_flush > 2.0:
+            self.flush()
         return len(s)
 
     def flush(self) -> None:
         if self._buf.strip():
             ts = datetime.now(SHANGHAI_TZ).strftime("%H:%M:%S")
-            self._target.append(f"[{ts}] {self._buf.strip()}")
+            self._pending.append(f"[{ts}] {self._buf.strip()}")
             self._buf = ""
+        lines, self._pending = self._pending, []
+        self._last_flush = time.time()
 
+        def _fn(state: dict[str, Any]):
+            if state["status"] != "running":
+                return None, None
+            state = {**state, "heartbeat_ts": time.time(), "logs": (state["logs"] + lines)[-MAX_LOG_LINES:]}
+            return None, state
 
-_LOCK = threading.Lock()
-_LOGS: deque[str] = deque(maxlen=60)
-_STATE: dict[str, Any] = {
-    "status": "idle",  # idle | running | success | error
-    "mode": None,
-    "started_at": None,
-    "finished_at": None,
-    "duration_sec": None,
-    "message": "尚未从网页触发过数据更新。",
-    "summary": None,
-}
-
-
-def get_job_status() -> dict[str, Any]:
-    with _LOCK:
-        return {**_STATE, "logs": list(_LOGS)}
-
-
-def start_sync_job(
-    duckdb_path: Path | str,
-    sqlite_path: Path | str,
-    mode: str = "quick",
-    force: bool = True,
-) -> tuple[bool, dict[str, Any]]:
-    """Start a background sync + daily recommendation job. Returns (started, state_snapshot)."""
-    with _LOCK:
-        if _STATE["status"] == "running":
-            return False, {**_STATE, "logs": list(_LOGS)}
-        limit = 200 if mode == "quick" else None
-        _LOGS.clear()
-        _STATE.update(
-            {
-                "status": "running",
-                "mode": mode,
-                "started_at": datetime.now(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S"),
-                "finished_at": None,
-                "duration_sec": None,
-                "message": "正在同步最新基金净值并重新计算推荐结果，请稍候…",
-                "summary": None,
-            }
-        )
-
-    def _worker() -> None:
-        t0 = time.time()
-        cap = _LogCapture(_LOGS)
         try:
-            from src.data.direct_fetcher import run_sync_and_daily
+            _mutate(self._path, _fn)
+        except Exception:
+            pass
 
-            with redirect_stdout(cap), redirect_stderr(cap):
-                res = run_sync_and_daily(
-                    limit=limit,
-                    lookback_days=600,
-                    max_workers=12,
-                    respect_calendar=not force,
-                    skip_if_already_generated=not force,
-                    force=force,
-                    duckdb_path=duckdb_path,
-                    sqlite_path=sqlite_path,
-                )
-            cap.flush()
-            dur = round(time.time() - t0, 1)
-            with _LOCK:
-                if res.get("skipped"):
-                    msg = f"已跳过：{res.get('reason', '非交易日或已更新')}"
-                    summary = {"skipped": True, "trade_date": res.get("trade_date")}
-                else:
-                    msg = (
-                        f"更新完成（{res['trade_date']}）：合格基金 {res['eligible_count']} 只，"
-                        f"拦截 {res['veto_count']} 只，预警 {res['alert_count']} 条。"
-                    )
-                    summary = {
-                        "skipped": False,
-                        "trade_date": res["trade_date"],
-                        "eligible_count": res["eligible_count"],
-                        "veto_count": res["veto_count"],
-                        "alert_count": res["alert_count"],
-                    }
-                _STATE.update(
-                    {
-                        "status": "success",
-                        "finished_at": datetime.now(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S"),
-                        "duration_sec": dur,
-                        "message": msg,
-                        "summary": summary,
-                    }
-                )
-        except Exception as exc:
-            cap.flush()
-            dur = round(time.time() - t0, 1)
-            with _LOCK:
-                _LOGS.append(f"[ERROR] {exc}")
-                _STATE.update(
-                    {
-                        "status": "error",
-                        "finished_at": datetime.now(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S"),
-                        "duration_sec": dur,
-                        "message": f"更新失败：{exc}",
-                        "summary": None,
-                    }
-                )
 
-    threading.Thread(target=_worker, name="alpha-sync-job", daemon=True).start()
-    return True, get_job_status()
+def run_pending_job(duckdb_path: Path | str, sqlite_path: Path | str) -> bool:
+    """Called by the scheduler loop. Claims and executes one queued job. Returns True if a job ran."""
+    init_sqlite(sqlite_path)
+
+    def _claim(state: dict[str, Any]):
+        if state["status"] == "running" and state.get("queued") and not _is_stale(state):
+            new = {
+                **state,
+                "queued": False,
+                "started_at": _now_str(),
+                "heartbeat_ts": time.time(),
+                "message": "正在同步最新基金净值并重新计算推荐结果，请稍候…",
+            }
+            return dict(new), new
+        return None, None
+
+    claimed, _ = _mutate(sqlite_path, _claim)
+    if not claimed:
+        return False
+
+    mode = claimed.get("mode") or "quick"
+    force = bool(claimed.get("force", True))
+    limit = 200 if mode == "quick" else None
+    t0 = time.time()
+    cap = _LogCapture(sqlite_path)
+    final: dict[str, Any]
+    try:
+        from src.data.direct_fetcher import run_sync_and_daily
+
+        with redirect_stdout(cap), redirect_stderr(cap):
+            res = run_sync_and_daily(
+                limit=limit,
+                lookback_days=600,
+                max_workers=12,
+                respect_calendar=not force,
+                skip_if_already_generated=not force,
+                force=force,
+                duckdb_path=duckdb_path,
+                sqlite_path=sqlite_path,
+            )
+        if res.get("skipped"):
+            final = {
+                "status": "success",
+                "message": f"已跳过：{res.get('reason', '非交易日或已更新')}",
+                "summary": {"skipped": True, "trade_date": res.get("trade_date")},
+            }
+        else:
+            final = {
+                "status": "success",
+                "message": (
+                    f"更新完成（{res['trade_date']}）：合格基金 {res['eligible_count']} 只，"
+                    f"拦截 {res['veto_count']} 只，预警 {res['alert_count']} 条。"
+                ),
+                "summary": {
+                    "skipped": False,
+                    "trade_date": res["trade_date"],
+                    "eligible_count": res["eligible_count"],
+                    "veto_count": res["veto_count"],
+                    "alert_count": res["alert_count"],
+                },
+            }
+    except Exception as exc:  # noqa: BLE001 - report every failure to the UI
+        final = {"status": "error", "message": f"更新失败：{exc}", "summary": None}
+        cap._pending.append(f"[ERROR] {exc}")
+    finally:
+        cap.flush()
+
+    dur = round(time.time() - t0, 1)
+
+    def _finish(state: dict[str, Any]):
+        new = {**state, **final, "queued": False, "finished_at": _now_str(), "duration_sec": dur, "heartbeat_ts": time.time()}
+        return None, new
+
+    _mutate(sqlite_path, _finish)
+    return True

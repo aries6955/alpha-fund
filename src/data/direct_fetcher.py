@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 import akshare as ak
 import numpy as np
@@ -32,6 +32,23 @@ DEFAULT_HEADERS = {
 _ACWORTH_RE = re.compile(r"Data_ACWorthTrend\s*=\s*(\[.*?\]);", re.S)
 _CAP_LIMIT_KEYWORDS = ("暂停大额申购", "限制大额申购", "调整大额申购")
 _SELF_BUY_KEYWORDS = ("固有资金", "自购", "运用固有资金")
+_CAP_LIMIT_EXCLUDE = ("恢复", "取消", "放宽", "解除")
+# Own-money *redemption / selling* announcements must NOT be treated as self-purchase.
+_SELF_BUY_EXCLUDE = ("赎回", "卖出", "减持", "转出")
+_SELF_BUY_CONTEXT = ("申购", "认购", "投资", "买入", "增持", "持有")
+
+
+def is_cap_limit_title(title: str) -> bool:
+    return any(k in title for k in _CAP_LIMIT_KEYWORDS) and not any(k in title for k in _CAP_LIMIT_EXCLUDE)
+
+
+def is_self_buy_title(title: str) -> bool:
+    """Self-purchase announcement (manager buying its own fund); redemption by manager is excluded."""
+    if any(k in title for k in _SELF_BUY_EXCLUDE):
+        return False
+    if "自购" in title:
+        return True
+    return any(k in title for k in ("固有资金", "运用固有资金")) and any(k in title for k in _SELF_BUY_CONTEXT)
 _THREAD_LOCAL = threading.local()
 
 
@@ -97,6 +114,7 @@ def fetch_jjgg_events(
     page_size: int = 20,
     timeout: float = 10.0,
     retries: int = 2,
+    status: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch fund announcements from Eastmoney JJGG API (type=0) and extract CAP_LIMIT & SELF_BUY events."""
     url = "https://api.fund.eastmoney.com/f10/JJGG"
@@ -124,6 +142,8 @@ def fetch_jjgg_events(
                 if attempt < retries:
                     time.sleep(0.25 * (attempt + 1))
                 else:
+                    if status is not None:
+                        status["failed"] = True
                     return events
         if not data:
             break
@@ -144,13 +164,13 @@ def fetch_jjgg_events(
             if not title:
                 continue
 
-            if any(k in title for k in _CAP_LIMIT_KEYWORDS) and "恢复" not in title:
+            if is_cap_limit_title(title):
                 key = (str(fund_code), pub_raw, "CAP_LIMIT")
                 if key not in seen:
                     seen.add(key)
                     events.append({"fund_code": str(fund_code), "date": pub_raw, "event": "CAP_LIMIT", "title": title})
 
-            if any(k in title for k in _SELF_BUY_KEYWORDS):
+            if is_self_buy_title(title):
                 key = (str(fund_code), pub_raw, "SELF_BUY")
                 if key not in seen:
                     seen.add(key)
@@ -174,12 +194,19 @@ def fetch_jjgg_events_batch(
         since_date = today_shanghai() - timedelta(days=90)
     all_events: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futs = {pool.submit(fetch_jjgg_events, c, since_date): c for c in fund_codes}
+        statuses: dict[str, dict[str, Any]] = {c: {} for c in fund_codes}
+        futs = {pool.submit(fetch_jjgg_events, c, since_date, status=statuses[c]): c for c in fund_codes}
         for fut in as_completed(futs):
-            all_events.extend(fut.result())
-    if not all_events:
-        return pd.DataFrame(columns=["fund_code", "date", "event", "title"])
-    return pd.DataFrame(all_events)
+            try:
+                all_events.extend(fut.result())
+            except Exception:
+                statuses[futs[fut]]["failed"] = True
+    failed_codes = sorted(c for c, s in statuses.items() if s.get("failed"))
+    out = pd.DataFrame(all_events) if all_events else pd.DataFrame(columns=["fund_code", "date", "event", "title"])
+    # Callers MUST check `failed_codes`: an empty event list for a failed fetch means "unverified", not "clean".
+    out.attrs["failed_codes"] = failed_codes
+    out.attrs["requested_codes"] = list(fund_codes)
+    return out
 
 
 def _normalize_index_df(
@@ -473,6 +500,25 @@ def sync_real_market_data(
     }
 
 
+def latest_fund_nav_date(duckdb_path: Path | str = DUCKDB_PATH) -> date | None:
+    """Latest date on which at least half of the peak daily fund coverage has a NAV (robust to a few laggards)."""
+    con = get_duckdb_connection(duckdb_path, read_only=True)
+    try:
+        rows = con.execute(
+            "SELECT trade_date, COUNT(*) AS c FROM fund_nav_daily WHERE trade_date >= ? GROUP BY 1 ORDER BY 1 DESC",
+            [today_shanghai() - timedelta(days=20)],
+        ).fetchall()
+    finally:
+        con.close()
+    if not rows:
+        return None
+    peak = max(int(c) for _, c in rows)
+    for d, c in rows:
+        if int(c) >= 0.5 * peak:
+            return d if isinstance(d, date) else pd.to_datetime(d).date()
+    return None
+
+
 def run_sync_and_daily(
     limit: int | None = None,
     lookback_days: int = 600,
@@ -482,23 +528,52 @@ def run_sync_and_daily(
     force: bool = False,
     duckdb_path: Path | str = DUCKDB_PATH,
     sqlite_path: Path | str = SQLITE_PATH,
+    require_fresh: bool = False,
+    retry_interval_sec: int = 1800,
+    max_retries: int = 4,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    notify: bool = True,
 ) -> dict[str, Any]:
-    """Unified entry point for CLI and automated daily scheduler."""
+    """
+    Unified entry point for CLI and automated daily scheduler.
+
+    `require_fresh`: vendor NAVs are often published late at night. If the latest synced NAV date is older than the
+    expected trading day, re-sync every `retry_interval_sec` (up to `max_retries`) instead of silently producing
+    yesterday's recommendations; if still stale, skip + send a failure webhook.
+    """
+    from src.notify.dispatch import notify_daily_result, notify_failure
+
     today = today_shanghai()
     if respect_calendar and not force and not is_a_share_trading_day(today):
         msg = f"[SKIP] {today} is a non-trading day (A-share holiday/weekend)."
         print(msg)
         return {"skipped": True, "reason": msg, "date": today.isoformat()}
 
-    sync_res = sync_real_market_data(
-        duckdb_path=duckdb_path,
-        sqlite_path=sqlite_path,
-        limit=limit,
-        lookback_days=lookback_days,
-        max_workers=max_workers,
-        incremental=True,
-        fetch_all_events=False,
-    )
+    attempt = 0
+    while True:
+        sync_res = sync_real_market_data(
+            duckdb_path=duckdb_path,
+            sqlite_path=sqlite_path,
+            limit=limit,
+            lookback_days=lookback_days,
+            max_workers=max_workers,
+            incremental=True,
+            fetch_all_events=False,
+        )
+        if not require_fresh or force:
+            break
+        expected = latest_trading_day_on_or_before(today_shanghai())
+        got = latest_fund_nav_date(duckdb_path)
+        if got is not None and got >= expected:
+            break
+        if attempt >= max_retries:
+            msg = f"[STALE] 最新基金净值日期 {got} 早于应有交易日 {expected}，数据源未更新，已跳过本次推荐。"
+            print(msg)
+            notify_failure(msg)
+            return {"skipped": True, "stale": True, "reason": msg, "date": today.isoformat()}
+        attempt += 1
+        print(f"[WAIT] 净值尚未更新 (latest={got}, expected={expected})，{retry_interval_sec}s 后重试 {attempt}/{max_retries}...")
+        sleep_fn(retry_interval_sec)
 
     from src.pipeline.daily_run import run_daily_engine
 
@@ -526,8 +601,10 @@ def run_sync_and_daily(
             f"  #{r['rank']} [{r['role']}] {r['fund_code']} {r['fund_name']} "
             f"| Comp3={r['comp3_score']:.3f} | Sector={r['primary_sector']}"
         )
+    if notify:
+        sent = notify_daily_result(res)
+        print(f"[NOTIFY] webhook {'sent' if sent else 'not sent (未配置或失败)'}")
     return res
-
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Sync real A-share fund & index data (v2.0)")

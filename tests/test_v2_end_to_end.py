@@ -193,7 +193,8 @@ def test_trade_calendar_cache_and_scheduler_next_run(tmp_path):
     assert nxt_next.date() == date(2026, 12, 31) and nxt_next.hour == 21 and nxt_next.minute == 30
 
 
-def test_full_pipeline_and_web_app_end_to_end(tmp_path):
+def test_full_pipeline_and_web_app_end_to_end(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALLOW_WEB_SETUP", "1")
     duck_p, sql_p, dates = _seed_synthetic_test_dbs(tmp_path)
     last_dt = dates[-1]
 

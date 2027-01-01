@@ -68,7 +68,7 @@ uv run uvicorn src.web.app:app --host 127.0.0.1 --port 8000 --workers 1
 uv run pytest -q
 ```
 
-首次访问 `/system` 控制中心时，页面会引导设置管理员密码（或在 `.env` 中预设 `ADMIN_PASSWORD`）。
+首次使用请在 `.env` 中设置强密码 `ADMIN_PASSWORD`（示例占位值会被忽略）。网页端“首次设置密码”默认禁用，仅在临时设置 `ALLOW_WEB_SETUP=1` 时可用，设置完成后请移除。登录连续失败会被限速（5 次 / 5 分钟）。
 
 ---
 
@@ -80,14 +80,17 @@ uv run pytest -q
 
 ```bash
 cp .env.example .env
-# 编辑 .env：务必修改强密码 ADMIN_PASSWORD，按需填写 DEEPSEEK_API_KEY / WEBHOOK_URL
+# 编辑 .env：务必设置强密码 ADMIN_PASSWORD，按需填写 DEEPSEEK_API_KEY / WEBHOOK_URL
+# 容器以非 root（uid 1000）运行：首次需 mkdir -p data && chown -R 1000:1000 data
 # 首次部署可设 RUN_ON_START=1，启动后自动完成首次全量同步
 
 docker compose pull && docker compose up -d
 ```
 
 - `web` 服务：对外提供 Web 工作台（默认端口 `8000`，建议前置 Nginx/Caddy 开启 HTTPS 并设 `COOKIE_SECURE=1`）。
-- `scheduler` 服务：按 `Asia/Shanghai` 每日 `21:30` 自动执行；遇到 A 股周末/节假日或当日已生成结果时自动跳过。
+- `scheduler` 服务：按 `Asia/Shanghai` 每日 `22:30` 自动执行（东财净值通常晚间才更新）；若最新净值尚未更新，每 30 分钟重试、最多 4 次，仍未更新则跳过并推送告警。遇到周末/节假日或当日已生成结果时自动跳过。每日结果（Top-3 与红灯预警）和任务异常会通过 `WEBHOOK_URL` 推送。
+- 网页“控制中心”的手动更新只是向队列提交请求，由 `scheduler` 容器执行（web 不做重型计算，不写 DuckDB）。
+- 公告接口失败的基金会被标记为“公告未核验”并暂不推荐；失败率 >20% 时整次运行中止，避免限购/自购否决静默失效。
 
 ---
 

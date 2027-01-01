@@ -18,7 +18,11 @@ RUN uv sync --frozen --no-dev
 
 COPY src ./src
 
-RUN mkdir -p /app/data /tmp/duckdb
+# Run as non-root. Host bind-mount ./data must be writable by uid 1000 (chown -R 1000:1000 data).
+RUN useradd --create-home --uid 1000 app \
+    && mkdir -p /app/data /tmp/duckdb \
+    && chown -R app:app /app/data /tmp/duckdb
+USER app
 
 EXPOSE 8000
 

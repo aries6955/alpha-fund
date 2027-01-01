@@ -1,11 +1,15 @@
 """Lightweight admin password & signed-cookie session protection for /system and mutating APIs."""
 from __future__ import annotations
 
+from collections import defaultdict, deque
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import logging
+import os
 from pathlib import Path
 import secrets
+import threading
 import time
 
 from fastapi import HTTPException, Request, Response
@@ -17,13 +21,83 @@ SESSION_COOKIE_NAME = "alpha_admin_session"
 SESSION_TTL_SECONDS = 7 * 24 * 3600
 _PBKDF2_ITERS = 200_000
 _RUNTIME_SECRET = secrets.token_hex(32)
+_log = logging.getLogger(__name__)
+
+# Placeholder / trivially weak values that must never count as a configured admin password.
+PLACEHOLDER_PASSWORDS = frozenset(
+    {"change-me-strong-password", "changeme", "change-me", "password", "admin", "123456", "12345678"}
+)
+_warned_placeholder = False
+
+
+def _env_password() -> str:
+    """ADMIN_PASSWORD from env, or '' when unset or still a placeholder value."""
+    global _warned_placeholder
+    pw = (ADMIN_PASSWORD or "").strip()
+    if pw and pw.lower() in PLACEHOLDER_PASSWORDS:
+        if not _warned_placeholder:
+            _log.warning("ADMIN_PASSWORD is a placeholder/weak value and is IGNORED; set a strong password.")
+            _warned_placeholder = True
+        return ""
+    return pw
+
+
+def web_setup_allowed() -> bool:
+    """First-time password setup over HTTP is disabled unless explicitly enabled (ALLOW_WEB_SETUP=1)."""
+    return os.getenv("ALLOW_WEB_SETUP", "0") == "1"
+
+
+class LoginRateLimiter:
+    """In-memory sliding-window failed-login limiter (per client key + one global cap)."""
+
+    def __init__(self, max_failures: int = 5, window_sec: int = 300, global_max: int = 40) -> None:
+        self.max_failures = max_failures
+        self.window_sec = window_sec
+        self.global_max = global_max
+        self._fails: dict[str, deque[float]] = defaultdict(deque)
+        self._global: deque[float] = deque()
+        self._lock = threading.Lock()
+
+    def _prune(self, dq: deque[float], now: float) -> None:
+        while dq and now - dq[0] > self.window_sec:
+            dq.popleft()
+
+    def retry_after(self, key: str) -> int:
+        """Seconds to wait if locked out, else 0."""
+        now = time.time()
+        with self._lock:
+            dq = self._fails[key]
+            self._prune(dq, now)
+            self._prune(self._global, now)
+            if len(dq) >= self.max_failures:
+                return max(1, int(self.window_sec - (now - dq[0])))
+            if len(self._global) >= self.global_max:
+                return max(1, int(self.window_sec - (now - self._global[0])))
+        return 0
+
+    def record_failure(self, key: str) -> None:
+        now = time.time()
+        with self._lock:
+            self._fails[key].append(now)
+            self._global.append(now)
+
+    def reset(self, key: str | None = None) -> None:
+        with self._lock:
+            if key is None:
+                self._fails.clear()
+                self._global.clear()
+            else:
+                self._fails.pop(key, None)
+
+
+login_limiter = LoginRateLimiter()
 
 
 def _get_signing_key(sqlite_path: Path) -> bytes:
     if ADMIN_SESSION_SECRET:
         return ADMIN_SESSION_SECRET.encode("utf-8")
-    if ADMIN_PASSWORD:
-        return hashlib.sha256(f"alpha-fund::{ADMIN_PASSWORD}".encode("utf-8")).digest()
+    if _env_password():
+        return hashlib.sha256(f"alpha-fund::{_env_password()}".encode("utf-8")).digest()
     db_hash = _get_db_password_hash(sqlite_path)
     if db_hash:
         return hashlib.sha256(f"alpha-fund::{db_hash}".encode("utf-8")).digest()
@@ -64,7 +138,7 @@ def _verify_hash(password: str, stored: str) -> bool:
 
 def get_auth_source(sqlite_path: Path) -> str:
     """Return 'env' | 'db' | 'none'."""
-    if ADMIN_PASSWORD:
+    if _env_password():
         return "env"
     if _get_db_password_hash(sqlite_path):
         return "db"
@@ -94,8 +168,8 @@ def set_db_admin_password(password: str, sqlite_path: Path) -> None:
 
 
 def verify_admin_password(password: str, sqlite_path: Path) -> bool:
-    if ADMIN_PASSWORD:
-        return hmac.compare_digest(password.encode("utf-8"), ADMIN_PASSWORD.encode("utf-8"))
+    if _env_password():
+        return hmac.compare_digest(password.encode("utf-8"), _env_password().encode("utf-8"))
     db_hash = _get_db_password_hash(sqlite_path)
     if db_hash:
         return _verify_hash(password, db_hash)

@@ -9,7 +9,12 @@ import time
 from zoneinfo import ZoneInfo
 
 from src.data.calendar import is_a_share_trading_day
+from src.config import DUCKDB_PATH, SQLITE_PATH
 from src.data.direct_fetcher import run_sync_and_daily
+from src.notify.dispatch import notify_failure
+from src.web.jobs import run_pending_job
+
+POLL_SECONDS = 15
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 _STOP = False
@@ -29,8 +34,28 @@ def next_run_datetime(hour: int, minute: int, now: datetime | None = None) -> da
     return target
 
 
+def _poll_web_jobs() -> None:
+    """Execute a sync request queued from the web control center (web never runs heavy jobs itself)."""
+    try:
+        if run_pending_job(DUCKDB_PATH, SQLITE_PATH):
+            print("[SCHEDULER] Finished a web-triggered job.", flush=True)
+    except Exception as exc:
+        print(f"[SCHEDULER][ERROR] Web-triggered job crashed: {exc}", flush=True)
+
+
+def _scheduled_run(limit, lookback_days, max_workers) -> None:
+    run_sync_and_daily(
+        limit=limit,
+        lookback_days=lookback_days,
+        max_workers=max_workers,
+        respect_calendar=True,
+        skip_if_already_generated=True,
+        require_fresh=True,
+    )
+
+
 def run_scheduler_loop(
-    hour: int = 21,
+    hour: int = 22,
     minute: int = 30,
     limit: int | None = None,
     lookback_days: int = 600,
@@ -48,15 +73,10 @@ def run_scheduler_loop(
 
     if run_on_start and not _STOP:
         try:
-            run_sync_and_daily(
-                limit=limit,
-                lookback_days=lookback_days,
-                max_workers=max_workers,
-                respect_calendar=True,
-                skip_if_already_generated=True,
-            )
+            _scheduled_run(limit, lookback_days, max_workers)
         except Exception as exc:
             print(f"[SCHEDULER][ERROR] Startup run failed: {exc}", flush=True)
+            notify_failure(f"启动补跑失败：{exc}")
 
     while not _STOP:
         nxt = next_run_datetime(hour, minute)
@@ -65,7 +85,8 @@ def run_scheduler_loop(
             remaining = (nxt - datetime.now(SHANGHAI_TZ)).total_seconds()
             if remaining <= 0:
                 break
-            time.sleep(min(60.0, remaining))
+            _poll_web_jobs()
+            time.sleep(min(float(POLL_SECONDS), max(1.0, remaining)))
         if _STOP:
             break
 
@@ -76,20 +97,15 @@ def run_scheduler_loop(
 
         try:
             print(f"[SCHEDULER][RUN] Starting daily sync & recommendation for {today}...", flush=True)
-            run_sync_and_daily(
-                limit=limit,
-                lookback_days=lookback_days,
-                max_workers=max_workers,
-                respect_calendar=True,
-                skip_if_already_generated=True,
-            )
+            _scheduled_run(limit, lookback_days, max_workers)
         except Exception as exc:
             print(f"[SCHEDULER][ERROR] Daily job failed for {today}: {exc}", flush=True)
+            notify_failure(f"{today} 每日任务失败：{exc}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Daily A-share trading-day scheduler")
-    parser.add_argument("--hour", type=int, default=int(os.getenv("DAILY_RUN_HOUR", "21")))
+    parser.add_argument("--hour", type=int, default=int(os.getenv("DAILY_RUN_HOUR", "22")))
     parser.add_argument("--minute", type=int, default=int(os.getenv("DAILY_RUN_MINUTE", "30")))
     parser.add_argument("--limit", type=int, default=int(os.getenv("DAILY_RUN_LIMIT", "0")))
     parser.add_argument("--lookback-days", type=int, default=int(os.getenv("DAILY_RUN_LOOKBACK_DAYS", "600")))
@@ -108,6 +124,7 @@ def main() -> None:
             respect_calendar=not args.force,
             skip_if_already_generated=not args.force,
             force=args.force,
+            require_fresh=not args.force,
         )
         return
 

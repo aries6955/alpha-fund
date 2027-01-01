@@ -21,7 +21,7 @@ from src.web.api import (
     api_vetos,
     router as api_router,
 )
-from src.web.auth import get_auth_source, is_admin_authenticated, is_password_configured
+from src.web.auth import get_auth_source, is_admin_authenticated, is_password_configured, web_setup_allowed
 from src.web.jobs import get_job_status
 from src.web.labels import (
     ALERT_LABELS,
@@ -215,13 +215,14 @@ def create_app(
                     "active_nav": "system",
                     "mode": "setup" if not configured else "login",
                     "auth_source": get_auth_source(sqlite_p),
+                    "setup_allowed": web_setup_allowed(),
                     "sidebar": sidebar,
                 },
             )
         health = api_health(request=request)
         versions = api_evolution_versions(request=request)
-        integration = api_system_integration_status()
-        job = get_job_status()
+        integration = api_system_integration_status(request=request)
+        job = get_job_status(sqlite_p)
         reviews = list_review_reports(sqlite_path=sqlite_p, limit=15)
         return templates.TemplateResponse(
             request=request,

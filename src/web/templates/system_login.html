@@ -7,7 +7,13 @@
 {% block content %}
   <div style="max-width:420px; margin:40px auto;">
     <div class="card" style="padding:26px 28px; border-radius:16px;">
-      {% if mode == 'setup' %}
+      {% if mode == 'setup' and not setup_allowed %}
+        <div style="font-size:18px; font-weight:700; margin-bottom:6px;">管理密码尚未配置</div>
+        <p class="muted" style="margin:0; line-height:1.6;">
+          为避免他人抢先设置，网页端首次设置已禁用。请在服务器 <code>.env</code> 中设置强密码 <code>ADMIN_PASSWORD</code>
+          （不能使用示例占位值）并重启服务；如确需在网页端设置，可临时加入 <code>ALLOW_WEB_SETUP=1</code>，设置完成后请移除。
+        </p>
+      {% elif mode == 'setup' %}
         <div style="font-size:18px; font-weight:700; margin-bottom:6px;">首次设置管理密码</div>
         <p class="muted" style="margin:0 0 18px; line-height:1.5;">
           本项目将发布到公网。请先设置管理密码（至少 6 位），进入<strong>控制中心</strong>、手动更新数据、修改权重或归档关注基金均需验证此密码。

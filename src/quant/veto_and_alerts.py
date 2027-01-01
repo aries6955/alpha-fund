@@ -53,6 +53,7 @@ def select_top3_with_vetos(
     overheated_sectors: set[str],
     llm_veto_map: dict[str, str] | None = None,
     top_k: int = 3,
+    unverified_codes: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """
     Apply 4 empirically verified hard vetos + LLM quarterly audit veto and select Top-K (default Top-3).
@@ -62,6 +63,7 @@ def select_top3_with_vetos(
         return [], []
 
     llm_veto_map = llm_veto_map or {}
+    unverified_codes = unverified_codes or set()
     ranked = comp3_df.sort_values("comp3_score", ascending=False)
     n_total = len(ranked)
     skip_n = max(1, int(0.05 * n_total)) if n_total >= 10 else 0
@@ -106,6 +108,18 @@ def select_top3_with_vetos(
                     "comp3_score": round(score, 4),
                     "veto_reason": "SELF_BUY",
                     "detail": f"近60日自购否决: {self_buy_map[fc]}",
+                }
+            )
+            continue
+
+        if fc in unverified_codes:
+            veto_logs.append(
+                {
+                    "fund_code": fc,
+                    "fund_name": fname,
+                    "comp3_score": round(score, 4),
+                    "veto_reason": "EVENT_UNVERIFIED",
+                    "detail": "公告接口抓取失败，无法核验限购/自购事件，保守起见暂不推荐",
                 }
             )
             continue

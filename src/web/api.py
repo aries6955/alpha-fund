@@ -6,7 +6,9 @@ import json
 from pathlib import Path
 from typing import Any
 
+import logging
 import os
+import duckdb
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 import pandas as pd
 from pydantic import BaseModel, Field
@@ -30,11 +32,13 @@ from src.web.auth import (
     is_admin_authenticated,
     is_password_configured,
     issue_admin_cookie,
+    login_limiter,
     require_admin,
     set_db_admin_password,
     verify_admin_password,
+    web_setup_allowed,
 )
-from src.web.jobs import get_job_status, start_sync_job
+from src.web.jobs import get_job_status, request_sync_job
 from src.web.labels import sector_zh
 from src.web.schemas import (
     AlertOut,
@@ -51,6 +55,11 @@ from src.web.schemas import (
 )
 
 router = APIRouter(prefix="/api/v1", tags=["v2"])
+logger = logging.getLogger(__name__)
+
+
+def _client_key(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
 
 
 def _paths(request: Request) -> tuple[Path, Path]:
@@ -263,19 +272,24 @@ def api_tracking_detail(request: Request, fund_code: str):
 
     # Load normalized NAV comparison curve since first_rec_date from DuckDB (read_only=True!)
     nav_series: list[NavPointOut] = []
+    f_df = b_df = pd.DataFrame()
     if duckdb_p.exists():
-        dcon = get_duckdb_connection(duckdb_p, read_only=True)
         try:
-            f_df = dcon.execute(
-                "SELECT trade_date, adj_nav FROM fund_nav_daily WHERE fund_code = ? AND trade_date >= ? ORDER BY trade_date",
-                [fund_code, tr_out.first_rec_date],
-            ).df()
-            b_df = dcon.execute(
-                "SELECT trade_date, close FROM index_daily WHERE index_code = ? AND trade_date >= ? ORDER BY trade_date",
-                [BENCHMARK_CODE, tr_out.first_rec_date],
-            ).df()
-        finally:
-            dcon.close()
+            dcon = get_duckdb_connection(duckdb_p, read_only=True)
+            try:
+                f_df = dcon.execute(
+                    "SELECT trade_date, adj_nav FROM fund_nav_daily WHERE fund_code = ? AND trade_date >= ? ORDER BY trade_date",
+                    [fund_code, tr_out.first_rec_date],
+                ).df()
+                b_df = dcon.execute(
+                    "SELECT trade_date, close FROM index_daily WHERE index_code = ? AND trade_date >= ? ORDER BY trade_date",
+                    [BENCHMARK_CODE, tr_out.first_rec_date],
+                ).df()
+            finally:
+                dcon.close()
+        except duckdb.Error as exc:  # daily sync may hold the write lock; degrade gracefully
+            logger.warning("DuckDB busy, returning empty NAV curve for %s: %s", fund_code, exc)
+            f_df = b_df = pd.DataFrame()
         if not f_df.empty and not b_df.empty:
             f_df["trade_date"] = pd.to_datetime(f_df["trade_date"]).dt.strftime("%Y-%m-%d")
             b_df["trade_date"] = pd.to_datetime(b_df["trade_date"]).dt.strftime("%Y-%m-%d")
@@ -438,6 +452,7 @@ def api_auth_status(request: Request):
         "configured": is_password_configured(sqlite_p),
         "authenticated": is_admin_authenticated(request, sqlite_p),
         "source": get_auth_source(sqlite_p),
+        "setup_allowed": web_setup_allowed(),
     }
 
 
@@ -446,6 +461,11 @@ def api_auth_setup(request: Request, response: Response, body: AdminPasswordRequ
     sqlite_p, _ = _paths(request)
     if is_password_configured(sqlite_p):
         raise HTTPException(status_code=400, detail="管理密码已设置，请直接登录。")
+    if not web_setup_allowed():
+        raise HTTPException(
+            status_code=403,
+            detail="网页首次设置已禁用：请在服务器 .env 中设置强密码 ADMIN_PASSWORD 后重启（或临时设置 ALLOW_WEB_SETUP=1）。",
+        )
     pw = body.password.strip()
     if len(pw) < 6:
         raise HTTPException(status_code=400, detail="为了公网安全，密码至少需要 6 位字符。")
@@ -459,8 +479,14 @@ def api_auth_login(request: Request, response: Response, body: AdminPasswordRequ
     sqlite_p, _ = _paths(request)
     if not is_password_configured(sqlite_p):
         raise HTTPException(status_code=400, detail="尚未设置管理密码，请先设置。")
+    key = _client_key(request)
+    wait = login_limiter.retry_after(key)
+    if wait:
+        raise HTTPException(status_code=429, detail=f"登录失败次数过多，请 {wait} 秒后再试。")
     if not verify_admin_password(body.password, sqlite_p):
+        login_limiter.record_failure(key)
         raise HTTPException(status_code=401, detail="密码错误，请重试。")
+    login_limiter.reset(key)
     issue_admin_cookie(response, sqlite_p)
     return {"ok": True, "message": "登录成功"}
 
@@ -478,13 +504,19 @@ def api_market_sectors(request: Request):
     if not duckdb_p.exists():
         return []
     eq_sectors = [sc for sc in SECTOR_CODES if sc != BOND_PROXY_CODE]
-    dcon = get_duckdb_connection(duckdb_p, read_only=True)
     try:
-        df = dcon.execute(
-            "SELECT index_code, trade_date, close, pct_change FROM index_daily ORDER BY index_code, trade_date"
-        ).df()
-    finally:
-        dcon.close()
+        dcon = get_duckdb_connection(duckdb_p, read_only=True)
+        try:
+            df = dcon.execute(
+                "SELECT index_code, trade_date, close, pct_change FROM index_daily "
+                "WHERE index_code != ? ORDER BY index_code, trade_date",
+                [BENCHMARK_CODE],
+            ).df()
+        finally:
+            dcon.close()
+    except duckdb.Error as exc:  # daily sync may hold the write lock; degrade gracefully
+        logger.warning("DuckDB busy, returning empty sector list: %s", exc)
+        return []
     if df.empty:
         return []
     out = []
@@ -512,31 +544,29 @@ def api_market_sectors(request: Request):
 @router.post("/system/sync")
 def api_system_sync(request: Request, body: SyncTriggerRequest):
     require_admin(request)
-    sqlite_p, duckdb_p = _paths(request)
-    started, state = start_sync_job(
-        duckdb_path=duckdb_p,
-        sqlite_path=sqlite_p,
-        mode=body.mode,
-        force=body.force,
-    )
+    sqlite_p, _ = _paths(request)
+    # The web process only enqueues the request; the scheduler container executes it (keeps web memory < 150MB).
+    started, state = request_sync_job(sqlite_path=sqlite_p, mode=body.mode, force=body.force)
     if not started:
-        raise HTTPException(status_code=409, detail="当前已有更新任务在运行中，请等待完成。")
+        raise HTTPException(status_code=409, detail="当前已有更新任务排队或运行中，请等待完成。")
     return state
 
 
 @router.get("/system/job-status")
 def api_system_job_status(request: Request):
     require_admin(request)
-    return get_job_status()
+    sqlite_p, _ = _paths(request)
+    return get_job_status(sqlite_p)
 
 
 @router.get("/system/integration-status")
-def api_system_integration_status():
+def api_system_integration_status(request: Request):
+    require_admin(request)
     today = today_shanghai()
     return {
         "today_shanghai": today.isoformat(),
         "is_today_trading_day": is_a_share_trading_day(today, allow_network=False),
-        "scheduler_hour": int(os.getenv("DAILY_RUN_HOUR", "21")),
+        "scheduler_hour": int(os.getenv("DAILY_RUN_HOUR", "22")),
         "scheduler_minute": int(os.getenv("DAILY_RUN_MINUTE", "30")),
         "scheduler_pool_mode": "全量合格池" if int(os.getenv("DAILY_RUN_LIMIT", "0")) <= 0 else f"抽样 {os.getenv('DAILY_RUN_LIMIT')} 只",
         "llm_configured": bool(LLM_API_KEY),
@@ -555,8 +585,9 @@ def api_system_test_webhook(request: Request):
             markdown_body="如果你看到这条消息，说明自动预警推送通道已连接成功。",
         )
         return {"ok": ok, "message": "测试消息已发送，请检查接收端。" if ok else "推送接口返回异常状态，请检查地址。"}
-    except Exception as exc:
-        return {"ok": False, "message": f"发送失败：{exc}"}
+    except Exception:
+        logger.exception("test webhook failed")
+        return {"ok": False, "message": "发送失败，请检查推送地址与网络（详情见服务日志）。"}
 
 
 @router.post("/evolution/create", response_model=EvolutionVersionOut)

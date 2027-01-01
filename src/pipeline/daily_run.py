@@ -46,7 +46,7 @@ def run_daily_engine(
     init_sqlite(sqlite_path)
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    dcon = get_duckdb_connection(duckdb_path, read_only=False)
+    dcon = get_duckdb_connection(duckdb_path, read_only=True)  # read-only: never block web readers
     try:
         nav_raw = dcon.execute(
             "SELECT fund_code, trade_date, adj_nav FROM fund_nav_daily ORDER BY fund_code, trade_date"
@@ -83,9 +83,15 @@ def run_daily_engine(
     if clean_meta_codes:
         nav_raw = nav_raw[nav_raw["fund_code"].isin(clean_meta_codes)]
 
-    f_nav = nav_raw.pivot(index="trade_date", columns="fund_code", values="adj_nav").sort_index().ffill()
+    f_nav_raw = nav_raw.pivot(index="trade_date", columns="fund_code", values="adj_nav").sort_index()
+    # Drop funds whose last real NAV is stale (ffill would otherwise fake a flat, low-vol series).
+    newest_obs = f_nav_raw.index.max()
+    last_obs = f_nav_raw.apply(lambda s: s.last_valid_index())
+    fresh_cols = [c for c in f_nav_raw.columns if last_obs[c] is not None and (newest_obs - last_obs[c]).days <= 7]
+    f_nav = f_nav_raw[fresh_cols].ffill()
     valid_cols = [c for c in f_nav.columns if f_nav[c].notna().mean() >= 0.85]
-    f_nav = f_nav[valid_cols].bfill()
+    # NOTE: no bfill — back-filling leading gaps would inject fake zero returns (biasing vol/Comp3).
+    f_nav = f_nav[valid_cols]
 
     eq_sectors = [sc for sc in SECTOR_CODES if sc != BOND_PROXY_CODE]
     sec_df = idx_raw[idx_raw["index_code"].isin(eq_sectors)]
@@ -98,7 +104,7 @@ def run_daily_engine(
         raise RuntimeError(f"Insufficient aligned trading days ({len(dates)} < 242).")
 
     f_nav = f_nav.loc[dates]
-    f_ret = f_nav.pct_change().fillna(0.0)
+    f_ret = f_nav.pct_change(fill_method=None)
     sec_close = sec_close.loc[dates]
     sec_ret = sec_ret.loc[dates]
     bm_df = bm_df.loc[dates]
@@ -108,6 +114,9 @@ def run_daily_engine(
     # Layer 0: Causal 242d vol >= 12% pseudo-bond filter
     elig_mask, vol_242 = filter_high_equity_by_causal_vol(f_ret, min_ann_vol=0.12, window=242, min_periods=120)
     eligible_codes = [c for c in elig_mask.index if bool(elig_mask[c])]
+    # Require a complete (gap-free) trailing window so Comp3 never needs back-filled data.
+    full_window = f_nav.iloc[-242:].notna().all()
+    eligible_codes = [c for c in eligible_codes if bool(full_window.get(c, False))]
 
     # Guoxin 4-indicator sector crowding on latest date
     overheated_sectors: set[str] = set()
@@ -182,6 +191,8 @@ def run_daily_engine(
                 "evolution_version": evo["version_id"],
             }
 
+    unverified_codes: set[str] = set()
+    event_failed_cnt = 0
     if events_df is None and event_fetcher is not None and not comp3_df.empty:
         skip_n = max(1, int(0.05 * len(comp3_df))) if len(comp3_df) >= 10 else 0
         cand_codes = comp3_df.index[: max(60, skip_n + 80)].astype(str).tolist()
@@ -195,6 +206,13 @@ def run_daily_engine(
             scon.close()
         target_codes = sorted(set(cand_codes) | set(active_codes))
         events_df = event_fetcher(target_codes)
+        failed_codes = {str(c) for c in getattr(events_df, "attrs", {}).get("failed_codes", [])}
+        event_failed_cnt = len(failed_codes)
+        if target_codes and event_failed_cnt / len(target_codes) > 0.20:
+            raise RuntimeError(
+                f"公告接口失败率过高 ({event_failed_cnt}/{len(target_codes)})，限购/自购否决无法可靠执行，已中止以避免静默失效。"
+            )
+        unverified_codes = failed_codes & set(cand_codes)
 
     cap_map, self_map = build_active_event_maps(events_df, latest_date)
     llm_veto_map, llm_audit_map = load_latest_llm_audits(sqlite_path)
@@ -206,6 +224,7 @@ def run_daily_engine(
         overheated_sectors=overheated_sectors,
         llm_veto_map=llm_veto_map,
         top_k=top_k,
+        unverified_codes=unverified_codes,
     )
 
     # Persist to SQLite: thermometer, recommendations, vetos, tracked_funds, turning_point_alerts
@@ -305,9 +324,9 @@ def run_daily_engine(
                     """
                     INSERT INTO tracked_funds (
                         fund_code, fund_name, first_rec_date, last_rec_date, rec_count,
-                        first_rec_nav, latest_nav, cum_return_since_rec, excess_vs_csi300,
+                        first_rec_nav, entry_nav_date, latest_nav, cum_return_since_rec, excess_vs_csi300,
                         latest_rank_pct, alert_level, status, updated_at
-                    ) VALUES (?, ?, ?, ?, 1, ?, ?, 0.0, 0.0, ?, 'GREEN', 'ACTIVE', ?)
+                    ) VALUES (?, ?, ?, ?, 1, ?, NULL, ?, 0.0, 0.0, ?, 'GREEN', 'ACTIVE', ?)
                     """,
                     (
                         fc,
@@ -362,10 +381,23 @@ def run_daily_engine(
             first_dt = pd.to_datetime(tr_d["first_rec_date"]).date()
             cur_nav = float(f_nav[fc].iloc[-1]) if fc in f_nav.columns else tr_d.get("latest_nav")
             first_nav = tr_d.get("first_rec_nav") or cur_nav
+            # Signal at close T is only actionable at T+1: rebase the entry NAV to the first NAV after first_rec_date.
+            entry_dt_str = tr_d.get("entry_nav_date")
+            if not entry_dt_str and fc in f_nav.columns:
+                later = [d for d in f_nav.index if d > first_dt]
+                if later:
+                    e_nav = float(f_nav.loc[later[0], fc])
+                    if np.isfinite(e_nav) and e_nav > 0:
+                        first_nav, entry_dt_str = e_nav, str(later[0])
+                        scon.execute(
+                            "UPDATE tracked_funds SET first_rec_nav = ?, entry_nav_date = ? WHERE fund_code = ?",
+                            (first_nav, entry_dt_str, fc),
+                        )
             cum_ret = (cur_nav / first_nav - 1.0) if (cur_nav and first_nav and first_nav > 0) else 0.0
 
             # CSI 300 return over same window
-            bm_idx = bm_close.index.searchsorted(first_dt, side="left")
+            bm_base_dt = pd.to_datetime(entry_dt_str).date() if entry_dt_str else first_dt
+            bm_idx = bm_close.index.searchsorted(bm_base_dt, side="left")
             bm_base = float(bm_close.iloc[min(bm_idx, len(bm_close) - 1)])
             bm_ret_since = float(bm_close.iloc[-1] / bm_base - 1.0) if bm_base > 0 else 0.0
             excess_bm = cum_ret - bm_ret_since
@@ -434,6 +466,8 @@ def run_daily_engine(
         "recommendations": recs,
         "veto_count": len(veto_logs),
         "alert_count": len(all_alerts),
+        "alerts": all_alerts,
+        "event_fetch_failed": event_failed_cnt,
         "evolution_version": evo["version_id"],
     }
 

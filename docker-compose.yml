@@ -7,7 +7,7 @@ services:
     container_name: alpha-fund-web
     restart: unless-stopped
     ports:
-      - "${WEB_PORT:-8000}:8000"
+      - "${WEB_BIND:-0.0.0.0}:${WEB_PORT:-8000}:8000"
     env_file:
       - path: .env
         required: false
@@ -35,7 +35,7 @@ services:
       - DUCKDB_TEMP_DIR=/tmp/duckdb
       - DUCKDB_MEMORY_LIMIT=512MB
       - DUCKDB_THREADS=1
-      - DAILY_RUN_HOUR=${DAILY_RUN_HOUR:-21}
+      - DAILY_RUN_HOUR=${DAILY_RUN_HOUR:-22}
       - DAILY_RUN_MINUTE=${DAILY_RUN_MINUTE:-30}
       - DAILY_RUN_LIMIT=${DAILY_RUN_LIMIT:-0}
       - RUN_ON_START=${RUN_ON_START:-0}
@@ -44,5 +44,6 @@ services:
     healthcheck:
       disable: true
     depends_on:
-      - web
+      web:
+        condition: service_healthy
     mem_limit: 1024m
