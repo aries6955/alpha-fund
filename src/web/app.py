@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from collections import Counter
+import os
 from pathlib import Path
+import threading
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
@@ -40,6 +42,22 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 _ALLOWED_DATE_TABLES = {"daily_recommendations", "veto_audit_log"}
+
+
+def _run_embedded_scheduler() -> None:
+    """Daily scheduler loop embedded in the web container (single-container deployment)."""
+    from src.pipeline.scheduler import run_scheduler_loop
+
+    limit = int(os.getenv("DAILY_RUN_LIMIT", "0"))
+    run_scheduler_loop(
+        hour=int(os.getenv("DAILY_RUN_HOUR", "8")),
+        minute=int(os.getenv("DAILY_RUN_MINUTE", "15")),
+        limit=None if limit <= 0 else limit,
+        lookback_days=int(os.getenv("DAILY_RUN_LOOKBACK_DAYS", "600")),
+        max_workers=int(os.getenv("DAILY_RUN_WORKERS", "12")),
+        run_on_start=os.getenv("RUN_ON_START", "0") == "1",
+    )
+
 
 
 def _list_available_dates(sqlite_path: Path, table: str, limit: int = 30) -> list[str]:
@@ -116,6 +134,12 @@ def create_app(
     app.include_router(api_router)
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.on_event("startup")
+    def _start_embedded_scheduler() -> None:
+        if os.getenv("RUN_SCHEDULER", "0") != "1":
+            return
+        threading.Thread(target=_run_embedded_scheduler, name="daily-scheduler", daemon=True).start()
 
     @app.get("/", response_class=HTMLResponse)
     def page_dashboard(request: Request, trade_date: str | None = Query(default=None)):

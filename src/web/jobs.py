@@ -1,8 +1,8 @@
 """SQLite-backed single-flight job queue for manual sync / daily recommendation runs.
 
 The web process only *enqueues* a request (tiny, keeps web RSS < 150MB and never writes DuckDB).
-The scheduler container polls the queue and executes the heavy job (`run_pending_job`).
-State is shared through the `app_settings` table (key `sync_job_state`), so both containers see it.
+The scheduler loop polls the queue and executes the heavy job (`run_pending_job`).
+State is shared through the `app_settings` table (key `sync_job_state`).
 """
 from __future__ import annotations
 

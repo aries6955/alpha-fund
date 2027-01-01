@@ -604,7 +604,7 @@ def api_market_sectors(request: Request):
 def api_system_sync(request: Request, body: SyncTriggerRequest):
     require_admin(request)
     sqlite_p, _ = _paths(request)
-    # The web process only enqueues the request; the scheduler container executes it (keeps web memory < 150MB).
+    # The web process only enqueues the request; the scheduler loop executes it (keeps web memory < 150MB).
     started, state = request_sync_job(sqlite_path=sqlite_p, mode=body.mode, force=body.force)
     if not started:
         raise HTTPException(status_code=409, detail="当前已有更新任务排队或运行中，请等待完成。")

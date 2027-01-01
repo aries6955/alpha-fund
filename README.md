@@ -25,7 +25,7 @@ alpha-fund/
 ├── README.md                              # 项目说明与快速部署指南
 ├── AGENTS.md                              # 工程宪章与 AI 编码红线
 ├── Dockerfile                             # python:3.12-slim + uv 生产镜像
-├── docker-compose.yml                     # web + scheduler 双服务编排
+├── docker-compose.yml                     # 单容器部署（web + 内置定时调度线程）
 ├── pyproject.toml                         # 项目依赖与 uv 配置
 ├── uv.lock                                # 锁定依赖版本（官方 PyPI 源）
 ├── .python-version                        # 固定 Python 3.12
@@ -87,9 +87,8 @@ cp .env.example .env
 docker compose pull && docker compose up -d
 ```
 
-- `web` 服务：对外提供 Web 工作台（默认端口 `8000`，建议前置 Nginx/Caddy 开启 HTTPS 并设 `COOKIE_SECURE=1`）。
-- `scheduler` 服务：按 `Asia/Shanghai` 每交易日盘前 `08:15` 自动执行（拉取上一交易日全量已落地净值与当日早间最新公告，方便在 `15:00` 申赎截止前决策）；若上一交易日净值覆盖率不足 `85%`，每 `15` 分钟重试、最多 `4` 次（在 `09:30` 开盘前收尾），仍未更新则跳过并推送告警。遇到周末/节假日或该交易日已生成结果时自动跳过。每日结果（Top-3 与红灯预警）和任务异常会通过 `WEBHOOK_URL` 推送。
-- 网页“控制中心”的手动更新只是向队列提交请求，由 `scheduler` 容器执行（web 不做重型计算，不写 DuckDB）。
+- 单容器 `web`：对外提供 Web 工作台（默认端口 `8000`，建议前置 Nginx/Caddy 开启 HTTPS 并设 `COOKIE_SECURE=1`）；容器内同时以后台线程运行每日调度（`RUN_SCHEDULER=1`），按 `Asia/Shanghai` 每交易日盘前 `08:15` 自动执行（拉取上一交易日全量已落地净值与当日早间最新公告，方便在 `15:00` 申赎截止前决策）；若上一交易日净值覆盖率不足 `85%`，每 `15` 分钟重试、最多 `4` 次（在 `09:30` 开盘前收尾），仍未更新则跳过并推送告警。遇到周末/节假日或该交易日已生成结果时自动跳过。每日结果（Top-3 与红灯预警）和任务异常会通过 `WEBHOOK_URL` 推送。
+- 网页“控制中心”的手动更新只是向队列提交请求，由同一容器内的调度线程执行（请求处理不做重型计算、不写 DuckDB）。
 - 公告接口失败的基金会被标记为“公告未核验”并暂不推荐；失败率 >20% 时整次运行中止，避免限购/自购否决静默失效。
 
 ---

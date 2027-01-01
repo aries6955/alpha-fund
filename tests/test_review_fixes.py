@@ -608,3 +608,22 @@ def test_web_shows_download_failure_banner_and_control_center_important_logs(tmp
     record_system_log(sql_p, level="INFO", category="PIPELINE", title="恢复同步完成", detail="一切正常")
     assert "数据下载失败 · 本次未交付新推荐" not in client.get("/").text
     assert client.get("/api/v1/health").json()["sync_status"] == "ok"
+
+
+def test_scheduler_loop_runs_in_non_main_thread(monkeypatch):
+    import threading
+    from src.pipeline import scheduler as sched
+
+    monkeypatch.setattr(sched, "_STOP", True)
+    errs: list[Exception] = []
+
+    def _run():
+        try:
+            sched.run_scheduler_loop(run_on_start=False)
+        except Exception as exc:  # noqa: BLE001
+            errs.append(exc)
+
+    t = threading.Thread(target=_run)
+    t.start()
+    t.join(timeout=5)
+    assert not t.is_alive() and errs == []

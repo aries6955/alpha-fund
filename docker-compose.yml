@@ -17,33 +17,12 @@ services:
       - DUCKDB_TEMP_DIR=/tmp/duckdb
       - DUCKDB_MEMORY_LIMIT=512MB
       - DUCKDB_THREADS=1
-    volumes:
-      - ./data:/app/data
-    mem_limit: 512m
-
-  scheduler:
-    image: ${ALPHA_IMAGE:-ghcr.io/aries6955/alpha-fund:latest}
-    container_name: alpha-fund-scheduler
-    restart: unless-stopped
-    command: ["python", "-m", "src.pipeline.scheduler"]
-    env_file:
-      - path: .env
-        required: false
-    environment:
-      - TZ=Asia/Shanghai
-      - ALPHA_DATA_DIR=/app/data
-      - DUCKDB_TEMP_DIR=/tmp/duckdb
-      - DUCKDB_MEMORY_LIMIT=512MB
-      - DUCKDB_THREADS=1
+      # The daily scheduler runs as a daemon thread inside this single container.
+      - RUN_SCHEDULER=1
       - DAILY_RUN_HOUR=${DAILY_RUN_HOUR:-8}
       - DAILY_RUN_MINUTE=${DAILY_RUN_MINUTE:-15}
       - DAILY_RUN_LIMIT=${DAILY_RUN_LIMIT:-0}
       - RUN_ON_START=${RUN_ON_START:-0}
     volumes:
       - ./data:/app/data
-    healthcheck:
-      disable: true
-    depends_on:
-      web:
-        condition: service_healthy
-    mem_limit: 1024m
+    mem_limit: 1536m

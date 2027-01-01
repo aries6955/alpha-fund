@@ -5,6 +5,7 @@ import argparse
 from datetime import datetime, timedelta
 import os
 import signal
+import threading
 import time
 from zoneinfo import ZoneInfo
 
@@ -64,8 +65,9 @@ def run_scheduler_loop(
     max_workers: int = 12,
     run_on_start: bool = False,
 ) -> None:
-    signal.signal(signal.SIGTERM, _handle_stop)
-    signal.signal(signal.SIGINT, _handle_stop)
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _handle_stop)
+        signal.signal(signal.SIGINT, _handle_stop)
 
     print(
         f"[SCHEDULER] Started (Asia/Shanghai daily at {hour:02d}:{minute:02d}, "
