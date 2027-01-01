@@ -282,6 +282,9 @@
         <div>
           <span class="eyebrow">DAILY BRIEFING · {{ dash.trade_date or '未生成' }}</span>
           <h1 class="brief-title">今日精选推荐</h1>
+          {% if dash.trade_date %}
+            <div class="muted" style="font-size:12px; margin-top:4px;">基于 {{ dash.trade_date }} 收盘净值 + 次日盘前公告排雷生成，供下一交易日 15:00 前参考</div>
+          {% endif %}
         </div>
         {% if dash.thermometer %}
           {% set rg = REGIME_LABELS.get(dash.thermometer.regime, {'title': dash.thermometer.regime, 'advice': ''}) %}

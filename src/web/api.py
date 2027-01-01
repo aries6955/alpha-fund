@@ -98,6 +98,7 @@ def _build_tracked_out(row: dict[str, Any], ref_date_str: str | None) -> Tracked
         last_rec_date=row["last_rec_date"],
         rec_count=int(row["rec_count"] or 1),
         first_rec_nav=row.get("first_rec_nav"),
+        entry_nav_date=row.get("entry_nav_date"),
         latest_nav=row.get("latest_nav"),
         cum_return_since_rec=float(row.get("cum_return_since_rec") or 0.0),
         excess_vs_csi300=float(row.get("excess_vs_csi300") or 0.0),
@@ -298,7 +299,8 @@ def api_tracking_detail(request: Request, fund_code: str):
     finally:
         con.close()
 
-    # Load normalized NAV comparison curve since first_rec_date from DuckDB (read_only=True!)
+    # Load normalized NAV comparison curve since actionable T+1 entry_nav_date (falls back to first_rec_date on day 0)
+    curve_start_date = tr_out.entry_nav_date or tr_out.first_rec_date
     nav_series: list[NavPointOut] = []
     f_df = b_df = pd.DataFrame()
     if duckdb_p.exists():
@@ -307,11 +309,11 @@ def api_tracking_detail(request: Request, fund_code: str):
             try:
                 f_df = dcon.execute(
                     "SELECT trade_date, adj_nav FROM fund_nav_daily WHERE fund_code = ? AND trade_date >= ? ORDER BY trade_date",
-                    [fund_code, tr_out.first_rec_date],
+                    [fund_code, curve_start_date],
                 ).df()
                 b_df = dcon.execute(
                     "SELECT trade_date, close FROM index_daily WHERE index_code = ? AND trade_date >= ? ORDER BY trade_date",
-                    [BENCHMARK_CODE, tr_out.first_rec_date],
+                    [BENCHMARK_CODE, curve_start_date],
                 ).df()
             finally:
                 dcon.close()

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+from scipy.optimize import nnls
 from sklearn.linear_model import Lasso
 
 
@@ -42,6 +43,21 @@ def clipped_zscore(series: pd.Series, clip: float = 3.0) -> pd.Series:
     return ((vals - m) / s).clip(-clip, clip).fillna(0.0)
 
 
+def compute_peer_rep_resid_nnls(fund_r: np.ndarray, peer_mat: np.ndarray) -> float:
+    """
+    Non-negative peer replication residual (annualized intercept alpha).
+    Solves min_{alpha in R, beta >= 0} ||fund_r - alpha - peer_mat @ beta||_2^2 via Frisch-Waugh-Lovell centering + NNLS,
+    preventing extreme long/short collinearity weights across highly correlated peer funds.
+    """
+    if len(fund_r) < 30 or peer_mat.shape[1] == 0:
+        return 0.0
+    y_mean = float(np.mean(fund_r))
+    x_mean = np.mean(peer_mat, axis=0)
+    beta, _ = nnls(peer_mat - x_mean, fund_r - y_mean)
+    alpha = y_mean - float(x_mean @ beta)
+    return float(alpha * 242.0)
+
+
 def compute_comp3_cross_section(
     nav_df: pd.DataFrame,
     etf_ret_df: pd.DataFrame,
@@ -64,13 +80,18 @@ def compute_comp3_cross_section(
     codes = list(nav_w.columns)
     if len(codes) < 5:
         return pd.DataFrame()
-    ret_w = nav_w.pct_change().fillna(0.0)
-    W = ret_w.values  # (window, N)
+    if len(nav_df) >= window + 1:
+        nav_ext = nav_df[codes].iloc[-(window + 1) :].ffill()
+        ret_w = nav_ext.pct_change(fill_method=None).iloc[1:].fillna(0.0)
+    else:
+        ret_w = nav_w.pct_change(fill_method=None).iloc[1:].fillna(0.0)
+
+    W = ret_w.values  # (T_ret, N)
     N = len(codes)
 
-    # Align ETF replication basis
-    etf_aligned = etf_ret_df.reindex(nav_w.index).fillna(0.0).values
-    sec_aligned = sector_ret_df.reindex(nav_w.index).fillna(0.0)
+    # Align ETF replication basis strictly to `ret_w.index` (zero fake day-0 return mismatch)
+    etf_aligned = etf_ret_df.reindex(ret_w.index).fillna(0.0).values
+    sec_aligned = sector_ret_df.reindex(ret_w.index).fillna(0.0)
 
     # Pairwise correlation matrix for Top-5 Peer Replication Residual
     corr = np.corrcoef(W.T)
@@ -99,9 +120,7 @@ def compute_comp3_cross_section(
     for j in range(N):
         fit_etf[j] = compute_fit_etf_alpha_lasso(W[:, j], etf_aligned)
         peers = np.argsort(corr[j])[::-1][:k_peers]
-        Xp = np.column_stack([np.ones(window), W[:, peers]])
-        bp, _, _, _ = np.linalg.lstsq(Xp, W[:, j], rcond=None)
-        peer_resid[j] = float(bp[0] * 242.0)
+        peer_resid[j] = compute_peer_rep_resid_nnls(W[:, j], W[:, peers])
         inv_dda[j] = -compute_avg_dd_area(nav_w.values[:, j])
 
     df = pd.DataFrame(

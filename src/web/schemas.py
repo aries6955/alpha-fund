@@ -56,6 +56,7 @@ class TrackedFundOut(BaseModel):
     last_rec_date: str
     rec_count: int
     first_rec_nav: float | None = None
+    entry_nav_date: str | None = None
     latest_nav: float | None = None
     cum_return_since_rec: float
     excess_vs_csi300: float

@@ -100,15 +100,16 @@ def latest_trading_day_on_or_before(
 
 def expected_nav_trade_date(
     now: datetime | None = None,
-    market_close_hour: int = 15,
+    market_close_hour: int = 22,
     cache_path: Path | str = DEFAULT_CALENDAR_CACHE,
     allow_network: bool = True,
 ) -> date:
     """
-    Return the latest A-share trading day whose post-close fund NAV should be published.
-    - Before `market_close_hour` (default 15:00 Asia/Shanghai), today's close has not occurred,
+    Return the latest A-share trading day whose post-close public fund NAV should be published.
+    Public fund NAVs typically settle between 20:00 and 22:00 Asia/Shanghai on trading days:
+    - Before `market_close_hour` (default 22:00 Asia/Shanghai), today's fund NAVs have not settled,
       so the expected NAV date is the previous trading day (`cur.date() - 1 day` or earlier).
-    - At or after `market_close_hour`, today's close has occurred (on a trading day),
+    - At or after `market_close_hour`, today's settled NAVs should be available (on a trading day),
       so the expected NAV date is `latest_trading_day_on_or_before(cur.date())`.
     """
     cur = now.astimezone(SHANGHAI_TZ) if now else now_shanghai()

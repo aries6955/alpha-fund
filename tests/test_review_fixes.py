@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from src.data import direct_fetcher as df_mod
 from src.data.calendar import expected_nav_trade_date
 from src.db.duckdb_client import get_duckdb_connection, init_duckdb
-from src.db.sqlite_client import init_sqlite
+from src.db.sqlite_client import get_sqlite_connection, init_sqlite
 from src.notify.dispatch import build_daily_card
 from src.quant.comp3 import compute_comp3_cross_section
 from src.quant.veto_and_alerts import build_active_event_maps, build_active_risk_event_map, select_top3_with_vetos
@@ -627,3 +627,164 @@ def test_scheduler_loop_runs_in_non_main_thread(monkeypatch):
     t.start()
     t.join(timeout=5)
     assert not t.is_alive() and errs == []
+
+
+# ---------- ETF split adjustment, dividend-reinvested fund adj_nav, NNLS peer alpha & T-1 alignment ----------
+def test_etf_hfq_adjustment_removes_split_and_dividend_drops_and_preserves_amount():
+    dates = [date(2026, 2, 2), date(2026, 2, 3), date(2026, 2, 4), date(2026, 7, 3), date(2026, 7, 6)]
+    # 1-for-3 split on 2026-02-03 (price 3.00 -> 1.02 = +2% true return, vol triples),
+    # 1-for-2 split on 2026-07-06 (price 1.50 -> 0.75 = 0% true return, vol doubles).
+    raw_df = pd.DataFrame(
+        {
+            "date": dates,
+            "close": [3.00, 1.02, 1.02, 1.50, 0.75],
+            "volume": [100.0, 300.0, 300.0, 200.0, 400.0],
+        }
+    )
+    factors = pd.DataFrame(
+        [
+            {"date": date(2026, 2, 3), "s": 3.0, "u": 0.0},
+            {"date": date(2026, 7, 6), "s": 6.0, "u": 0.0},
+        ]
+    )
+    norm = df_mod._normalize_index_df(raw_df, "COMM", "通信", "SECTOR", date(2026, 1, 1), hfq_factors=factors)
+    # No fake -66% or -50% drops; true returns are +2%, 0%, +47.06% (across months), 0%
+    assert abs(norm.loc[1, "pct_change"] - 0.02) < 1e-6
+    assert abs(norm.loc[4, "pct_change"] - 0.0) < 1e-6
+    # Backward-adjusted anchor equals latest raw close
+    assert abs(norm["close"].iloc[-1] - 0.75) < 1e-9
+    # Raw CNY turnover amount stays continuous across splits (3.00*100=300, 1.02*300=306, 1.50*200=300, 0.75*400=300)
+    assert abs(norm.loc[0, "amount"] - 300.0) < 1e-6
+    assert abs(norm.loc[4, "amount"] - 300.0) < 1e-6
+
+    # Cash dividend total-return check (close drops by exact dividend 0.15 -> 0% total return)
+    div_raw = pd.DataFrame(
+        {"date": [date(2026, 1, 20), date(2026, 1, 21)], "close": [3.15, 3.00], "volume": [100.0, 100.0]}
+    )
+    div_fac = pd.DataFrame([{"date": date(2026, 1, 21), "s": 1.0, "u": 0.15}])
+    div_norm = df_mod._normalize_index_df(div_raw, "DIVIDEND", "红利", "SECTOR", date(2026, 1, 1), hfq_factors=div_fac)
+    assert abs(div_norm.loc[1, "pct_change"]) < 1e-6
+
+
+def test_etf_sync_fails_closed_when_hfq_missing_on_split_anomaly(monkeypatch):
+    raw_split = pd.DataFrame(
+        {
+            "date": [date(2026, 7, 2), date(2026, 7, 3)],
+            "close": [2.66, 1.33],
+            "volume": [1e6, 2e6],
+        }
+    )
+    monkeypatch.setattr(df_mod.ak, "fund_etf_hist_sina", lambda symbol: raw_split.copy())
+    monkeypatch.setattr(df_mod, "fetch_etf_hfq_factors_sina", lambda symbol, **k: None)
+    with pytest.raises(df_mod.DataIntegrityError, match="未复权拆分"):
+        df_mod._fetch_adjusted_sector_etf(
+            "SEMI_ELEC", "sh512480", "半导体", date(2026, 1, 1), retries=0, sleep_fn=lambda _: None
+        )
+
+
+def test_parse_pingzhongdata_nav_uses_networth_total_return_and_is_min_date_invariant():
+    tz = ZoneInfo("Asia/Shanghai")
+    d1 = int(datetime(2026, 1, 2, tzinfo=tz).timestamp() * 1000)
+    d2 = int(datetime(2026, 1, 5, tzinfo=tz).timestamp() * 1000)
+    d3 = int(datetime(2026, 1, 6, tzinfo=tz).timestamp() * 1000)
+    # Veteran fund: unit_nav ~1.0, cum_nav ~7.0 (huge historical dividends).
+    # Day 2: +2.0% normal gain (1.00 -> 1.02). Day 3: cash dividend of 0.12 -> unit_nav 0.91, true equityReturn = +1.0%.
+    js_text = (
+        "var Data_netWorthTrend = ["
+        f'{{"x":{d1},"y":1.0000,"equityReturn":0.0,"unitMoney":""}},'
+        f'{{"x":{d2},"y":1.0200,"equityReturn":2.0,"unitMoney":""}},'
+        f'{{"x":{d3},"y":0.9100,"equityReturn":1.0,"unitMoney":"分红：每10份派现金1.2元"}}'
+        "];"
+        f"var Data_ACWorthTrend = [[{d1}, 7.00], [{d2}, 7.02], [{d3}, 7.03]];"
+    )
+    full_df = df_mod._parse_pingzhongdata_nav(js_text, "110005")
+    assert len(full_df) == 3
+    # True +2.0% return (not diluted 7.02/7.00 - 1 = +0.286%!) and true +1.0% on dividend day
+    assert abs(full_df.loc[1, "adj_return"] - 0.02) < 1e-6
+    assert abs(full_df.loc[2, "adj_return"] - 0.01) < 1e-6
+    assert abs(full_df.loc[2, "unit_nav"] - 0.91) < 1e-6
+    assert abs(full_df.loc[2, "cum_nav"] - 7.03) < 1e-6
+    # Slicing by min_date preserves exact adj_nav anchor (invariant for incremental sync)
+    sliced = df_mod._parse_pingzhongdata_nav(js_text, "110005", min_date=date(2026, 1, 5))
+    assert len(sliced) == 2
+    assert abs(sliced.loc[0, "adj_nav"] - full_df.loc[1, "adj_nav"]) < 1e-9
+    assert abs(sliced.loc[1, "adj_nav"] - full_df.loc[2, "adj_nav"]) < 1e-9
+
+
+def test_peer_rep_resid_nnls_prevents_collinear_negative_leverage():
+    from src.quant.comp3 import compute_peer_rep_resid_nnls
+
+    rng = np.random.default_rng(7)
+    base = rng.normal(0.0005, 0.015, 242)
+    # Two nearly collinear peers where peer1 has a slightly lower mean
+    p1 = base + rng.normal(0.0, 0.0005, 242)
+    p2 = base + rng.normal(-0.0002, 0.0005, 242)
+    fund = 0.5 * base + 0.0001 + rng.normal(0.0, 0.001, 242)
+    alpha_ann = compute_peer_rep_resid_nnls(fund, np.column_stack([p1, p2]))
+    # True alpha ~ 0.0001 * 242 = 0.0242 (bounded, no collinear blowup)
+    assert -0.05 < alpha_ann < 0.10
+
+
+def test_expected_nav_trade_date_waits_for_22h_settlement(tmp_path):
+    cache = tmp_path / "trade_dates.json"
+    cache.write_text(
+        json.dumps({"updated_at": "2026-03-10", "dates": ["2026-03-09", "2026-03-10"]}),
+        encoding="utf-8",
+    )
+    tz = ZoneInfo("Asia/Shanghai")
+    # 17:30 on a trading day: A-shares closed, but public fund NAVs are not published yet -> expects previous trading day
+    assert expected_nav_trade_date(datetime(2026, 3, 10, 17, 30, tzinfo=tz), cache_path=cache, allow_network=False) == date(2026, 3, 9)
+    # 22:05 on a trading day: fund NAVs settled -> expects today
+    assert expected_nav_trade_date(datetime(2026, 3, 10, 22, 5, tzinfo=tz), cache_path=cache, allow_network=False) == date(2026, 3, 10)
+
+
+def test_tracking_detail_nav_curve_aligns_with_entry_nav_date(tmp_path):
+    duck_p = tmp_path / "m.duckdb"
+    sql_p = tmp_path / "s.sqlite"
+    init_duckdb(duck_p)
+    init_sqlite(sql_p)
+
+    # T=2026-03-09 (first_rec_date), T+1=2026-03-10 (entry_nav_date), T+2=2026-03-11
+    dcon = get_duckdb_connection(duck_p, read_only=False)
+    try:
+        dcon.executemany(
+            "INSERT INTO fund_nav_daily VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("000001", date(2026, 3, 9), 1.00, 1.00, 0.0, 1.0, 1.00, 0.0),
+                ("000001", date(2026, 3, 10), 1.10, 1.10, 0.0, 1.0, 1.10, 0.10),
+                ("000001", date(2026, 3, 11), 1.21, 1.21, 0.0, 1.0, 1.21, 0.10),
+            ],
+        )
+        dcon.executemany(
+            "INSERT INTO index_daily VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("sh000300", "沪深300", "BENCHMARK", date(2026, 3, 9), 4000.0, 0.0, 1e9, 1e12, 1.0),
+                ("sh000300", "沪深300", "BENCHMARK", date(2026, 3, 10), 4040.0, 0.01, 1e9, 1e12, 1.0),
+                ("sh000300", "沪深300", "BENCHMARK", date(2026, 3, 11), 4080.4, 0.01, 1e9, 1e12, 1.0),
+            ],
+        )
+    finally:
+        dcon.close()
+
+    scon = get_sqlite_connection(sql_p)
+    try:
+        scon.execute(
+            """
+            INSERT INTO tracked_funds (
+                fund_code, fund_name, first_rec_date, last_rec_date, rec_count,
+                first_rec_nav, entry_nav_date, latest_nav, cum_return_since_rec,
+                excess_vs_csi300, latest_rank_pct, alert_level, status, updated_at
+            ) VALUES ('000001', '测试基', '2026-03-09', '2026-03-09', 1, 1.10, '2026-03-10', 1.21, 0.10, 0.09, 0.10, 'GREEN', 'ACTIVE', '2026-03-11T00:00:00Z')
+            """
+        )
+        scon.commit()
+    finally:
+        scon.close()
+
+    client = TestClient(create_app(sqlite_path=sql_p, duckdb_path=duck_p))
+    detail = client.get("/api/v1/tracking/000001").json()
+    assert detail["fund"]["entry_nav_date"] == "2026-03-10"
+    assert [p["date"] for p in detail["nav_series"]] == ["2026-03-10", "2026-03-11"]
+    assert detail["nav_series"][0]["fund_cum_pct"] == 0.0
+    assert abs(detail["nav_series"][-1]["fund_cum_pct"] - 10.0) < 1e-6
+    assert abs(detail["nav_series"][-1]["csi300_cum_pct"] - 1.0) < 1e-6

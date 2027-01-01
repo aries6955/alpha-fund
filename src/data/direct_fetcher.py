@@ -47,6 +47,9 @@ DEFAULT_HEADERS = {
     "Referer": "https://fund.eastmoney.com/",
 }
 _ACWORTH_RE = re.compile(r"Data_ACWorthTrend\s*=\s*(\[.*?\]);", re.S)
+_NETWORTH_RE = re.compile(r"Data_netWorthTrend\s*=\s*(\[.*?\]);", re.S)
+_SINA_HFQ_RE = re.compile(r"=\s*(\{.*?\})\s*(?:;|\r?\n|/\*|$)", re.S)
+_ETF_SPLIT_ANOMALY_THRESHOLD = 0.22  # Beyond A-share ETF +/-20% daily limit -> indicates unadjusted split
 _CAP_LIMIT_KEYWORDS = ("暂停大额申购", "限制大额申购", "调整大额申购")
 _SELF_BUY_KEYWORDS = ("固有资金", "自购", "运用固有资金")
 _CAP_LIMIT_EXCLUDE = ("恢复", "取消", "放宽", "解除")
@@ -171,6 +174,107 @@ def _call_with_retry(
     raise last_exc
 
 
+def _parse_pingzhongdata_nav(
+    text: str,
+    fund_code: str,
+    min_date: date | None = None,
+) -> pd.DataFrame:
+    """
+    Parse Eastmoney pingzhongdata JS into dividend-reinvested adjusted NAV series.
+    - Preferred: `Data_netWorthTrend` (unit_nav `y` + true daily `equityReturn` on dividend/split days),
+      building a time-invariant forward-adjusted `adj_nav` anchored at inception (`adj_nav[0] = unit_nav[0]`).
+      This eliminates the additive-dividend denominator distortion present in `Data_ACWorthTrend`.
+    - Fallback: `Data_ACWorthTrend` when `Data_netWorthTrend` is absent/empty.
+    """
+    ac_map: dict[date, float] = {}
+    m_ac = _ACWORTH_RE.search(text)
+    if m_ac:
+        try:
+            raw_ac = json.loads(m_ac.group(1))
+        except Exception:
+            raw_ac = []
+        for item in raw_ac or []:
+            if len(item) < 2 or item[1] is None:
+                continue
+            try:
+                val = float(item[1])
+                if not np.isfinite(val) or val <= 0:
+                    continue
+                dt = datetime.fromtimestamp(item[0] / 1000.0, tz=timezone(timedelta(hours=8))).date()
+                ac_map[dt] = val
+            except Exception:
+                continue
+
+    m_nw = _NETWORTH_RE.search(text)
+    if m_nw:
+        try:
+            raw_nw = json.loads(m_nw.group(1))
+        except Exception:
+            raw_nw = []
+        nw_rows: list[tuple[date, float, float | None, str]] = []
+        for item in raw_nw or []:
+            if not isinstance(item, dict) or item.get("x") is None or item.get("y") is None:
+                continue
+            try:
+                y_val = float(item["y"])
+                if not np.isfinite(y_val) or y_val <= 0:
+                    continue
+                dt = datetime.fromtimestamp(item["x"] / 1000.0, tz=timezone(timedelta(hours=8))).date()
+                eq_raw = item.get("equityReturn")
+                eq_pct: float | None = None
+                if eq_raw not in (None, ""):
+                    ev = float(eq_raw)
+                    if np.isfinite(ev):
+                        eq_pct = ev
+                um = str(item.get("unitMoney") or "").strip()
+                nw_rows.append((dt, y_val, eq_pct, um))
+            except Exception:
+                continue
+
+        if nw_rows:
+            df = pd.DataFrame(nw_rows, columns=["trade_date", "unit_nav", "eq_pct", "unit_money"])
+            df = df.drop_duplicates("trade_date", keep="last").sort_values("trade_date").reset_index(drop=True)
+            y_arr = df["unit_nav"].to_numpy(dtype=float)
+            eq_arr = df["eq_pct"].to_numpy(dtype=float)
+            um_arr = df["unit_money"].to_numpy()
+            n = len(df)
+            adj = np.empty(n, dtype=float)
+            rets = np.zeros(n, dtype=float)
+            adj[0] = y_arr[0]
+            for i in range(1, n):
+                raw_r = y_arr[i] / y_arr[i - 1] - 1.0
+                eq_r = eq_arr[i] / 100.0 if np.isfinite(eq_arr[i]) else np.nan
+                has_event = bool(um_arr[i]) or (np.isfinite(eq_r) and abs(raw_r - eq_r) > 0.003)
+                if has_event and np.isfinite(eq_r) and (-0.50 < eq_r < 2.0):
+                    r = float(eq_r)
+                else:
+                    r = float(raw_r)
+                rets[i] = r
+                adj[i] = adj[i - 1] * (1.0 + r)
+            df["adj_nav"] = adj
+            df["adj_return"] = rets
+            df["cum_nav"] = [ac_map.get(d, float(a)) for d, a in zip(df["trade_date"], adj)]
+            if min_date is not None:
+                df = df[df["trade_date"] >= min_date].reset_index(drop=True)
+            if df.empty:
+                return pd.DataFrame()
+            df.insert(0, "fund_code", str(fund_code))
+            return df[["fund_code", "trade_date", "unit_nav", "cum_nav", "adj_nav", "adj_return"]]
+
+    # Fallback: Data_ACWorthTrend only
+    if not ac_map:
+        return pd.DataFrame()
+    rows = [(dt, val) for dt, val in sorted(ac_map.items()) if min_date is None or dt >= min_date]
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(rows, columns=["trade_date", "adj_nav"]).reset_index(drop=True)
+    df["unit_nav"] = df["adj_nav"]
+    df["cum_nav"] = df["adj_nav"]
+    df["adj_return"] = df["adj_nav"].pct_change().fillna(0.0)
+    df.insert(0, "fund_code", str(fund_code))
+    return df[["fund_code", "trade_date", "unit_nav", "cum_nav", "adj_nav", "adj_return"]]
+
+
 def fetch_pingzhongdata_nav(
     fund_code: str,
     min_date: date | None = None,
@@ -180,9 +284,9 @@ def fetch_pingzhongdata_nav(
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> pd.DataFrame:
     """
-    Fetch cumulative NAV series directly from Eastmoney pingzhongdata (thread-safe, zero py_mini_racer).
+    Fetch dividend-reinvested adjusted NAV series directly from Eastmoney pingzhongdata (thread-safe, zero py_mini_racer).
     Distinguishes network/HTTP/rate-limit failures (`status["failed"] = True`) from legitimate empty/new funds.
-    Returns DataFrame with columns: [fund_code, trade_date, adj_nav, adj_return].
+    Returns DataFrame with columns: [fund_code, trade_date, unit_nav, cum_nav, adj_nav, adj_return].
     """
     url = f"https://fund.eastmoney.com/pingzhongdata/{fund_code}.js"
     sess = _get_session()
@@ -212,35 +316,9 @@ def fetch_pingzhongdata_nav(
                     status["reason"] = f"HTTP {resp.status_code}"
                 return pd.DataFrame()
             resp.raise_for_status()
-            m = _ACWORTH_RE.search(resp.text)
-            if not m:
-                if status is not None:
-                    status["failed"] = False
-                return pd.DataFrame()
-            raw = json.loads(m.group(1))
-            if not raw:
-                if status is not None:
-                    status["failed"] = False
-                return pd.DataFrame()
-            rows = []
-            for item in raw:
-                if len(item) < 2 or item[1] is None:
-                    continue
-                ts_ms, val = item[0], float(item[1])
-                if not np.isfinite(val) or val <= 0:
-                    continue
-                dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone(timedelta(hours=8))).date()
-                if min_date is not None and dt < min_date:
-                    continue
-                rows.append((dt, val))
+            df = _parse_pingzhongdata_nav(resp.text, fund_code=str(fund_code), min_date=min_date)
             if status is not None:
                 status["failed"] = False
-            if not rows:
-                return pd.DataFrame()
-            df = pd.DataFrame(rows, columns=["trade_date", "adj_nav"]).drop_duplicates("trade_date", keep="last")
-            df = df.sort_values("trade_date").reset_index(drop=True)
-            df["adj_return"] = df["adj_nav"].pct_change().fillna(0.0)
-            df.insert(0, "fund_code", str(fund_code))
             return df
         except Exception as exc:
             if attempt < retries:
@@ -425,22 +503,128 @@ def fetch_jjgg_events_batch(
     return out
 
 
+def fetch_etf_hfq_factors_sina(
+    symbol: str,
+    timeout: float = 10.0,
+    retries: int = 2,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> pd.DataFrame | None:
+    """
+    Fetch ETF split & dividend schedule from Sina `hfq.js` (same host as `ak.fund_etf_hist_sina`).
+    Returns DataFrame[date, s, u] (may be empty if the ETF has no splits/dividends), or None on network/HTTP error.
+    """
+    url = f"https://finance.sina.com.cn/realstock/company/{symbol}/hfq.js"
+    sess = _get_session()
+    headers = {"Referer": "https://finance.sina.com.cn/"}
+    for attempt in range(retries + 1):
+        try:
+            resp = sess.get(url, headers=headers, timeout=min(timeout, 10.0))
+            if resp.status_code == 404:
+                return pd.DataFrame(columns=["date", "s", "u"])
+            if resp.status_code in _RETRYABLE_STATUS_CODES:
+                if attempt < retries:
+                    sleep_fn(
+                        _backoff_seconds(
+                            attempt,
+                            base_delay=0.4,
+                            rate_limited=resp.status_code in _RATE_LIMIT_STATUS_CODES,
+                            retry_after=resp.headers.get("Retry-After"),
+                        )
+                    )
+                    continue
+                return None
+            resp.raise_for_status()
+            m = _SINA_HFQ_RE.search(resp.text)
+            if not m:
+                return pd.DataFrame(columns=["date", "s", "u"])
+            payload = json.loads(m.group(1))
+            entries = payload.get("data") if isinstance(payload, dict) else None
+            if not entries:
+                return pd.DataFrame(columns=["date", "s", "u"])
+            rows: list[tuple[date, float, float]] = []
+            for item in entries:
+                d_raw = str(item.get("d") or "").strip()[:10]
+                if len(d_raw) != 10 or d_raw == "1900-01-01":
+                    continue
+                try:
+                    dt = date.fromisoformat(d_raw)
+                    s_val = float(item.get("s", 1.0))
+                    u_val = float(item.get("u", 0.0))
+                    if np.isfinite(s_val) and s_val > 0 and np.isfinite(u_val) and u_val >= 0:
+                        rows.append((dt, s_val, u_val))
+                except Exception:
+                    continue
+            if not rows:
+                return pd.DataFrame(columns=["date", "s", "u"])
+            fdf = pd.DataFrame(rows, columns=["date", "s", "u"]).drop_duplicates("date", keep="last")
+            return fdf.sort_values("date").reset_index(drop=True)
+        except Exception:
+            if attempt < retries:
+                sleep_fn(_backoff_seconds(attempt, base_delay=0.4))
+            else:
+                return None
+    return None
+
+
+def _apply_etf_hfq_adjustment(close_series: pd.Series, trade_dates: pd.Series, factors: pd.DataFrame | None) -> pd.Series:
+    """
+    Construct backward-adjusted (前复权) total-return ETF close prices using Sina `(s, u)` split/dividend factors.
+    Anchored so `adj_close[-1] == raw_close[-1]`, eliminating fake -50%/-66% drops on ETF share-split days.
+    """
+    raw_close = close_series.to_numpy(dtype=float)
+    n = len(raw_close)
+    if n == 0 or factors is None or factors.empty:
+        return close_series.astype(float)
+
+    f_sorted = factors.sort_values("date").reset_index(drop=True)
+    f_dates = f_sorted["date"].to_numpy()
+    f_s = f_sorted["s"].to_numpy(dtype=float)
+    f_u = f_sorted["u"].to_numpy(dtype=float)
+
+    td_arr = trade_dates.to_numpy()
+    pos = np.searchsorted(f_dates, td_arr, side="right") - 1
+    s_arr = np.where(pos >= 0, f_s[np.maximum(pos, 0)], 1.0)
+    u_arr = np.where(pos >= 0, f_u[np.maximum(pos, 0)], 0.0)
+
+    adj = np.empty(n, dtype=float)
+    adj[0] = 1.0
+    for i in range(1, n):
+        c_prev, c_cur = raw_close[i - 1], raw_close[i]
+        if c_prev <= 0 or c_cur <= 0:
+            adj[i] = adj[i - 1]
+            continue
+        if s_arr[i] == s_arr[i - 1] and u_arr[i] == u_arr[i - 1]:
+            mult = c_cur / c_prev
+        else:
+            prev_val = c_prev * s_arr[i - 1]
+            cur_val = c_cur * s_arr[i] + max(0.0, u_arr[i] - u_arr[i - 1])
+            mult = (cur_val / prev_val) if (prev_val > 0 and cur_val > 0) else (c_cur / c_prev)
+        adj[i] = adj[i - 1] * mult
+
+    if adj[-1] > 0 and raw_close[-1] > 0:
+        adj = adj * (raw_close[-1] / adj[-1])
+    return pd.Series(adj, index=close_series.index, dtype=float)
+
+
 def _normalize_index_df(
     df: pd.DataFrame,
     index_code: str,
     index_name: str,
     index_type: str,
     min_date: date,
+    hfq_factors: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     out = df.copy()
     out["trade_date"] = pd.to_datetime(out["date"]).dt.date
-    out = out.sort_values("trade_date").drop_duplicates("trade_date", keep="last")
-    out["close"] = out["close"].astype(float)
+    out = out.sort_values("trade_date").drop_duplicates("trade_date", keep="last").reset_index(drop=True)
+    raw_close = out["close"].astype(float)
     out["volume"] = out["volume"].astype(float) if "volume" in out.columns else 0.0
+    # Compute CNY turnover amount from RAW close * volume BEFORE split adjustment so amount stays continuous across splits.
     if "amount" in out.columns:
         out["amount"] = out["amount"].astype(float).fillna(0.0)
     else:
-        out["amount"] = out["close"] * out["volume"]
+        out["amount"] = raw_close * out["volume"]
+    out["close"] = _apply_etf_hfq_adjustment(raw_close, out["trade_date"], hfq_factors)
     out["pct_change"] = out["close"].pct_change().fillna(0.0)
     amt_ma = out["amount"].rolling(250, min_periods=20).mean().replace(0.0, np.nan)
     out["turnover_rate"] = (out["amount"] / amt_ma).replace([np.inf, -np.inf], np.nan).fillna(1.0)
@@ -453,13 +637,42 @@ def _normalize_index_df(
     ]
 
 
+def _fetch_adjusted_sector_etf(
+    sec_code: str,
+    etf_sym: str,
+    sec_name: str,
+    min_date: date,
+    *,
+    retries: int = 3,
+    base_delay: float = 0.5,
+    label_suffix: str = "",
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> pd.DataFrame:
+    raw = _call_with_retry(
+        lambda s=etf_sym: ak.fund_etf_hist_sina(symbol=s),
+        retries=retries,
+        base_delay=base_delay,
+        label=f"{sec_code}({etf_sym}){label_suffix}",
+        sleep_fn=sleep_fn,
+    )
+    hfq_factors = fetch_etf_hfq_factors_sina(etf_sym, retries=2, sleep_fn=sleep_fn)
+    norm = _normalize_index_df(raw, sec_code, sec_name, "SECTOR", min_date, hfq_factors=hfq_factors)
+    if hfq_factors is None:
+        max_jump = float(norm["pct_change"].abs().max()) if not norm.empty else 0.0
+        if max_jump > _ETF_SPLIT_ANOMALY_THRESHOLD:
+            raise DataIntegrityError(
+                f"ETF {sec_code} ({etf_sym}) 检测到疑似未复权拆分跳变 ({max_jump:.1%}) 且复权因子拉取失败。"
+            )
+    return norm
+
+
 def sync_indices_to_duckdb(
     duckdb_path: Path | str = DUCKDB_PATH,
     min_date: date | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[int, date]:
     """
-    Sync 17 sector ETFs + bond proxy + CSI 300 benchmark via Sina endpoints with retries & recovery pass.
+    Sync 17 sector ETFs + bond proxy (split/dividend adjusted via Sina hfq.js) + CSI 300 benchmark.
     Fail-closed: raises DataIntegrityError if benchmark or any required sector/bond ETF fails after recovery.
     Returns (rows, latest_bm_date).
     """
@@ -486,14 +699,11 @@ def sync_indices_to_duckdb(
     failed_etfs: list[tuple[str, str, str]] = []
     for sec_code, (etf_sym, sec_name) in SECTOR_ETF_PROXIES.items():
         try:
-            raw = _call_with_retry(
-                lambda s=etf_sym: ak.fund_etf_hist_sina(symbol=s),
-                retries=3,
-                base_delay=0.5,
-                label=f"{sec_code}({etf_sym})",
-                sleep_fn=sleep_fn,
+            frames.append(
+                _fetch_adjusted_sector_etf(
+                    sec_code, etf_sym, sec_name, min_date, retries=3, base_delay=0.5, sleep_fn=sleep_fn
+                )
             )
-            frames.append(_normalize_index_df(raw, sec_code, sec_name, "SECTOR", min_date))
         except Exception as exc:
             print(f"[WARN] Pass-1 failed to fetch ETF {sec_code} ({etf_sym}): {exc}")
             failed_etfs.append((sec_code, etf_sym, sec_name))
@@ -504,14 +714,18 @@ def sync_indices_to_duckdb(
         sleep_fn(2.0)
         for sec_code, etf_sym, sec_name in failed_etfs:
             try:
-                raw = _call_with_retry(
-                    lambda s=etf_sym: ak.fund_etf_hist_sina(symbol=s),
-                    retries=3,
-                    base_delay=1.0,
-                    label=f"{sec_code}({etf_sym})-recovery",
-                    sleep_fn=sleep_fn,
+                frames.append(
+                    _fetch_adjusted_sector_etf(
+                        sec_code,
+                        etf_sym,
+                        sec_name,
+                        min_date,
+                        retries=3,
+                        base_delay=1.0,
+                        label_suffix="-recovery",
+                        sleep_fn=sleep_fn,
+                    )
                 )
-                frames.append(_normalize_index_df(raw, sec_code, sec_name, "SECTOR", min_date))
             except Exception as exc:
                 print(f"[ERROR] Recovery failed for ETF {sec_code} ({etf_sym}): {exc}")
                 still_missing.append(sec_code)
@@ -593,8 +807,14 @@ def _flush_nav_batch(
     if not frames:
         return 0
     batch = pd.concat(frames, ignore_index=True)
-    batch["unit_nav"] = batch["adj_nav"]
-    batch["cum_nav"] = batch["adj_nav"]
+    if "unit_nav" not in batch.columns:
+        batch["unit_nav"] = batch["adj_nav"]
+    else:
+        batch["unit_nav"] = batch["unit_nav"].fillna(batch["adj_nav"])
+    if "cum_nav" not in batch.columns:
+        batch["cum_nav"] = batch["adj_nav"]
+    else:
+        batch["cum_nav"] = batch["cum_nav"].fillna(batch["adj_nav"])
     batch["cash_dividend"] = 0.0
     batch["split_ratio"] = 1.0
     batch = batch[
@@ -654,8 +874,11 @@ def _load_existing_nav_stats(duckdb_path: Path | str) -> dict[str, tuple[date, i
     return stats
 
 
-def _resolve_expected_nav_date(now: datetime | None = None, market_close_hour: int = 15) -> date:
-    """Resolve expected latest NAV date using module-level latest_trading_day_on_or_before (pre-market -> prev trading day)."""
+def _resolve_expected_nav_date(now: datetime | None = None, market_close_hour: int = 22) -> date:
+    """Resolve expected latest NAV date using module-level latest_trading_day_on_or_before.
+    Public fund NAVs typically settle between 20:00 and 22:00 Asia/Shanghai on trading days,
+    so before 22:00 the expected settled NAV date is the previous trading day.
+    """
     cur = now.astimezone(SHANGHAI_TZ) if now else now_shanghai()
     ref_date = cur.date() - timedelta(days=1) if cur.hour < market_close_hour else cur.date()
     return latest_trading_day_on_or_before(ref_date)
