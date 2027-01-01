@@ -65,15 +65,24 @@
       line-height: 1.5;
     }
 
-    .sys-grid {
+    .sys-pair {
       display: grid;
-      grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+      grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
       gap: 18px;
-      align-items: start;
+      align-items: stretch;
       margin-bottom: 18px;
     }
-    .sys-col { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
-    .sys-col > .card { margin-bottom: 0; }
+    .sys-pair > .card {
+      margin-bottom: 0;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+    }
+    .sys-pair > .card > .sys-panel-head { flex-shrink: 0; }
+    .sys-pair-8-4 { grid-template-columns: minmax(0, 8fr) minmax(320px, 4fr); }
+    .sync-modes { margin-bottom: 14px; }
+    .sync-job { margin-top: auto; }
+    .llm-footer { margin-top: auto; padding-top: 14px; }
 
     .sys-panel-head {
       display: flex;
@@ -171,12 +180,117 @@
       color: var(--text-secondary);
     }
     .llm-label em { font-style: normal; font-weight: 500; font-size: 11px; color: var(--muted); }
-    .llm-field input, .llm-field select { width: 100%; }
-    .llm-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 2px; }
+    .llm-field > input { width: 100%; }
+
+    /* Custom searchable model picker (consistent with AmberFund controls) */
+    .model-picker { position: relative; }
+    .model-picker-trigger {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      width: 100%;
+      padding: 7px 11px;
+      border: 1px solid var(--outline-variant);
+      border-radius: var(--radius);
+      background: var(--surface-lowest);
+      color: var(--text);
+      font-family: var(--font-body);
+      font-size: 13px;
+      line-height: 1.45;
+      cursor: pointer;
+      text-align: left;
+      transition: border-color var(--ease-state), box-shadow var(--ease-state), background var(--ease-state);
+    }
+    .model-picker-trigger:hover { border-color: var(--outline); background: var(--surface-low); }
+    .model-picker.open .model-picker-trigger,
+    .model-picker-trigger:focus-visible {
+      outline: none;
+      border-color: var(--primary);
+      background: var(--surface-lowest);
+      box-shadow: 0 0 0 3px rgba(144, 63, 0, 0.12);
+    }
+    .model-picker-value {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+    }
+    .model-picker-value.placeholder { font-family: var(--font-body); color: var(--muted); }
+    .model-picker-caret {
+      width: 16px;
+      height: 16px;
+      flex-shrink: 0;
+      color: var(--muted);
+      transition: transform var(--ease-state), color var(--ease-state);
+    }
+    .model-picker.open .model-picker-caret { transform: rotate(180deg); color: var(--primary); }
+    .model-picker-pop {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: calc(100% + 6px);
+      z-index: 60;
+      background: var(--surface-lowest);
+      border: 1px solid var(--outline-variant);
+      border-radius: var(--radius-md);
+      box-shadow: 0 14px 36px rgba(31, 27, 23, 0.16);
+      overflow: hidden;
+    }
+    .model-picker-search { padding: 8px; background: var(--surface-low); border-bottom: 1px solid var(--border-soft); }
+    .model-picker-search input {
+      width: 100%;
+      padding: 6px 10px;
+      font-size: 12.5px;
+      border-radius: var(--radius-sm);
+    }
+    .model-picker-list {
+      max-height: 232px;
+      overflow-y: auto;
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .model-option {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+      padding: 7px 9px;
+      border: 0;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: var(--text);
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.4;
+      text-align: left;
+      cursor: pointer;
+      transition: background var(--ease-state), color var(--ease-state);
+    }
+    .model-option:hover, .model-option:focus-visible { background: var(--surface-low); outline: none; }
+    .model-option.is-selected { background: var(--amber-tint); color: var(--primary); font-weight: 700; }
+    .model-option.is-custom { font-family: var(--font-body); color: var(--primary); }
+    .model-option-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    .model-option-check { flex-shrink: 0; font-family: var(--font-body); font-size: 11px; font-weight: 700; }
+    .model-picker-empty { padding: 16px 10px; text-align: center; color: var(--muted); font-size: 12px; line-height: 1.55; }
+    .model-picker-foot {
+      padding: 6px 12px;
+      border-top: 1px solid var(--border-soft);
+      background: var(--surface-low);
+      color: var(--muted);
+      font-size: 11px;
+    }
+    .llm-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .llm-hint { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
 
     /* System status rows */
-    .sys-rows { display: flex; flex-direction: column; }
+    .sys-rows { display: flex; flex-direction: column; flex: 1; justify-content: space-between; }
     .sys-row {
       display: flex;
       align-items: center;
@@ -198,7 +312,8 @@
 
     @media (max-width: 1080px) {
       .sys-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .sys-grid { grid-template-columns: 1fr; }
+      .sys-pair, .sys-pair-8-4 { grid-template-columns: 1fr; }
+      .sys-pair > .card { height: auto; }
     }
     @media (max-width: 640px) {
       .sys-stats { grid-template-columns: 1fr; }
@@ -261,225 +376,252 @@
     </div>
   </div>
 
-  <!-- Main two-column layout -->
-  <div class="sys-grid">
-    <!-- Left: operations -->
-    <div class="sys-col">
-      <!-- Data sync & re-recommend -->
-      <section id="sync-panel" class="card card-lg">
-        <div class="sys-panel-head">
-          <div>
-            <h2 class="sys-panel-title">数据更新与重新推荐</h2>
-            <div class="sys-panel-sub">手动触发一次净值同步并重新生成 Top-3 推荐；任务由后台调度线程执行。</div>
-          </div>
-          <span id="job-badge" class="badge {% if job.status == 'running' %}badge-amber{% elif job.status == 'success' %}badge-green{% elif job.status == 'error' %}badge-red{% else %}badge-stone{% endif %}">
-            {% if job.status == 'running' %}运行中{% elif job.status == 'success' %}成功{% elif job.status == 'error' %}失败{% else %}待命{% endif %}
-          </span>
-        </div>
-
-        <div class="sync-force-row">
-          <label>
-            <input type="checkbox" id="sync-force" checked />
-            强制重算
-            <span class="tip muted" tabindex="0" data-tip="勾选：忽略休市日与今日已生成记录，立即强制重新同步并计算；取消：仅交易日且当日未生成时才执行。">?</span>
-          </label>
-          <span class="muted">最新数据：<span class="mono">{{ health.latest_trade_date or '未生成' }}</span></span>
-        </div>
-
-        <div class="sync-modes">
-          <div class="sync-mode">
-            <div class="sync-mode-title">快速更新 <span class="badge badge-stone badge-sm">抽样 200 只</span></div>
-            <p class="sync-mode-desc">只抽取候选池前 200 只基金同步计算，速度快，适合调试或临时验证；<b>不是全市场完整结果</b>，可能漏掉其它基金。</p>
-            <button class="btn" id="btn-sync-quick" type="button" onclick="triggerSync('quick')">运行快速更新</button>
-          </div>
-          <div class="sync-mode is-primary">
-            <div class="sync-mode-title">全量更新 <span class="badge badge-amber badge-sm">全部合格基金</span></div>
-            <p class="sync-mode-desc">覆盖全部合格基金（当前 {{ health.eligible_fund_count }} 只）同步净值与公告并重算推荐，耗时较长，<b>正式结果请用全量</b>。</p>
-            <button class="btn btn-primary" id="btn-sync-full" type="button" onclick="triggerSync('full')">运行全量更新</button>
-          </div>
-        </div>
-
-        <div class="card-soft" style="margin-top:14px;">
-          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-            <div style="min-width:0;">
-              <span id="job-msg" class="subtle" style="font-size:13px;">{{ job.message }}</span>
-            </div>
-            <span id="job-time" class="mono muted">
-              {% if job.finished_at %}{{ job.finished_at }}{% if job.duration_sec is not none %} · {{ job.duration_sec }}s{% endif %}{% elif job.started_at %}开始于 {{ job.started_at }}{% endif %}
-            </span>
-          </div>
-          <details style="margin-top:8px;" {% if job.status == 'running' or job.status == 'error' %}open{% endif %}>
-            <summary class="muted" style="cursor:pointer; font-weight:600;">运行日志</summary>
-            <pre id="job-logs" class="mono" style="margin:8px 0 0; padding:12px 14px; background:var(--inverse-surface); color:var(--inverse-on-surface); border-radius:var(--radius); font-size:12px; max-height:190px; overflow:auto; white-space:pre-wrap;">{% if job.logs %}{{ job.logs | join('\n') }}{% else %}暂无日志{% endif %}</pre>
-          </details>
-        </div>
-      </section>
-
-      <!-- Scoring weight strategy -->
-      <section class="card card-lg">
-        <div class="sys-panel-head">
-          <div>
-            <h2 class="sys-panel-title">评分权重方案</h2>
-            <div class="sys-panel-sub">切换后需重新更新推荐才会按新权重重排。</div>
-          </div>
-          <span class="muted">
-            <span class="tip" tabindex="0" data-tip="每项权重限制在 20%–50% 之间，防止过度拟合历史数据。">单项权重范围 20%–50%</span>
-          </span>
-        </div>
-
-        <div class="table-wrap" style="border:1px solid var(--outline-variant); border-radius:var(--radius);">
-          <table>
-            <thead>
-              <tr>
-                <th>方案</th>
-                <th class="num">独立赚钱</th>
-                <th class="num">跑赢同类</th>
-                <th class="num">抗跌修复</th>
-                <th class="num">
-                  <span class="tip" tabindex="0" data-tip="过拟合风险概率（PBO，越低越可靠） / 碰运气概率（SPA p-value，越小越可能真有效）。未做离线检验显示 -。">检验指标</span>
-                </th>
-                <th>说明</th>
-                <th style="width:96px;">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {% for v in versions %}
-              <tr>
-                <td><strong class="mono">{{ v.version_id }}</strong></td>
-                <td class="num mono">{{ '%.0f' % (v.w_fit_etf * 100) }}%</td>
-                <td class="num mono">{{ '%.0f' % (v.w_peer_resid * 100) }}%</td>
-                <td class="num mono">{{ '%.0f' % (v.w_inv_dda * 100) }}%</td>
-                <td class="num mono muted">{{ v.pbo_score if v.pbo_score is not none else '-' }} / {{ v.spa_pvalue if v.spa_pvalue is not none else '-' }}</td>
-                <td class="muted">{{ v.notes or '-' }}</td>
-                <td>
-                  {% if v.is_active %}
-                    <span class="badge badge-teal">使用中</span>
-                  {% else %}
-                    <button class="btn btn-primary btn-xs" style="padding:4px 10px;" type="button" data-version-id="{{ v.version_id }}" onclick="activateVer(this.dataset.versionId)">启用</button>
-                  {% endif %}
-                </td>
-              </tr>
-              {% endfor %}
-            </tbody>
-          </table>
-        </div>
-
-        <details style="margin-top:14px;">
-          <summary style="cursor:pointer; color:var(--primary); font-weight:600; font-size:13px;">+ 新建自定义权重方案</summary>
-          <form onsubmit="createVersion(event)" style="margin-top:12px; display:flex; flex-wrap:wrap; gap:10px; align-items:end;">
-            <div>
-              <label class="muted" style="display:block; margin-bottom:4px;">名称</label>
-              <input type="text" id="ev-id" placeholder="steady-v1" required style="width:130px; font-family:var(--font-mono);" />
-            </div>
-            <div>
-              <label class="muted" style="display:block; margin-bottom:4px;">独立赚钱</label>
-              <input type="number" id="ev-fit" step="0.01" min="0.20" max="0.50" value="0.30" required style="width:86px; font-family:var(--font-mono);" />
-            </div>
-            <div>
-              <label class="muted" style="display:block; margin-bottom:4px;">跑赢同类</label>
-              <input type="number" id="ev-peer" step="0.01" min="0.20" max="0.50" value="0.25" required style="width:86px; font-family:var(--font-mono);" />
-            </div>
-            <div>
-              <label class="muted" style="display:block; margin-bottom:4px;">抗跌修复</label>
-              <input type="number" id="ev-dd" step="0.01" min="0.20" max="0.50" value="0.45" required style="width:86px; font-family:var(--font-mono);" />
-            </div>
-            <div>
-              <label class="muted" style="display:block; margin-bottom:4px;">备注</label>
-              <input type="text" id="ev-notes" value="偏好抗跌" style="width:140px;" />
-            </div>
-            <label class="muted" style="padding-bottom:8px; font-weight:600;"><input type="checkbox" id="ev-act" checked /> 立即启用</label>
-            <button class="btn btn-primary" type="submit">保存</button>
-          </form>
-        </details>
-      </section>
+  <!-- Row 1: data update + AI config -->
+  <div class="sys-pair">
+  <!-- Data sync & re-recommend -->
+  <section id="sync-panel" class="card card-lg">
+    <div class="sys-panel-head">
+      <div>
+        <h2 class="sys-panel-title">数据更新与重新推荐</h2>
+        <div class="sys-panel-sub">手动触发一次净值同步并重新生成 Top-3 推荐；任务由后台调度线程执行。</div>
+      </div>
+      <span id="job-badge" class="badge {% if job.status == 'running' %}badge-amber{% elif job.status == 'success' %}badge-green{% elif job.status == 'error' %}badge-red{% else %}badge-stone{% endif %}">
+        {% if job.status == 'running' %}运行中{% elif job.status == 'success' %}成功{% elif job.status == 'error' %}失败{% else %}待命{% endif %}
+      </span>
     </div>
 
-    <!-- Right: configuration & status -->
-    <div class="sys-col">
-      <!-- LLM config card -->
-      <section id="llm-config-panel" class="card card-lg">
-        <div class="sys-panel-head">
-          <div>
-            <h2 class="sys-panel-title">AI 模型配置</h2>
-            <div class="sys-panel-sub">OpenAI 兼容接口，支持 DeepSeek / OpenAI / 通义千问 / OpenRouter / Ollama 等。保存后立即生效，留空 API Key 表示保持原配置。</div>
-          </div>
-          <span id="llm-config-badge" class="badge {% if integration.llm_configured %}badge-green{% else %}badge-stone{% endif %}">
-            {% if integration.llm_configured %}已配置{% else %}未配置{% endif %}
-          </span>
-        </div>
-
-        <div class="llm-form">
-          <label class="llm-field">
-            <span class="llm-label">Base URL <em>如 https://api.deepseek.com/v1</em></span>
-            <input id="llm-base-url" type="url" placeholder="https://api.deepseek.com/v1" value="{{ integration.llm_base_url }}">
-          </label>
-          <label class="llm-field">
-            <span class="llm-label">API Key <em>{% if integration.llm_api_key_configured %}已配置，留空保持不变{% else %}尚未配置{% endif %}</em></span>
-            <input id="llm-api-key" type="password" autocomplete="off" placeholder="{% if integration.llm_api_key_configured %}••••••••（留空保持不变）{% else %}sk-...{% endif %}">
-          </label>
-          <div class="llm-field">
-            <span class="llm-label">快速模型 <em>每日简报 / 公告排雷</em></span>
-            <select id="llm-fast-model-select" onchange="onLlmModelChange('fast')"></select>
-            <input id="llm-fast-model-custom" type="text" hidden placeholder="手动输入模型名称，例如 gpt-4o-mini">
-          </div>
-          <div class="llm-field">
-            <span class="llm-label">推理模型 <em>季报排雷 / AI 复盘</em></span>
-            <select id="llm-reasoning-model-select" onchange="onLlmModelChange('reasoning')"></select>
-            <input id="llm-reasoning-model-custom" type="text" hidden placeholder="手动输入模型名称，例如 deepseek-reasoner">
-          </div>
-        </div>
-
-        <div class="llm-actions" style="margin-top:14px;">
-          <button class="btn btn-primary" type="button" onclick="saveLlmConfig()">保存配置</button>
-          <button class="btn" id="btn-llm-models" type="button" onclick="fetchLlmModels()">获取模型列表</button>
-          <button class="btn" id="btn-llm-test" type="button" onclick="testLlmConfig()">测试连接</button>
-        </div>
-        <div id="llm-models-hint" class="llm-hint" style="margin-top:8px;">点击「获取模型列表」从接口拉取全部可用模型，然后在上方下拉框中选择。</div>
-      </section>
-
-      <!-- Runtime status & notifications -->
-      <section class="card card-lg">
-        <div class="sys-panel-head">
-          <div>
-            <h2 class="sys-panel-title">系统与通知</h2>
-            <div class="sys-panel-sub">当前运行环境与外部集成状态。</div>
-          </div>
-        </div>
-        <div class="sys-rows">
-          <div class="sys-row">
-            <span class="sys-row-label">数据同步</span>
-            <span class="sys-row-val">
-              {% if health.sync_status == 'error' %}
-                <span class="badge badge-red"><span class="dot dot-red"></span>数据下载失败</span>
-              {% elif health.sync_status == 'ok' %}
-                <span class="badge badge-green"><span class="dot dot-green"></span>正常</span>
-              {% else %}
-                <span class="badge badge-stone">待首次同步</span>
-              {% endif %}
-            </span>
-          </div>
-          <div class="sys-row">
-            <span class="sys-row-label">消息推送</span>
-            <span class="sys-row-val">
-              {% if integration.webhook_configured %}
-                <span class="badge badge-green">已配置</span>
-                <button class="btn btn-xs" type="button" onclick="testWebhook()">测试</button>
-              {% else %}
-                <span class="badge badge-stone">未配置</span>
-              {% endif %}
-            </span>
-          </div>
-          <div class="sys-row">
-            <span class="sys-row-label">自动运行</span>
-            <span class="sys-row-val mono">交易日 {{ '%02d:%02d' % (integration.scheduler_hour, integration.scheduler_minute) }} · {{ integration.scheduler_pool_mode }}</span>
-          </div>
-          <div class="sys-row">
-            <span class="sys-row-label">数据库占用</span>
-            <span class="sys-row-val mono">{{ '%.1f' % (health.duckdb_size_mb + health.sqlite_size_mb) }} MB</span>
-          </div>
-        </div>
-      </section>
+    <div class="sync-force-row">
+      <label>
+        <input type="checkbox" id="sync-force" checked />
+        强制重算
+        <span class="tip muted" tabindex="0" data-tip="勾选：忽略休市日与今日已生成记录，立即强制重新同步并计算；取消：仅交易日且当日未生成时才执行。">?</span>
+      </label>
+      <span class="muted">最新数据：<span class="mono">{{ health.latest_trade_date or '未生成' }}</span></span>
     </div>
+
+    <div class="sync-modes">
+      <div class="sync-mode">
+        <div class="sync-mode-title">快速更新 <span class="badge badge-stone badge-sm">抽样 200 只</span></div>
+        <p class="sync-mode-desc">只抽取候选池前 200 只基金同步计算，速度快，适合调试或临时验证；<b>不是全市场完整结果</b>，可能漏掉其它基金。</p>
+        <button class="btn" id="btn-sync-quick" type="button" onclick="triggerSync('quick')">运行快速更新</button>
+      </div>
+      <div class="sync-mode is-primary">
+        <div class="sync-mode-title">全量更新 <span class="badge badge-amber badge-sm">全部合格基金</span></div>
+        <p class="sync-mode-desc">覆盖全部合格基金（当前 {{ health.eligible_fund_count }} 只）同步净值与公告并重算推荐，耗时较长，<b>正式结果请用全量</b>。</p>
+        <button class="btn btn-primary" id="btn-sync-full" type="button" onclick="triggerSync('full')">运行全量更新</button>
+      </div>
+    </div>
+
+    <div class="card-soft sync-job">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+        <div style="min-width:0;">
+          <span id="job-msg" class="subtle" style="font-size:13px;">{{ job.message }}</span>
+        </div>
+        <span id="job-time" class="mono muted">
+          {% if job.finished_at %}{{ job.finished_at }}{% if job.duration_sec is not none %} · {{ job.duration_sec }}s{% endif %}{% elif job.started_at %}开始于 {{ job.started_at }}{% endif %}
+        </span>
+      </div>
+      <details style="margin-top:8px;" {% if job.status == 'running' or job.status == 'error' %}open{% endif %}>
+        <summary class="muted" style="cursor:pointer; font-weight:600;">运行日志</summary>
+        <pre id="job-logs" class="mono" style="margin:8px 0 0; padding:12px 14px; background:var(--inverse-surface); color:var(--inverse-on-surface); border-radius:var(--radius); font-size:12px; max-height:190px; overflow:auto; white-space:pre-wrap;">{% if job.logs %}{{ job.logs | join('\n') }}{% else %}暂无日志{% endif %}</pre>
+      </details>
+    </div>
+  </section>
+
+  <!-- LLM config card -->
+  <section id="llm-config-panel" class="card card-lg">
+    <div class="sys-panel-head">
+      <div>
+        <h2 class="sys-panel-title">AI 模型配置</h2>
+        <div class="sys-panel-sub">OpenAI 兼容接口，支持 DeepSeek / OpenAI / 通义千问 / OpenRouter / Ollama 等。保存后立即生效，留空 API Key 表示保持原配置。</div>
+      </div>
+      <span id="llm-config-badge" class="badge {% if integration.llm_configured %}badge-green{% else %}badge-stone{% endif %}">
+        {% if integration.llm_configured %}已配置{% else %}未配置{% endif %}
+      </span>
+    </div>
+
+    <div class="llm-form">
+      <label class="llm-field">
+        <span class="llm-label">Base URL <em>如 https://api.deepseek.com/v1</em></span>
+        <input id="llm-base-url" type="url" placeholder="https://api.deepseek.com/v1" value="{{ integration.llm_base_url }}">
+      </label>
+      <label class="llm-field">
+        <span class="llm-label">API Key <em>{% if integration.llm_api_key_configured %}已配置，留空保持不变{% else %}尚未配置{% endif %}</em></span>
+        <input id="llm-api-key" type="password" autocomplete="off" placeholder="{% if integration.llm_api_key_configured %}••••••••（留空保持不变）{% else %}sk-...{% endif %}">
+      </label>
+      <div class="llm-field">
+        <span class="llm-label">快速模型 <em>每日简报 / 公告排雷</em></span>
+        <div class="model-picker" id="llm-fast-picker">
+          <button type="button" class="model-picker-trigger" id="llm-fast-trigger" onclick="toggleModelPicker('fast')" aria-haspopup="listbox" aria-expanded="false">
+            <span class="model-picker-value{% if not integration.llm_fast_model %} placeholder{% endif %}" id="llm-fast-value">{{ integration.llm_fast_model or '选择模型…' }}</span>
+            <svg class="model-picker-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <div class="model-picker-pop" id="llm-fast-pop" hidden>
+            <div class="model-picker-search">
+              <input type="search" id="llm-fast-search" placeholder="搜索模型，或输入自定义模型名后回车" autocomplete="off" oninput="renderModelOptions('fast', this.value)" onkeydown="onModelSearchKeydown(event, 'fast')">
+            </div>
+            <div class="model-picker-list" id="llm-fast-list" role="listbox"></div>
+            <div class="model-picker-foot" id="llm-fast-foot"></div>
+          </div>
+        </div>
+      </div>
+      <div class="llm-field">
+        <span class="llm-label">推理模型 <em>季报排雷 / AI 复盘</em></span>
+        <div class="model-picker" id="llm-reasoning-picker">
+          <button type="button" class="model-picker-trigger" id="llm-reasoning-trigger" onclick="toggleModelPicker('reasoning')" aria-haspopup="listbox" aria-expanded="false">
+            <span class="model-picker-value{% if not integration.llm_reasoning_model %} placeholder{% endif %}" id="llm-reasoning-value">{{ integration.llm_reasoning_model or '选择模型…' }}</span>
+            <svg class="model-picker-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <div class="model-picker-pop" id="llm-reasoning-pop" hidden>
+            <div class="model-picker-search">
+              <input type="search" id="llm-reasoning-search" placeholder="搜索模型，或输入自定义模型名后回车" autocomplete="off" oninput="renderModelOptions('reasoning', this.value)" onkeydown="onModelSearchKeydown(event, 'reasoning')">
+            </div>
+            <div class="model-picker-list" id="llm-reasoning-list" role="listbox"></div>
+            <div class="model-picker-foot" id="llm-reasoning-foot"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="llm-footer">
+      <div class="llm-actions">
+        <button class="btn btn-primary" type="button" onclick="saveLlmConfig()">保存配置</button>
+        <button class="btn" id="btn-llm-models" type="button" onclick="fetchLlmModels()">获取模型列表</button>
+        <button class="btn" id="btn-llm-test" type="button" onclick="testLlmConfig()">测试连接</button>
+      </div>
+      <div id="llm-models-hint" class="llm-hint" style="margin-top:8px;">点击模型选择框可搜索并从接口模型列表中选择（首次打开会自动获取）；也支持直接输入自定义模型名后回车。</div>
+    </div>
+  </section>
+
+  </div>
+
+  <!-- Row 2: scoring weights + runtime status -->
+  <div class="sys-pair sys-pair-8-4">
+  <!-- Scoring weight strategy -->
+  <section class="card card-lg">
+    <div class="sys-panel-head">
+      <div>
+        <h2 class="sys-panel-title">评分权重方案</h2>
+        <div class="sys-panel-sub">切换后需重新更新推荐才会按新权重重排。</div>
+      </div>
+      <span class="muted">
+        <span class="tip" tabindex="0" data-tip="每项权重限制在 20%–50% 之间，防止过度拟合历史数据。">单项权重范围 20%–50%</span>
+      </span>
+    </div>
+
+    <div class="table-wrap" style="border:1px solid var(--outline-variant); border-radius:var(--radius);">
+      <table>
+        <thead>
+          <tr>
+            <th>方案</th>
+            <th class="num">独立赚钱</th>
+            <th class="num">跑赢同类</th>
+            <th class="num">抗跌修复</th>
+            <th class="num">
+              <span class="tip" tabindex="0" data-tip="过拟合风险概率（PBO，越低越可靠） / 碰运气概率（SPA p-value，越小越可能真有效）。未做离线检验显示 -。">检验指标</span>
+            </th>
+            <th>说明</th>
+            <th style="width:96px;">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for v in versions %}
+          <tr>
+            <td><strong class="mono" style="white-space:nowrap;">{{ v.version_id }}</strong></td>
+            <td class="num mono">{{ '%.0f' % (v.w_fit_etf * 100) }}%</td>
+            <td class="num mono">{{ '%.0f' % (v.w_peer_resid * 100) }}%</td>
+            <td class="num mono">{{ '%.0f' % (v.w_inv_dda * 100) }}%</td>
+            <td class="num mono muted">{{ v.pbo_score if v.pbo_score is not none else '-' }} / {{ v.spa_pvalue if v.spa_pvalue is not none else '-' }}</td>
+            <td class="muted">{{ v.notes or '-' }}</td>
+            <td>
+              {% if v.is_active %}
+                <span class="badge badge-teal">使用中</span>
+              {% else %}
+                <button class="btn btn-primary btn-xs" style="padding:4px 10px;" type="button" data-version-id="{{ v.version_id }}" onclick="activateVer(this.dataset.versionId)">启用</button>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <details style="margin-top:14px;">
+      <summary style="cursor:pointer; color:var(--primary); font-weight:600; font-size:13px;">+ 新建自定义权重方案</summary>
+      <form onsubmit="createVersion(event)" style="margin-top:12px; display:flex; flex-wrap:wrap; gap:10px; align-items:end;">
+        <div>
+          <label class="muted" style="display:block; margin-bottom:4px;">名称</label>
+          <input type="text" id="ev-id" placeholder="steady-v1" required style="width:130px; font-family:var(--font-mono);" />
+        </div>
+        <div>
+          <label class="muted" style="display:block; margin-bottom:4px;">独立赚钱</label>
+          <input type="number" id="ev-fit" step="0.01" min="0.20" max="0.50" value="0.30" required style="width:86px; font-family:var(--font-mono);" />
+        </div>
+        <div>
+          <label class="muted" style="display:block; margin-bottom:4px;">跑赢同类</label>
+          <input type="number" id="ev-peer" step="0.01" min="0.20" max="0.50" value="0.25" required style="width:86px; font-family:var(--font-mono);" />
+        </div>
+        <div>
+          <label class="muted" style="display:block; margin-bottom:4px;">抗跌修复</label>
+          <input type="number" id="ev-dd" step="0.01" min="0.20" max="0.50" value="0.45" required style="width:86px; font-family:var(--font-mono);" />
+        </div>
+        <div>
+          <label class="muted" style="display:block; margin-bottom:4px;">备注</label>
+          <input type="text" id="ev-notes" value="偏好抗跌" style="width:140px;" />
+        </div>
+        <label class="muted" style="padding-bottom:8px; font-weight:600;"><input type="checkbox" id="ev-act" checked /> 立即启用</label>
+        <button class="btn btn-primary" type="submit">保存</button>
+      </form>
+    </details>
+  </section>
+
+  <!-- Runtime status & notifications -->
+  <section class="card card-lg">
+    <div class="sys-panel-head">
+      <div>
+        <h2 class="sys-panel-title">系统与通知</h2>
+        <div class="sys-panel-sub">当前运行环境与外部集成状态。</div>
+      </div>
+    </div>
+    <div class="sys-rows">
+      <div class="sys-row">
+        <span class="sys-row-label">数据同步</span>
+        <span class="sys-row-val">
+          {% if health.sync_status == 'error' %}
+            <span class="badge badge-red"><span class="dot dot-red"></span>数据下载失败</span>
+          {% elif health.sync_status == 'ok' %}
+            <span class="badge badge-green"><span class="dot dot-green"></span>正常</span>
+          {% else %}
+            <span class="badge badge-stone">待首次同步</span>
+          {% endif %}
+        </span>
+      </div>
+      <div class="sys-row">
+        <span class="sys-row-label">消息推送</span>
+        <span class="sys-row-val">
+          {% if integration.webhook_configured %}
+            <span class="badge badge-green">已配置</span>
+            <button class="btn btn-xs" type="button" onclick="testWebhook()">测试</button>
+          {% else %}
+            <span class="badge badge-stone">未配置</span>
+          {% endif %}
+        </span>
+      </div>
+      <div class="sys-row">
+        <span class="sys-row-label">自动运行</span>
+        <span class="sys-row-val mono">交易日 {{ '%02d:%02d' % (integration.scheduler_hour, integration.scheduler_minute) }} · {{ integration.scheduler_pool_mode }}</span>
+      </div>
+      <div class="sys-row">
+        <span class="sys-row-label">AI 审计记录</span>
+        <span class="sys-row-val mono">季报 {{ integration.llm_report_audit_count }} · 公告 {{ integration.llm_event_audit_count }}</span>
+      </div>
+      <div class="sys-row">
+        <span class="sys-row-label">数据库占用</span>
+        <span class="sys-row-val mono">{{ '%.1f' % (health.duckdb_size_mb + health.sqlite_size_mb) }} MB</span>
+      </div>
+    </div>
+  </section>
+
   </div>
 
   <!-- Important Persistent System Logs -->
@@ -700,53 +842,146 @@
 
   <script>
     const LLM_STATE = {
-      fast: {{ integration.llm_fast_model | tojson }},
-      reasoning: {{ integration.llm_reasoning_model | tojson }},
-      models: []
+      fast: {{ integration.llm_fast_model | tojson }} || "",
+      reasoning: {{ integration.llm_reasoning_model | tojson }} || "",
+      models: [],
+      fetching: false
     };
-    const LLM_CUSTOM = "__custom__";
 
-    function fillModelSelect(kind, current, models) {
-      const sel = document.getElementById(kind === "fast" ? "llm-fast-model-select" : "llm-reasoning-model-select");
-      const custom = document.getElementById(kind === "fast" ? "llm-fast-model-custom" : "llm-reasoning-model-custom");
-      const cur = (current || "").trim();
-      const unique = [...new Set((models || []).filter(Boolean))];
-      const options = [];
-      if (cur && !unique.includes(cur)) options.push(cur);
-      for (const m of unique) options.push(m);
-      if (!options.length && cur) options.push(cur);
-      sel.innerHTML = "";
-      for (const m of options) {
-        const opt = document.createElement("option");
-        opt.value = m;
-        opt.textContent = m;
-        sel.appendChild(opt);
+    function updateModelPickerLabel(kind) {
+      const val = (LLM_STATE[kind] || "").trim();
+      const el = document.getElementById(`llm-${kind}-value`);
+      el.textContent = val || "选择模型…";
+      el.classList.toggle("placeholder", !val);
+    }
+
+    function closeModelPickers() {
+      for (const kind of ["fast", "reasoning"]) {
+        document.getElementById(`llm-${kind}-pop`).hidden = true;
+        document.getElementById(`llm-${kind}-picker`).classList.remove("open");
+        document.getElementById(`llm-${kind}-trigger`).setAttribute("aria-expanded", "false");
       }
-      const optCustom = document.createElement("option");
-      optCustom.value = LLM_CUSTOM;
-      optCustom.textContent = "手动输入模型名称…";
-      sel.appendChild(optCustom);
-      sel.value = options.includes(cur) ? cur : (options[0] || LLM_CUSTOM);
-      custom.hidden = sel.value !== LLM_CUSTOM;
-      if (sel.value === LLM_CUSTOM) custom.value = cur;
     }
 
-    function initModelSelects() {
-      fillModelSelect("fast", LLM_STATE.fast, LLM_STATE.models);
-      fillModelSelect("reasoning", LLM_STATE.reasoning, LLM_STATE.models);
+    function renderModelOptions(kind, query) {
+      const list = document.getElementById(`llm-${kind}-list`);
+      const foot = document.getElementById(`llm-${kind}-foot`);
+      const q = (query || "").trim();
+      const ql = q.toLowerCase();
+      const models = LLM_STATE.models || [];
+      const selected = (LLM_STATE[kind] || "").trim();
+      list.innerHTML = "";
+
+      const addOption = (value, label, opts = {}) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "model-option" + (opts.selected ? " is-selected" : "") + (opts.custom ? " is-custom" : "");
+        btn.setAttribute("role", "option");
+        btn.setAttribute("aria-selected", opts.selected ? "true" : "false");
+        const text = document.createElement("span");
+        text.className = "model-option-text";
+        text.textContent = label;
+        btn.appendChild(text);
+        if (opts.selected) {
+          const chk = document.createElement("span");
+          chk.className = "model-option-check";
+          chk.textContent = "当前";
+          btn.appendChild(chk);
+        }
+        btn.addEventListener("click", () => selectModel(kind, value));
+        list.appendChild(btn);
+      };
+
+      if (LLM_STATE.fetching && !models.length) {
+        const loading = document.createElement("div");
+        loading.className = "model-picker-empty";
+        loading.textContent = "正在从接口获取模型列表…";
+        list.appendChild(loading);
+        foot.textContent = "请稍候";
+        return;
+      }
+      if (!models.length && !q) {
+        const empty = document.createElement("div");
+        empty.className = "model-picker-empty";
+        empty.textContent = "尚未获取模型列表：可点击「获取模型列表」，或在上方搜索框输入模型名后回车直接使用。";
+        list.appendChild(empty);
+        foot.textContent = "未加载模型列表";
+        return;
+      }
+      if (ql) {
+        const exact = models.find(m => m.toLowerCase() === ql);
+        if (!exact) addOption(q, `使用自定义模型：${q}`, { custom: true, selected: q === selected });
+      }
+      const filtered = models.filter(m => !ql || m.toLowerCase().includes(ql));
+      for (const m of filtered) addOption(m, m, { selected: m === selected });
+      foot.textContent = models.length
+        ? `共 ${models.length} 个模型` + (ql ? ` · 匹配 ${filtered.length} 个` : "")
+        : "可直接输入自定义模型名后回车";
     }
 
-    function onLlmModelChange(kind) {
-      const sel = document.getElementById(kind === "fast" ? "llm-fast-model-select" : "llm-reasoning-model-select");
-      const custom = document.getElementById(kind === "fast" ? "llm-fast-model-custom" : "llm-reasoning-model-custom");
-      custom.hidden = sel.value !== LLM_CUSTOM;
-      if (!custom.hidden) custom.focus();
+    function refreshOpenModelPickers() {
+      for (const kind of ["fast", "reasoning"]) {
+        if (!document.getElementById(`llm-${kind}-pop`).hidden) {
+          renderModelOptions(kind, document.getElementById(`llm-${kind}-search`).value);
+        }
+      }
+    }
+
+    function toggleModelPicker(kind) {
+      const pop = document.getElementById(`llm-${kind}-pop`);
+      const picker = document.getElementById(`llm-${kind}-picker`);
+      const trigger = document.getElementById(`llm-${kind}-trigger`);
+      const wasOpen = !pop.hidden;
+      closeModelPickers();
+      if (wasOpen) return;
+      pop.hidden = false;
+      picker.classList.add("open");
+      trigger.setAttribute("aria-expanded", "true");
+      const search = document.getElementById(`llm-${kind}-search`);
+      search.value = "";
+      renderModelOptions(kind, "");
+      if (!LLM_STATE.models.length && !LLM_STATE.fetching) fetchLlmModels(true);
+      setTimeout(() => search.focus(), 0);
+    }
+
+    function selectModel(kind, value) {
+      LLM_STATE[kind] = (value || "").trim();
+      updateModelPickerLabel(kind);
+      closeModelPickers();
+      showToast(`${kind === "fast" ? "快速模型" : "推理模型"} 已选择：${LLM_STATE[kind]}`);
+    }
+
+    function onModelSearchKeydown(e, kind) {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        closeModelPickers();
+        return;
+      }
+      if (e.key === "ArrowDown") {
+        const first = document.querySelector(`#llm-${kind}-list .model-option`);
+        if (first) { e.preventDefault(); first.focus(); }
+        return;
+      }
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const q = e.target.value.trim();
+        if (!q) return;
+        const exact = LLM_STATE.models.find(m => m.toLowerCase() === q.toLowerCase());
+        selectModel(kind, exact || q);
+      }
     }
 
     function getLlmModel(kind) {
-      const sel = document.getElementById(kind === "fast" ? "llm-fast-model-select" : "llm-reasoning-model-select");
-      const custom = document.getElementById(kind === "fast" ? "llm-fast-model-custom" : "llm-reasoning-model-custom");
-      return (sel.value === LLM_CUSTOM ? custom.value : sel.value).trim();
+      return (LLM_STATE[kind] || "").trim();
+    }
+
+    document.addEventListener("click", function (e) {
+      if (!e.target.closest(".model-picker")) closeModelPickers();
+    });
+
+    function initModelPickers() {
+      updateModelPickerLabel("fast");
+      updateModelPickerLabel("reasoning");
     }
 
     function setButtonsDisabled(disabled) {
@@ -927,11 +1162,14 @@
       showToast(data.message || "已检测", data.ok ? "ok" : "err");
     }
 
-    async function fetchLlmModels() {
+    async function fetchLlmModels(auto = false) {
+      if (LLM_STATE.fetching) return;
+      LLM_STATE.fetching = true;
       const btn = document.getElementById("btn-llm-models");
       const hint = document.getElementById("llm-models-hint");
       btn.disabled = true;
       hint.textContent = "正在从接口获取模型列表…";
+      refreshOpenModelPickers();
       try {
         const resp = await fetch("/api/v1/system/llm-models", {
           method: "POST",
@@ -943,24 +1181,22 @@
         });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) {
-          hint.textContent = data.detail || "获取模型失败";
+          hint.textContent = data.detail || "获取模型失败，可直接在模型选择框中手动输入模型名。";
           showToast(data.detail || "获取模型失败", "err");
           return;
         }
         if (!data.ok) {
-          hint.textContent = data.message || "获取模型失败";
+          hint.textContent = (data.message || "获取模型失败") + " 可直接在模型选择框中手动输入模型名。";
           showToast(data.message || "获取模型失败", "err");
           return;
         }
         LLM_STATE.models = data.models || [];
-        const curFast = getLlmModel("fast") || LLM_STATE.fast;
-        const curReasoning = getLlmModel("reasoning") || LLM_STATE.reasoning;
-        fillModelSelect("fast", curFast, LLM_STATE.models);
-        fillModelSelect("reasoning", curReasoning, LLM_STATE.models);
-        hint.textContent = `已获取 ${LLM_STATE.models.length} 个模型，点击上方模型下拉框即可选择。`;
-        showToast(data.message || `已获取 ${LLM_STATE.models.length} 个模型`);
+        hint.textContent = `已获取 ${LLM_STATE.models.length} 个模型，点击模型选择框即可搜索并选择。`;
+        if (!auto) showToast(data.message || `已获取 ${LLM_STATE.models.length} 个模型`);
       } finally {
+        LLM_STATE.fetching = false;
         btn.disabled = false;
+        refreshOpenModelPickers();
       }
     }
 
@@ -1085,10 +1321,13 @@
     }
 
     document.addEventListener("keydown", function (e) {
-      if (e.key === "Escape" && !document.getElementById("pw-modal").hidden) closePwModal();
+      if (e.key === "Escape") {
+        closeModelPickers();
+        if (!document.getElementById("pw-modal").hidden) closePwModal();
+      }
     });
 
-    initModelSelects();
+    initModelPickers();
     {% if job.status == 'running' %}pollJob();{% endif %}
   </script>
 {% endblock %}
