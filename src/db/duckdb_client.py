@@ -29,18 +29,6 @@ CREATE TABLE IF NOT EXISTS index_daily (
     PRIMARY KEY (index_code, trade_date)
 );
 
-CREATE TABLE IF NOT EXISTS sector_crowding_daily (
-    sector_code VARCHAR NOT NULL,
-    trade_date DATE NOT NULL,
-    bias_20d_pctile DOUBLE,
-    up_amt_40d_pctile DOUBLE,
-    turnover_pctile DOUBLE,
-    vol_price_corr_pctile DOUBLE,
-    crowding_score DOUBLE,
-    is_overheated BOOLEAN,
-    PRIMARY KEY (sector_code, trade_date)
-);
-
 CREATE TABLE IF NOT EXISTS comp3_scores_daily (
     trade_date DATE NOT NULL,
     fund_code VARCHAR NOT NULL,

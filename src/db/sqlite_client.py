@@ -194,15 +194,29 @@ CREATE INDEX IF NOT EXISTS idx_system_logs_id_desc ON system_logs(id DESC);
 """
 
 
+_INITIALIZED_DBS: set[tuple[str, int, int]] = set()
+
+
+def _db_file_key(db_path: Path | str) -> tuple[str, int, int] | None:
+    p = Path(db_path)
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+    return (str(p.resolve()), int(st.st_dev), int(st.st_ino))
+
+
 def get_sqlite_connection(db_path: Path | str = SQLITE_PATH) -> sqlite3.Connection:
     con = sqlite3.connect(str(db_path), timeout=5.0)
     con.row_factory = sqlite3.Row
-    con.execute("PRAGMA journal_mode = WAL;")
     con.execute("PRAGMA busy_timeout = 5000;")
     return con
 
 
 def init_sqlite(db_path: Path | str = SQLITE_PATH) -> None:
+    key = _db_file_key(db_path)
+    if key is not None and key in _INITIALIZED_DBS:
+        return
     con = get_sqlite_connection(db_path)
     try:
         con.executescript(SQLITE_DDL)
@@ -230,6 +244,9 @@ def init_sqlite(db_path: Path | str = SQLITE_PATH) -> None:
         con.commit()
     finally:
         con.close()
+    key = _db_file_key(db_path)
+    if key is not None:
+        _INITIALIZED_DBS.add(key)
 
 
 def get_active_evolution_version(db_path: Path | str = SQLITE_PATH) -> dict:

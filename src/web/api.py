@@ -8,6 +8,7 @@ from typing import Any
 
 import logging
 import os
+import threading
 import duckdb
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 import pandas as pd
@@ -31,7 +32,7 @@ from src.evolution.ai_reviewer import (
     run_and_save_project_review,
     update_review_decision,
 )
-from src.evolution.slow_evolve import register_evolution_candidate
+from src.evolution.slow_evolve import project_bounded_weights, register_evolution_candidate
 from src.llm.client import (
     get_llm_config,
     list_llm_models,
@@ -74,6 +75,7 @@ from src.web.schemas import (
 
 router = APIRouter(prefix="/api/v1", tags=["v2"])
 logger = logging.getLogger(__name__)
+_REVIEW_LOCK = threading.Lock()
 
 
 def _client_key(request: Request) -> str:
@@ -571,6 +573,8 @@ def api_auth_logout(response: Response):
 def api_auth_change_password(request: Request, response: Response, body: ChangePasswordRequest):
     require_admin(request)
     sqlite_p, _ = _paths(request)
+    if not body.current_password or not verify_admin_password(body.current_password, sqlite_p):
+        raise HTTPException(status_code=400, detail="当前密码不正确。")
     new_pw = body.new_password.strip()
     if len(new_pw) < 8 or new_pw.lower() in PLACEHOLDER_PASSWORDS:
         raise HTTPException(status_code=400, detail="新密码至少 8 位，且不能是常见弱口令。")
@@ -781,19 +785,17 @@ def api_system_test_webhook(request: Request):
 def api_evolution_create(request: Request, body: CreateEvolutionRequest):
     require_admin(request)
     sqlite_p, _ = _paths(request)
-    raw_sum = body.w_fit_etf + body.w_peer_resid + body.w_inv_dda
-    norm = (
-        round(body.w_fit_etf / raw_sum, 4),
-        round(body.w_peer_resid / raw_sum, 4),
-        round(1.0 - round(body.w_fit_etf / raw_sum, 4) - round(body.w_peer_resid / raw_sum, 4), 4),
-    )
-    row = register_evolution_candidate(
-        version_id=body.version_id.strip(),
-        weights=norm,
-        notes=body.notes.strip(),
-        activate=body.activate,
-        db_path=sqlite_p,
-    )
+    try:
+        norm = project_bounded_weights((body.w_fit_etf, body.w_peer_resid, body.w_inv_dda))
+        row = register_evolution_candidate(
+            version_id=body.version_id.strip(),
+            weights=norm,
+            notes=body.notes.strip(),
+            activate=body.activate,
+            db_path=sqlite_p,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return EvolutionVersionOut(
         version_id=row["version_id"],
         w_fit_etf=float(row["w_fit_etf"]),
@@ -838,13 +840,18 @@ def api_review_detail(request: Request, review_id: str):
 @router.post("/reviews/run")
 def api_reviews_run(request: Request, body: RunReviewRequest):
     require_admin(request)
-    sqlite_p, duckdb_p = _paths(request)
-    return run_and_save_project_review(
-        duckdb_path=duckdb_p,
-        sqlite_path=sqlite_p,
-        lookback_days=body.lookback_days,
-        use_llm=body.use_llm,
-    )
+    if not _REVIEW_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="已有复盘任务正在运行，请等待完成后再试。")
+    try:
+        sqlite_p, duckdb_p = _paths(request)
+        return run_and_save_project_review(
+            duckdb_path=duckdb_p,
+            sqlite_path=sqlite_p,
+            lookback_days=body.lookback_days,
+            use_llm=body.use_llm,
+        )
+    finally:
+        _REVIEW_LOCK.release()
 
 
 @router.post("/reviews/{review_id}/decision")

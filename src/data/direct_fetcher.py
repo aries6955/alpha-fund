@@ -19,9 +19,8 @@ import requests
 
 from src.config import BENCHMARK_CODE, DUCKDB_PATH, SECTOR_ETF_PROXIES, SQLITE_PATH, PipelineCancelled
 from src.data.calendar import (
-    SHANGHAI_TZ,
+    expected_nav_trade_date,
     is_a_share_trading_day,
-    latest_trading_day_on_or_before,
     now_shanghai,
     today_shanghai,
 )
@@ -363,8 +362,8 @@ def fetch_pingzhongdata_nav(
 def fetch_jjgg_events(
     fund_code: str,
     since_date: date | None = None,
-    max_pages: int = 2,
-    page_size: int = 20,
+    max_pages: int = 5,
+    page_size: int = 50,
     timeout: float = 10.0,
     retries: int = 3,
     status: dict[str, Any] | None = None,
@@ -924,16 +923,6 @@ def _load_existing_nav_stats(duckdb_path: Path | str) -> dict[str, tuple[date, i
     return stats
 
 
-def _resolve_expected_nav_date(now: datetime | None = None, market_close_hour: int = 22) -> date:
-    """Resolve expected latest NAV date using module-level latest_trading_day_on_or_before.
-    Public fund NAVs typically settle between 20:00 and 22:00 Asia/Shanghai on trading days,
-    so before 22:00 the expected settled NAV date is the previous trading day.
-    """
-    cur = now.astimezone(SHANGHAI_TZ) if now else now_shanghai()
-    ref_date = cur.date() - timedelta(days=1) if cur.hour < market_close_hour else cur.date()
-    return latest_trading_day_on_or_before(ref_date)
-
-
 def _check_index_alignment(
     duckdb_path: Path | str,
     expected_date: date,
@@ -982,7 +971,7 @@ def sync_real_market_data(
     init_sqlite(sqlite_path)
     today = today_shanghai()
     min_date = today - timedelta(days=lookback_days)
-    expected_latest = _resolve_expected_nav_date()
+    expected_latest = expected_nav_trade_date()
 
     print(f"[1/4] Syncing CSI 300 & {len(SECTOR_ETF_PROXIES)} sector/bond ETFs (since {min_date})...")
     idx_rows, latest_bm_date = sync_indices_to_duckdb(
@@ -1263,7 +1252,7 @@ def run_sync_and_daily(
         print(msg)
         return {"skipped": True, "reason": msg, "date": today.isoformat()}
 
-    expected = _resolve_expected_nav_date(run_started_at) if (require_fresh and not force) else None
+    expected = expected_nav_trade_date(run_started_at) if (require_fresh and not force) else None
     attempt = 0
     while True:
         _check_cancelled(cancel_check)

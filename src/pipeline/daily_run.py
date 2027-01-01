@@ -127,8 +127,10 @@ def run_daily_engine(
     # Strict fail-closed alignment & completeness gate on latest_date (never deliver recommendations on broken data)
     missing_sec_latest = [
         str(c)
-        for c in sec_close_raw.columns
-        if latest_date not in sec_close_raw.index or pd.isna(sec_close_raw.loc[latest_date, c])
+        for c in eq_sectors
+        if c not in sec_close_raw.columns
+        or latest_date not in sec_close_raw.index
+        or pd.isna(sec_close_raw.loc[latest_date, c])
     ]
     if missing_sec_latest:
         raise DataIntegrityError(
@@ -152,6 +154,29 @@ def run_daily_engine(
         c for c in eligible_codes if bool(full_window.get(c, False)) and bool(raw_latest_notna.get(c, False))
     ]
 
+    evo = get_active_evolution_version(sqlite_path)
+    if skip_if_already_generated:
+        scon = get_sqlite_connection(sqlite_path)
+        try:
+            exists = scon.execute(
+                "SELECT COUNT(*) AS c FROM daily_recommendations WHERE trade_date = ?",
+                (latest_date_str,),
+            ).fetchone()["c"]
+        finally:
+            scon.close()
+        if exists > 0:
+            return {
+                "skipped": True,
+                "reason": f"Recommendations already generated for {latest_date_str}",
+                "trade_date": latest_date_str,
+                "eligible_count": len(eligible_codes),
+                "thermometer": None,
+                "recommendations": [],
+                "veto_count": 0,
+                "alert_count": 0,
+                "evolution_version": evo["version_id"],
+            }
+
     # Guoxin 4-indicator sector crowding on latest date
     overheated_sectors: set[str] = set()
     for sc in sec_close.columns:
@@ -165,7 +190,6 @@ def run_daily_engine(
     thermometer = compute_market_thermometer(sec_close, bm_df, overheated_sectors=list(overheated_sectors))
 
     # Layer 2: Comp3 cross-section using active Layer 4 weights
-    evo = get_active_evolution_version(sqlite_path)
     weights = (float(evo["w_fit_etf"]), float(evo["w_peer_resid"]), float(evo["w_inv_dda"]))
     etf_basis = (
         pd.concat([sec_ret, extra_etf_ret_df.reindex(dates).fillna(0.0)], axis=1)
@@ -206,28 +230,6 @@ def run_daily_engine(
         cancel_check()
 
     # Layer 3: Hard Vetos + LLM Quarterly Audits
-    if skip_if_already_generated:
-        scon = get_sqlite_connection(sqlite_path)
-        try:
-            exists = scon.execute(
-                "SELECT COUNT(*) AS c FROM daily_recommendations WHERE trade_date = ?",
-                (latest_date_str,),
-            ).fetchone()["c"]
-        finally:
-            scon.close()
-        if exists > 0:
-            return {
-                "skipped": True,
-                "reason": f"Recommendations already generated for {latest_date_str}",
-                "trade_date": latest_date_str,
-                "eligible_count": len(eligible_codes),
-                "thermometer": thermometer,
-                "recommendations": [],
-                "veto_count": 0,
-                "alert_count": 0,
-                "evolution_version": evo["version_id"],
-            }
-
     unverified_codes: set[str] = set()
     event_failed_cnt = 0
     skip_n = max(1, int(0.05 * len(comp3_df))) if len(comp3_df) >= 10 else 0
@@ -451,28 +453,34 @@ def run_daily_engine(
             tr_d = dict(tr)
             fc = tr_d["fund_code"]
             first_dt = pd.to_datetime(tr_d["first_rec_date"]).date()
-            cur_nav = float(f_nav[fc].iloc[-1]) if fc in f_nav.columns else tr_d.get("latest_nav")
-            first_nav = tr_d.get("first_rec_nav") or cur_nav
-            # Signal at close T is only actionable at T+1: rebase the entry NAV to the first NAV after first_rec_date.
-            entry_dt_str = tr_d.get("entry_nav_date")
-            if not entry_dt_str and fc in f_nav.columns:
-                later = [d for d in f_nav.index if d > first_dt]
-                if later:
-                    e_nav = float(f_nav.loc[later[0], fc])
-                    if np.isfinite(e_nav) and e_nav > 0:
-                        first_nav, entry_dt_str = e_nav, str(later[0])
-                        scon.execute(
-                            "UPDATE tracked_funds SET first_rec_nav = ?, entry_nav_date = ? WHERE fund_code = ?",
-                            (first_nav, entry_dt_str, fc),
-                        )
-            cum_ret = (cur_nav / first_nav - 1.0) if (cur_nav and first_nav and first_nav > 0) else 0.0
+            has_latest_nav = fc in f_nav.columns
+            if has_latest_nav:
+                cur_nav = float(f_nav[fc].iloc[-1])
+                first_nav = tr_d.get("first_rec_nav") or cur_nav
+                # Signal at close T is only actionable at T+1: rebase the entry NAV to the first NAV after first_rec_date.
+                entry_dt_str = tr_d.get("entry_nav_date")
+                if not entry_dt_str:
+                    later = [d for d in f_nav.index if d > first_dt]
+                    if later:
+                        e_nav = float(f_nav.loc[later[0], fc])
+                        if np.isfinite(e_nav) and e_nav > 0:
+                            first_nav, entry_dt_str = e_nav, str(later[0])
+                            scon.execute(
+                                "UPDATE tracked_funds SET first_rec_nav = ?, entry_nav_date = ? WHERE fund_code = ?",
+                                (first_nav, entry_dt_str, fc),
+                            )
+                cum_ret = (cur_nav / first_nav - 1.0) if (cur_nav and first_nav and first_nav > 0) else 0.0
 
-            # CSI 300 return over same window
-            bm_base_dt = pd.to_datetime(entry_dt_str).date() if entry_dt_str else first_dt
-            bm_idx = bm_close.index.searchsorted(bm_base_dt, side="left")
-            bm_base = float(bm_close.iloc[min(bm_idx, len(bm_close) - 1)])
-            bm_ret_since = float(bm_close.iloc[-1] / bm_base - 1.0) if bm_base > 0 else 0.0
-            excess_bm = cum_ret - bm_ret_since
+                # CSI 300 return over same window
+                bm_base_dt = pd.to_datetime(entry_dt_str).date() if entry_dt_str else first_dt
+                bm_idx = bm_close.index.searchsorted(bm_base_dt, side="left")
+                bm_base = float(bm_close.iloc[min(bm_idx, len(bm_close) - 1)])
+                bm_ret_since = float(bm_close.iloc[-1] / bm_base - 1.0) if bm_base > 0 else 0.0
+                excess_bm = cum_ret - bm_ret_since
+            else:
+                cur_nav = tr_d.get("latest_nav")
+                cum_ret = float(tr_d.get("cum_return_since_rec") or 0.0)
+                excess_bm = float(tr_d.get("excess_vs_csi300") or 0.0)
 
             c3_row = comp3_df.loc[fc].to_dict() if (not comp3_df.empty and fc in comp3_df.index) else None
             rank_pct = float(c3_row["rank_pct"]) if c3_row else tr_d.get("latest_rank_pct")
@@ -487,6 +495,7 @@ def run_daily_engine(
                 overheated_sectors=overheated_sectors,
                 llm_veto_map=llm_veto_map,
                 fund_risk_map=fund_risk_map,
+                has_latest_nav=has_latest_nav,
             )
             scon.execute(
                 """

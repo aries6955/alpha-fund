@@ -61,8 +61,8 @@ uv sync
 # 2. 初始化并拉取全量真实基金数据 + 生成当日推荐（首次约 2–4 分钟；加 --limit 200 可快速体验）
 uv run python -m src.data.direct_fetcher --run-daily --force
 
-# 3. 启动 Web 看板（默认 http://127.0.0.1:8000）
-uv run uvicorn src.web.app:app --host 127.0.0.1 --port 8000 --workers 1
+# 3. 启动 Web 看板（默认 http://127.0.0.1:8000；RUN_SCHEDULER=1 让控制中心“现在运行”任务有调度线程执行）
+$env:RUN_SCHEDULER="1"; uv run uvicorn src.web.app:app --host 127.0.0.1 --port 8000 --workers 1
 
 # 4. 运行测试
 uv run pytest -q

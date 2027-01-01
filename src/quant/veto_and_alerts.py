@@ -228,6 +228,7 @@ def evaluate_tracked_fund_alerts(
     overheated_sectors: set[str],
     llm_veto_map: dict[str, str] | None = None,
     fund_risk_map: dict[str, str] | None = None,
+    has_latest_nav: bool = True,
 ) -> tuple[str, list[dict[str, Any]]]:
     """
     Evaluate turning-point / redemption warning signals for a single ACTIVE tracked fund.
@@ -297,6 +298,21 @@ def evaluate_tracked_fund_alerts(
             "RED",
             "红灯·重大风险公告预警",
             f"公告语义核验检出重大风险 ({fund_risk_map[fc]})，建议尽快核实基金经理变更、清盘或巨额赎回情况。",
+        )
+
+    if not has_latest_nav:
+        add_alert(
+            "ALERT_NAV_MISSING",
+            "RED",
+            "红灯·净值断更或退出合格池",
+            f"最新交易日 {trade_date} 未获取到该基金有效净值（可能停牌、清盘或已退出合格池），请尽快核实持仓与赎回安排。",
+        )
+    elif comp3_row is None:
+        add_alert(
+            "ALERT_POOL_EXIT",
+            "YELLOW",
+            "黄灯·掉出合格评分池",
+            f"最新交易日 {trade_date} 该基金未进入合格主动权益评分池（可能波动率不足或数据不完整），请留意后续变化。",
         )
 
     if comp3_row is not None:

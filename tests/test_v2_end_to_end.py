@@ -33,9 +33,11 @@ def _seed_synthetic_test_dbs(tmp_path):
     n_days = 270
     dates = pd.bdate_range("2025-01-02", periods=n_days).date
 
-    # 1. Seed 5 equity sectors + CSI 300 benchmark
+    # 1. Seed all 17 equity sectors + CSI 300 benchmark
     idx_rows = []
-    sectors = ["SEMI_ELEC", "AI_COMP", "PHARMA", "CONSUMER", "BANK"]
+    from src.config import BOND_PROXY_CODE, SECTOR_CODES
+
+    sectors = [sc for sc in SECTOR_CODES if sc != BOND_PROXY_CODE]
     sec_rets = {}
     for sc in sectors:
         r = rng.normal(0.0004, 0.015, size=n_days)
@@ -356,3 +358,44 @@ def test_full_pipeline_and_web_app_end_to_end(tmp_path, monkeypatch):
     assert "复制" in dash_html
     assert "17 行业相对 60 日均线强弱榜" in dash_html
     assert "避雷记录" in client.get("/vetos?q=000").text
+
+
+def test_evolution_create_projects_weights_into_bounds(tmp_path, monkeypatch):
+    from src.web import auth as auth_mod
+
+    _seed_synthetic_test_dbs(tmp_path)
+    sql_p = tmp_path / "test_state.sqlite"
+    duck_p = tmp_path / "test_market.duckdb"
+    monkeypatch.setattr(auth_mod, "ADMIN_PASSWORD", "a-real-strong-password")
+    auth_mod.login_limiter.reset()
+    app = create_app(sqlite_path=sql_p, duckdb_path=duck_p)
+    client = TestClient(app)
+    assert client.post("/api/v1/auth/login", json={"password": "a-real-strong-password"}).status_code == 200
+    resp = client.post(
+        "/api/v1/evolution/create",
+        json={"version_id": "bound-norm", "w_fit_etf": 0.20, "w_peer_resid": 0.20, "w_inv_dda": 0.50},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    ws = [data["w_fit_etf"], data["w_peer_resid"], data["w_inv_dda"]]
+    assert all(0.20 <= x <= 0.50 for x in ws), ws
+    assert abs(sum(ws) - 1.0) < 1e-3, ws
+
+
+def test_tracked_fund_missing_nav_emits_red_alert(tmp_path):
+    duck_p, sql_p, _dates = _seed_synthetic_test_dbs(tmp_path)
+    first = run_daily_engine(duckdb_path=duck_p, sqlite_path=sql_p, top_k=3)
+    rec_code = first["recommendations"][0]["fund_code"]
+
+    con = get_duckdb_connection(duck_p, read_only=False)
+    try:
+        con.execute("DELETE FROM fund_nav_daily WHERE fund_code = ?", [rec_code])
+    finally:
+        con.close()
+
+    second = run_daily_engine(duckdb_path=duck_p, sqlite_path=sql_p, top_k=3)
+    alerts = second["alerts"]
+    assert any(
+        a["fund_code"] == rec_code and a["alert_code"] == "ALERT_NAV_MISSING" and a["severity"] == "RED"
+        for a in alerts
+    ), alerts

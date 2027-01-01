@@ -265,7 +265,7 @@ def fetch_cninfo_report_pdf_text(
 ) -> str:
     """Fallback periodic report PDF lookup via cninfo (巨潮资讯)."""
     sess = _get_session()
-    url = "http://www.cninfo.com.cn/new/hisAnnouncement/query"
+    url = "https://www.cninfo.com.cn/new/hisAnnouncement/query"
     payload = {
         "pageNum": 1,
         "pageSize": 10,

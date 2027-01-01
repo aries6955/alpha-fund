@@ -120,9 +120,10 @@ def generate_llm_briefing(
     api_key: str | None = None,
     base_url: str | None = None,
     model: str | None = None,
+    sqlite_path: Path | str = SQLITE_PATH,
 ) -> tuple[DailyBriefingSchema | None, str]:
     """Generate a concise plain-Chinese briefing via OpenAI-compatible LLM (strictly presentation-only)."""
-    conf = get_llm_config(api_key=api_key, base_url=base_url)
+    conf = get_llm_config(api_key=api_key, base_url=base_url, sqlite_path=sqlite_path)
     if not conf.api_key:
         return None, "deterministic-rules"
     chosen_model = model or conf.fast_model
@@ -233,8 +234,8 @@ def generate_and_save_daily_briefing(
     model_name = "deterministic-rules"
     briefing: DailyBriefingSchema | None = None
 
-    if use_llm and get_llm_config().configured:
-        briefing, model_name = generate_llm_briefing(facts)
+    if use_llm and get_llm_config(sqlite_path=sqlite_path).configured:
+        briefing, model_name = generate_llm_briefing(facts, sqlite_path=sqlite_path)
         if briefing is not None:
             used_llm = True
 

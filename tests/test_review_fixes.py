@@ -147,9 +147,11 @@ def test_change_password_overrides_env_password(tmp_path, monkeypatch):
     client = _client(tmp_path)
     assert client.post("/api/v1/auth/change-password", json={"new_password": "brand-new-strong-pass"}).status_code == 401
     assert client.post("/api/v1/auth/login", json={"password": "a-real-strong-password"}).status_code == 200
-    # Direct change without providing the old password (session already proves admin identity)
-    assert client.post("/api/v1/auth/change-password", json={"new_password": "a-real-strong-password"}).status_code == 400
-    assert client.post("/api/v1/auth/change-password", json={"new_password": "brand-new-strong-pass"}).status_code == 200
+    # Current password must be provided and verified
+    assert client.post("/api/v1/auth/change-password", json={"new_password": "brand-new-strong-pass"}).status_code == 400
+    assert client.post("/api/v1/auth/change-password", json={"current_password": "wrong-pass", "new_password": "brand-new-strong-pass"}).status_code == 400
+    assert client.post("/api/v1/auth/change-password", json={"current_password": "a-real-strong-password", "new_password": "a-real-strong-password"}).status_code == 400
+    assert client.post("/api/v1/auth/change-password", json={"current_password": "a-real-strong-password", "new_password": "brand-new-strong-pass"}).status_code == 200
     assert auth_mod.get_auth_source(tmp_path / "s.sqlite") == "db"
     # session cookie is reissued so the current device stays logged in
     assert client.get("/api/v1/system/integration-status").status_code == 200
@@ -307,7 +309,7 @@ def test_retry_locks_expected_date_across_midnight(tmp_path, monkeypatch):
     monkeypatch.setattr(df_mod, "now_shanghai", lambda: next(clocks, datetime(2026, 3, 10, 0, 15, tzinfo=tz)))
     monkeypatch.setattr(df_mod, "today_shanghai", lambda: date(2026, 3, 10))
     monkeypatch.setattr(df_mod, "is_a_share_trading_day", lambda d=None, **k: True)
-    monkeypatch.setattr(df_mod, "latest_trading_day_on_or_before", lambda d=None, **k: d or date(2026, 3, 9))
+    monkeypatch.setattr(df_mod, "expected_nav_trade_date", lambda *a, **k: date(2026, 3, 9))
     monkeypatch.setattr(df_mod, "sync_real_market_data", lambda **k: {})
     monkeypatch.setattr(df_mod, "latest_fund_nav_date", lambda p: next(nav_dates))
     monkeypatch.setattr(
@@ -334,7 +336,7 @@ def test_stale_data_retries_then_skips_and_notifies(tmp_path, monkeypatch):
     monkeypatch.setattr("src.notify.dispatch.notify_failure", lambda m: sent.append(m) or True)
     monkeypatch.setattr(df_mod, "sync_real_market_data", lambda **k: {})
     monkeypatch.setattr(df_mod, "latest_fund_nav_date", lambda p: date(2026, 1, 1))
-    monkeypatch.setattr(df_mod, "latest_trading_day_on_or_before", lambda d=None, **k: date(2026, 1, 5))
+    monkeypatch.setattr(df_mod, "expected_nav_trade_date", lambda *a, **k: date(2026, 1, 5))
     monkeypatch.setattr(df_mod, "is_a_share_trading_day", lambda d=None, **k: True)
     sleeps: list[float] = []
     res = df_mod.run_sync_and_daily(
@@ -460,7 +462,7 @@ def test_incremental_sync_realigns_on_anchor_drift_and_recovers_pass1_failure(tm
 
     monkeypatch.setattr(df_mod, "sync_indices_to_duckdb", lambda **k: (100, next_dt))
     monkeypatch.setattr(df_mod, "_check_index_alignment", lambda *a, **k: (next_dt, []))
-    monkeypatch.setattr(df_mod, "_resolve_expected_nav_date", lambda *a, **k: next_dt)
+    monkeypatch.setattr(df_mod, "expected_nav_trade_date", lambda *a, **k: next_dt)
     monkeypatch.setattr(
         df_mod,
         "select_candidate_funds",
@@ -521,7 +523,7 @@ def test_run_sync_and_daily_refuses_delivery_on_high_nav_failure_rate(tmp_path, 
     engine_called = {"n": 0}
     monkeypatch.setattr("src.notify.dispatch.notify_failure", lambda m: sent.append(m) or True)
     monkeypatch.setattr(df_mod, "is_a_share_trading_day", lambda d=None, **k: True)
-    monkeypatch.setattr(df_mod, "latest_trading_day_on_or_before", lambda d=None, **k: date(2026, 3, 9))
+    monkeypatch.setattr(df_mod, "expected_nav_trade_date", lambda *a, **k: date(2026, 3, 9))
     monkeypatch.setattr(df_mod, "latest_fund_nav_date", lambda p: date(2026, 3, 9))
     monkeypatch.setattr(
         df_mod,
@@ -610,7 +612,7 @@ def test_web_shows_download_failure_banner_and_control_center_important_logs(tmp
     # Simulate a scheduled download failure recorded by the pipeline
     monkeypatch.setattr("src.notify.dispatch.notify_failure", lambda m: True)
     monkeypatch.setattr(df_mod, "is_a_share_trading_day", lambda d=None, **k: True)
-    monkeypatch.setattr(df_mod, "latest_trading_day_on_or_before", lambda d=None, **k: date(2026, 3, 9))
+    monkeypatch.setattr(df_mod, "expected_nav_trade_date", lambda *a, **k: date(2026, 3, 9))
     monkeypatch.setattr(
         df_mod,
         "sync_real_market_data",
@@ -904,3 +906,187 @@ def test_control_center_llm_status_and_review_copy_export(tmp_path, monkeypatch)
     assert "证据缺口与限制" in html
     assert "rev-copy-text" in html
     assert "rev-metrics" in html
+
+
+# ---------- audit fixes: weight bounds, missing tracked data, LLM guards ----------
+def test_weight_projection_and_register_validation(tmp_path):
+    from src.evolution.slow_evolve import project_bounded_weights, register_evolution_candidate
+
+    for raw in ((0.70, 0.15, 0.15), (0.20, 0.20, 0.50), (0.05, 0.05, 0.90), (0.40, 0.40, 0.20)):
+        w = project_bounded_weights(raw)
+        assert all(0.20 <= x <= 0.50 for x in w), (raw, w)
+        assert abs(sum(w) - 1.0) < 1e-3, (raw, w)
+
+    sql_p = tmp_path / "s.sqlite"
+    init_sqlite(sql_p)
+    with pytest.raises(ValueError):
+        register_evolution_candidate("bad-bound", weights=(0.5556, 0.2222, 0.2222), db_path=sql_p)
+    with pytest.raises(ValueError):
+        register_evolution_candidate("bad-sum", weights=(0.30, 0.30, 0.30), db_path=sql_p)
+
+
+def test_llm_audit_caps_count_failed_attempts(tmp_path):
+    from src.llm.event_auditor import review_events_with_llm
+    from src.llm.report_auditor import sync_quarterly_report_audits
+
+    sql_p = tmp_path / "s.sqlite"
+    init_sqlite(sql_p)
+    as_of = date(2026, 11, 10)
+    raw_df = pd.DataFrame(
+        [
+            {
+                "fund_code": f"{i:06d}",
+                "date": "2026-11-05",
+                "event": "REVIEW_CANDIDATE",
+                "title": f"风险提示公告 {i}",
+                "art_id": f"A{i}",
+            }
+            for i in range(1, 6)
+        ]
+    )
+    ev_calls: list[str] = []
+
+    def failing_event_auditor(fc, ev_date, title, body):
+        ev_calls.append(fc)
+        return None
+
+    _, stats = review_events_with_llm(
+        raw_df,
+        as_of_date=as_of,
+        sqlite_path=sql_p,
+        max_new_audits=2,
+        text_fetcher=lambda art_id, **_: "公告正文内容",
+        llm_auditor=failing_event_auditor,
+    )
+    assert len(ev_calls) == 2 and stats["attempted"] == 2
+
+    report_calls: list[str] = []
+
+    def fake_list(fc, **k):
+        return [{"report_period": "2026Q3", "art_id": "X", "pdf_url": "", "title": "2026年第三季度报告", "publish_date": "2026-10-01"}]
+
+    def failing_report_auditor(fc, period, excerpt):
+        report_calls.append(fc)
+        return None
+
+    res = sync_quarterly_report_audits(
+        ["000001", "000002", "000003"],
+        as_of_date=as_of,
+        sqlite_path=sql_p,
+        max_new_audits=2,
+        report_list_fetcher=fake_list,
+        document_text_fetcher=lambda *a, **k: "报告正文" * 60,
+        llm_auditor=failing_report_auditor,
+    )
+    assert len(report_calls) == 2 and res["attempted"] == 2
+
+
+def test_llm_audits_reject_fabricated_quotes(monkeypatch):
+    from src.llm import event_auditor as ea
+    from src.llm import report_auditor as ra
+
+    base_report = {
+        "fund_code": "000001",
+        "report_period": "2026Q3",
+        "pos_tone_score": 0.5,
+        "profitable_investor_ratio": None,
+        "stock_turnover_pct": None,
+        "style_drift_risk": "LOW",
+        "manager_change_risk": False,
+        "veto_recommended": False,
+        "summary_zh": "组合运作平稳，无重大风险提示。",
+        "evidence_quotes": ["这是一句完全不存在的虚构引用句子"],
+    }
+    monkeypatch.setattr(ra, "chat_completion_json", lambda *a, **k: dict(base_report))
+    excerpt = "第三季度报告：本基金保持稳健仓位，组合波动可控，未发生重大变化。" * 5
+    assert ra.audit_report_text_with_llm("000001", "2026Q3", excerpt, api_key="k", base_url="https://x") is None
+
+    real_report = dict(base_report)
+    real_report["evidence_quotes"] = ["本基金保持稳健仓位"]
+    monkeypatch.setattr(ra, "chat_completion_json", lambda *a, **k: dict(real_report))
+    assert ra.audit_report_text_with_llm("000001", "2026Q3", excerpt, api_key="k", base_url="https://x") is not None
+
+    base_event = {
+        "event_type": "FUND_RISK",
+        "is_confirmed": True,
+        "confidence": 0.9,
+        "reason_zh": "公告称基金经理离任。",
+        "evidence_quote": "这是一句不存在的虚构引用内容",
+    }
+    monkeypatch.setattr(ea, "chat_completion_json", lambda *a, **k: dict(base_event))
+    body = "经公司研究决定，解聘原基金经理，相关手续正在办理。"
+    assert ea.audit_announcement_with_llm("000001", "2026-11-05", "关于基金经理变更的公告", body, api_key="k", base_url="https://x") is None
+
+    real_event = dict(base_event)
+    real_event["evidence_quote"] = "解聘原基金经理"
+    monkeypatch.setattr(ea, "chat_completion_json", lambda *a, **k: dict(real_event))
+    assert ea.audit_announcement_with_llm("000001", "2026-11-05", "关于基金经理变更的公告", body, api_key="k", base_url="https://x") is not None
+
+
+def test_tracked_fund_alerts_when_missing_nav_or_comp3():
+    from src.quant.thermometer import ThermometerSnapshot
+    from src.quant.veto_and_alerts import evaluate_tracked_fund_alerts
+
+    row = {"fund_code": "000001", "fund_name": "甲基金", "first_rec_date": str(date(2026, 3, 1))}
+    therm = ThermometerSnapshot(
+        trade_date="2026-03-10",
+        regime="OFFENSIVE",
+        breadth_60=0.6,
+        csi300_ret=0.01,
+        csi300_vol_ratio=1.0,
+        overheated_sectors=[],
+    )
+    level, alerts = evaluate_tracked_fund_alerts(
+        row, date(2026, 3, 10), None, therm, {}, {}, set(), has_latest_nav=False
+    )
+    assert level == "RED" and any(a["alert_code"] == "ALERT_NAV_MISSING" for a in alerts)
+
+    level2, alerts2 = evaluate_tracked_fund_alerts(
+        row, date(2026, 3, 10), None, therm, {}, {}, set(), has_latest_nav=True
+    )
+    assert level2 == "YELLOW" and any(a["alert_code"] == "ALERT_POOL_EXIT" for a in alerts2)
+
+
+def test_daily_run_refuses_delivery_when_whole_sector_missing(tmp_path):
+    from src.pipeline.daily_run import run_daily_engine
+    from tests.test_v2_end_to_end import _seed_synthetic_test_dbs
+
+    duck, sql, _dates = _seed_synthetic_test_dbs(tmp_path)
+    con = get_duckdb_connection(duck, read_only=False)
+    try:
+        con.execute("DELETE FROM index_daily WHERE index_code = 'BANK'")
+    finally:
+        con.close()
+    with pytest.raises(df_mod.DataIntegrityError, match="BANK"):
+        run_daily_engine(duckdb_path=duck, sqlite_path=sql)
+
+
+def test_reviews_run_rejects_concurrent_execution(tmp_path, monkeypatch):
+    from src.web import api as api_mod
+
+    monkeypatch.setattr(auth_mod, "ADMIN_PASSWORD", "a-real-strong-password")
+    auth_mod.login_limiter.reset()
+    client = _client(tmp_path)
+    assert client.post("/api/v1/auth/login", json={"password": "a-real-strong-password"}).status_code == 200
+    assert api_mod._REVIEW_LOCK.acquire(blocking=False)
+    try:
+        resp = client.post("/api/v1/reviews/run", json={"lookback_days": 90, "use_llm": False})
+        assert resp.status_code == 409
+    finally:
+        api_mod._REVIEW_LOCK.release()
+
+
+def test_init_sqlite_caches_and_reinits_recreated_db(tmp_path):
+    p = tmp_path / "recreate.sqlite"
+    init_sqlite(p)
+    init_sqlite(p)
+    p.unlink()
+    init_sqlite(p)
+    con = get_sqlite_connection(p)
+    try:
+        row = con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='daily_recommendations'"
+        ).fetchone()
+    finally:
+        con.close()
+    assert row is not None

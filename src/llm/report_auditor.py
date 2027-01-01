@@ -6,6 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 import json
 import logging
 from pathlib import Path
+import re
 from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, Field, field_validator
@@ -17,6 +18,10 @@ from src.db.sqlite_client import get_sqlite_connection, init_sqlite
 from src.llm.client import chat_completion_json, get_llm_config
 
 logger = logging.getLogger(__name__)
+
+
+def _normalize_quote_text(s: str) -> str:
+    return re.sub(r"\s+", "", str(s or ""))
 
 
 class QuarterlyReportAuditSchema(BaseModel):
@@ -177,10 +182,16 @@ def audit_report_text_with_llm(
     try:
         parsed["fund_code"] = str(fund_code)
         parsed["report_period"] = str(report_period)
-        return QuarterlyReportAuditSchema.model_validate(parsed)
+        audit = QuarterlyReportAuditSchema.model_validate(parsed)
     except Exception as exc:
         logger.warning("Quarterly report audit schema validation failed for %s: %s", fund_code, exc)
         return None
+    haystack = _normalize_quote_text(report_excerpt)
+    missing = [q for q in audit.evidence_quotes if _normalize_quote_text(q) not in haystack]
+    if missing:
+        logger.warning("Quarterly report audit quote not found in source for %s: %s", fund_code, missing[0][:40])
+        return None
+    return audit
 
 
 def sync_quarterly_report_audits(
@@ -220,6 +231,7 @@ def sync_quarterly_report_audits(
     text_fn = document_text_fetcher or fetch_document_text
     audit_fn = llm_auditor or audit_report_text_with_llm
 
+    attempted = 0
     audited = 0
     skipped_cached = 0
     skipped_no_report = 0
@@ -234,7 +246,7 @@ def sync_quarterly_report_audits(
         if not fc or fc in seen_codes:
             continue
         seen_codes.add(fc)
-        if max_new_audits > 0 and audited >= max_new_audits:
+        if max_new_audits > 0 and attempted >= max_new_audits:
             break
 
         try:
@@ -260,6 +272,7 @@ def sync_quarterly_report_audits(
                 skipped_no_report += 1
                 continue
 
+            attempted += 1
             result = audit_fn(fc, period, excerpt)
             if result is None:
                 failed += 1
@@ -278,6 +291,7 @@ def sync_quarterly_report_audits(
 
     return {
         "skipped": False,
+        "attempted": attempted,
         "audited": audited,
         "skipped_cached": skipped_cached,
         "skipped_no_report": skipped_no_report,

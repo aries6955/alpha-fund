@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import math
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -9,6 +10,51 @@ from scipy.stats import spearmanr
 
 from src.config import SQLITE_PATH
 from src.db.sqlite_client import get_sqlite_connection
+
+
+def project_bounded_weights(
+    raw_weights: tuple[float, float, float] | list[float] | np.ndarray,
+    lower: float = 0.20,
+    upper: float = 0.50,
+) -> tuple[float, float, float]:
+    """Project 3 non-negative weights onto {sum=1, lower<=w<=upper} via clamp-and-redistribute."""
+    w = np.asarray(list(raw_weights), dtype=float)
+    if w.shape != (3,):
+        raise ValueError("exactly 3 weights are required")
+    if not np.all(np.isfinite(w)) or np.any(w < 0) or float(w.sum()) <= 0:
+        raise ValueError("weights must be finite, non-negative and sum > 0")
+    if 3 * lower > 1.0 + 1e-9 or 3 * upper < 1.0 - 1e-9:
+        raise ValueError("weight bounds cannot sum to 1")
+    w = w / w.sum()
+    fixed = np.zeros(3, dtype=bool)
+
+    def _rescale_free() -> None:
+        free = ~fixed
+        if not np.any(free):
+            return
+        remaining = 1.0 - float(w[fixed].sum())
+        free_sum = float(w[free].sum())
+        if free_sum <= 0:
+            w[free] = remaining / int(free.sum())
+        else:
+            w[free] = w[free] / free_sum * remaining
+
+    for _ in range(6):
+        high_idx = (~fixed) & (w > upper + 1e-12)
+        if np.any(high_idx):
+            w[high_idx] = upper
+            fixed |= high_idx
+            _rescale_free()
+            continue
+        low_idx = (~fixed) & (w < lower - 1e-12)
+        if np.any(low_idx):
+            w[low_idx] = lower
+            fixed |= low_idx
+            _rescale_free()
+            continue
+        break
+    w = np.clip(w, lower, upper)
+    return (round(float(w[0]), 4), round(float(w[1]), 4), round(float(w[2]), 4))
 
 
 def compute_causal_rolling_icir_weights(
@@ -52,12 +98,8 @@ def compute_causal_rolling_icir_weights(
             icir = 0.0
         scores.append(max(icir, 0.05))
 
-    w = np.array(scores, dtype=float)
-    w = w / w.sum()
     lo, hi = weight_bounds
-    w = np.clip(w, lo, hi)
-    w = w / w.sum()
-    return (round(float(w[0]), 4), round(float(w[1]), 4), round(float(w[2]), 4))
+    return project_bounded_weights(tuple(scores), lower=lo, upper=hi)
 
 
 def register_evolution_candidate(
@@ -70,6 +112,13 @@ def register_evolution_candidate(
     db_path: Path | str = SQLITE_PATH,
 ) -> dict:
     """Save a candidate evolution version into SQLite (defaults to is_active=0 pending human approval)."""
+    vals = tuple(float(x) for x in weights)
+    if (
+        len(vals) != 3
+        or any((not math.isfinite(x)) or x < 0.20 - 1e-6 or x > 0.50 + 1e-6 for x in vals)
+        or abs(sum(vals) - 1.0) > 1e-3
+    ):
+        raise ValueError("evolution weights must be 3 finite values in [0.20, 0.50] summing to 1")
     now = datetime.now(timezone.utc).isoformat()
     con = get_sqlite_connection(db_path)
     try:

@@ -400,7 +400,6 @@
               <th class="num">独立赚钱</th>
               <th class="num">跑赢同类</th>
               <th class="num">抗跌修复</th>
-              <th class="num"><span class="tip" tabindex="0" data-tip="过拟合风险概率（PBO，越低越可靠） / 碰运气概率（SPA p-value，越小越可能真有效）。未做离线检验显示 -。">检验指标</span></th>
               <th>说明</th>
               <th style="width:96px;">操作</th>
             </tr>
@@ -412,7 +411,6 @@
               <td class="num mono">{{ '%.0f' % (v.w_fit_etf * 100) }}%</td>
               <td class="num mono">{{ '%.0f' % (v.w_peer_resid * 100) }}%</td>
               <td class="num mono">{{ '%.0f' % (v.w_inv_dda * 100) }}%</td>
-              <td class="num mono muted">{{ v.pbo_score if v.pbo_score is not none else '-' }} / {{ v.spa_pvalue if v.spa_pvalue is not none else '-' }}</td>
               <td class="muted">{{ v.notes or '-' }}</td>
               <td>
                 {% if v.is_active %}
@@ -854,6 +852,7 @@
       </div>
       <div class="muted">修改后以本地库密码为准（优先于 .env 里的 ADMIN_PASSWORD），下次登录请使用新密码。当前设备会保持登录。</div>
       <div class="pw-form">
+        <label>当前密码<input type="password" id="pw-current" autocomplete="current-password"></label>
         <label>新密码（至少 8 位）<input type="password" id="pw-new" autocomplete="new-password"></label>
         <label>确认新密码<input type="password" id="pw-confirm" autocomplete="new-password"></label>
       </div>
@@ -1231,18 +1230,21 @@
     }
 
     async function changePassword() {
+      const cur = document.getElementById("pw-current").value;
       const nw = document.getElementById("pw-new").value;
       const cf = document.getElementById("pw-confirm").value;
+      if (!cur) { showToast("请填写当前密码", "err"); return; }
       if (!nw) { showToast("请填写新密码", "err"); return; }
       if (nw.length < 8) { showToast("新密码至少需要 8 位", "err"); return; }
       if (nw !== cf) { showToast("两次输入的新密码不一致", "err"); return; }
       const resp = await fetch("/api/v1/auth/change-password", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ new_password: nw })
+        body: JSON.stringify({ current_password: cur, new_password: nw })
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) { showToast(data.detail || "修改失败", "err"); return; }
+      document.getElementById("pw-current").value = "";
       document.getElementById("pw-new").value = "";
       document.getElementById("pw-confirm").value = "";
       closePwModal();

@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 import logging
 from pathlib import Path
+import re
 from typing import Any, Callable, Literal
 
 import pandas as pd
@@ -15,6 +16,10 @@ from src.db.sqlite_client import get_sqlite_connection, init_sqlite
 from src.llm.client import chat_completion_json, get_llm_config
 
 logger = logging.getLogger(__name__)
+
+
+def _normalize_quote_text(s: str) -> str:
+    return re.sub(r"\s+", "", str(s or ""))
 
 
 class AnnouncementAuditSchema(BaseModel):
@@ -148,10 +153,15 @@ def audit_announcement_with_llm(
     if not parsed:
         return None
     try:
-        return AnnouncementAuditSchema.model_validate(parsed)
+        verdict = AnnouncementAuditSchema.model_validate(parsed)
     except Exception as exc:
         logger.warning("Announcement audit schema validation failed for %s: %s", fund_code, exc)
         return None
+    haystack = _normalize_quote_text(f"{title}\n{excerpt}")
+    if _normalize_quote_text(verdict.evidence_quote) not in haystack:
+        logger.warning("Announcement audit quote not found in source for %s: %s", fund_code, verdict.evidence_quote[:40])
+        return None
+    return verdict
 
 
 def review_events_with_llm(
@@ -191,6 +201,7 @@ def review_events_with_llm(
     fetch_text = text_fetcher or fetch_document_text
     audit_fn = llm_auditor or audit_announcement_with_llm
 
+    attempted = 0
     new_audits = 0
     cache_hits = 0
     cleared = 0
@@ -225,7 +236,8 @@ def review_events_with_llm(
         audit_rec = cached_map.get((fc, ev_key))
         if audit_rec is not None:
             cache_hits += 1
-        elif max_new_audits <= 0 or new_audits < max_new_audits:
+        elif max_new_audits <= 0 or attempted < max_new_audits:
+            attempted += 1
             try:
                 body_txt = fetch_text(art_id, is_periodic_report=False, max_chars=2400) if art_id else ""
                 verdict = audit_fn(fc, ev_date_str, title, body_txt)
@@ -290,6 +302,7 @@ def review_events_with_llm(
     out_df.attrs.update(orig_attrs)
     return out_df, {
         "skipped": False,
+        "attempted": attempted,
         "audited": new_audits,
         "cached": cache_hits,
         "cleared": cleared,
