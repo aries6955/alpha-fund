@@ -26,3 +26,5 @@ services:
     volumes:
       - ./data:/app/data
     mem_limit: 1536m
+    cpus: 2.0
+    pids_limit: 512
