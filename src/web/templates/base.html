@@ -4,284 +4,349 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>{% block title %}基金推荐与预警助手 · AmberFund{% endblock %}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Wix+Madefor+Display:wght@500;600;700&family=Instrument+Sans:wght@400;500;600;700&family=Red+Hat+Mono:wght@500;600;700&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>
   <style>
     :root {
+      /* AmberFund — Light Financial Amber tokens (synced from Stitch DESIGN.md) */
       --primary: #903F00;
-      --primary-hover: #B45309;
-      --primary-soft: #FFEDE5;
-      --gold: #FE932C;
-      --gold-dark: #904D00;
-      --teal: #00625B;
-      --teal-soft: #E6F4F2;
-      --gain: #BF0715;
-      --gain-soft: #FFE8E6;
-      --loss: #006E2D;
-      --loss-soft: #E6F4EC;
+      --on-primary: #FFFFFF;
+      --primary-container: #B45309;
+      --on-primary-container: #FFF1EB;
+      --secondary: #904D00;
+      --secondary-container: #FE932C;
+      --on-secondary-container: #663500;
+      --tertiary: #00625B;
+      --tertiary-soft: #E6F4F2;
+      --tertiary-container: #1B7C74;
+      --error: #BF0715;
+      --error-container: #FFDAD6;
+      --on-error-container: #93000B;
+
       --bg: #FFF8F5;
-      --surface: #FFFFFF;
+      --surface: #FFF8F5;
+      --surface-lowest: #FFFFFF;
       --surface-low: #FCF2EB;
       --surface-mid: #F6ECE6;
       --surface-high: #F0E6E0;
-      --outline: #897267;
-      --outline-variant: #DDC1B3;
-      --border-soft: #EAE1DA;
+      --surface-highest: #EAE1DA;
+      --surface-dim: #E2D8D2;
+
       --text: #1F1B17;
       --text-secondary: #564338;
       --muted: #7C685C;
+      --outline: #897267;
+      --outline-variant: #DDC1B3;
+      --border-soft: #EAE1DA;
+      --inverse-surface: #342F2B;
+      --inverse-on-surface: #F9EFE8;
+
+      /* China A-share semantics: Red = Gain/Strong, Green = Loss/Weak */
+      --gain: #BF0715;
+      --gain-container: #FFDAD6;
+      --on-gain-container: #410002;
+      --loss: #006E2D;
+      --loss-container: #E6F4EC;
+      --loss-container-bright: #7FFC97;
+      --on-loss-container: #002109;
+      --amber-tint: #FFEDE5;
+
+      /* Radii & Motion */
       --radius-sm: 6px;
-      --radius: 12px;
+      --radius: 8px;
+      --radius-md: 12px;
       --radius-lg: 16px;
+      --radius-full: 9999px;
       --shadow-sm: 0 1px 2px rgba(144, 63, 0, 0.04);
-      --shadow-active: 0 4px 16px rgba(144, 63, 0, 0.07);
+      --shadow-active: 0 6px 20px rgba(144, 63, 0, 0.07);
+      --ease-state: 120ms ease-out;
+      --ease-enter: 220ms cubic-bezier(0.2, 0, 0, 1);
+
+      /* Typography */
+      --font-display: "Wix Madefor Display", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      --font-body: "Instrument Sans", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      --font-mono: "Red Hat Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans SC", monospace;
     }
-    * { box-sizing: border-box; }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    html, body { margin: 0; padding: 0; }
     body {
-      margin: 0;
-      font-family: "Lato", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      font-family: var(--font-body);
       background: var(--bg);
       color: var(--text);
       line-height: 1.5;
       font-size: 14px;
       -webkit-font-smoothing: antialiased;
     }
+    ::selection { background: var(--amber-tint); color: var(--primary); }
 
-    /* Plan B Workbench Shell */
-    .shell {
-      display: flex;
-      min-height: 100vh;
+    .font-display, .font-headline {
+      font-family: var(--font-display);
+      letter-spacing: -0.02em;
     }
-    .sidebar {
-      width: 228px;
-      flex-shrink: 0;
-      background: var(--surface-low);
-      border-right: 1px solid var(--border-soft);
-      padding: 18px 14px 16px;
-      display: flex;
-      flex-direction: column;
+    .mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+    .tabular { font-variant-numeric: tabular-nums; }
+
+    /* Shell: Top Integrated Navigation Bar + Main + Footer */
+    .shell { min-height: 100vh; display: flex; flex-direction: column; }
+
+    .topbar {
+      background: var(--surface-lowest);
+      border-bottom: 1px solid var(--outline-variant);
       position: sticky;
       top: 0;
-      height: 100vh;
-      overflow-y: auto;
-      overflow-x: hidden;
+      z-index: 40;
     }
+    .topbar-inner {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 0 32px;
+      height: 64px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .topbar-left { display: flex; align-items: center; gap: 24px; min-width: 0; }
     .brand {
       display: flex;
       align-items: center;
       gap: 10px;
       text-decoration: none;
       color: var(--text);
-      padding: 4px 6px 18px;
-    }
-    .brand-icon {
-      width: 34px;
-      height: 34px;
-      border-radius: 10px;
-      background: linear-gradient(135deg, #903F00, #B45309);
-      color: #FFFFFF;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-weight: 800;
-      font-size: 15px;
       flex-shrink: 0;
-      box-shadow: 0 2px 8px rgba(144, 63, 0, 0.22);
     }
-    .brand-name { font-size: 15px; font-weight: 700; line-height: 1.25; }
-    .brand-sub { font-size: 11px; color: var(--muted); display: block; margin-top: 1px; }
-
-    .side-nav { display: flex; flex-direction: column; gap: 4px; }
-    .nav-item {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 9px 12px;
-      border-radius: 9px;
-      color: var(--text-secondary);
-      text-decoration: none;
-      font-size: 13.5px;
-      font-weight: 500;
-      border: 1px solid transparent;
-      transition: all 0.12s ease;
+    .brand-logo {
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      object-fit: contain;
+      flex-shrink: 0;
+      background: #fff;
     }
-    .nav-item:hover {
-      background: var(--surface-mid);
+    .brand-name {
+      font-family: var(--font-display);
+      font-size: 18px;
+      font-weight: 600;
+      line-height: 1.2;
+      white-space: nowrap;
       color: var(--text);
     }
-    .nav-item.active {
-      background: var(--surface);
-      color: var(--primary);
-      font-weight: 700;
-      border-color: var(--outline-variant);
-      box-shadow: var(--shadow-sm);
-    }
-    .nav-left { display: flex; align-items: center; gap: 8px; }
-    .nav-dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 999px;
-      background: var(--outline-variant);
-      flex-shrink: 0;
-    }
-    .nav-item.active .nav-dot { background: var(--primary); }
-    .nav-pill {
-      font-size: 11px;
-      font-weight: 700;
-      padding: 1px 7px;
-      border-radius: 999px;
-      background: var(--surface-high);
-      color: var(--text-secondary);
-      font-variant-numeric: tabular-nums;
-    }
-    .nav-pill.red { background: var(--gain-soft); color: var(--gain); }
 
-    .side-card {
-      margin-top: 20px;
-      background: var(--surface);
-      border: 1px solid var(--border-soft);
-      border-radius: var(--radius);
-      padding: 12px 13px;
-    }
-    .side-card-title { font-size: 11.5px; color: var(--muted); font-weight: 600; margin-bottom: 9px; }
-    .side-stat-row {
-      display: flex;
-      justify-content: space-between;
+    .topnav { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+    .nav-tab {
+      display: inline-flex;
       align-items: center;
-      font-size: 13px;
-      padding: 4px 0;
-    }
-    .side-stat-val {
-      font-weight: 800;
-      font-variant-numeric: tabular-nums;
-      color: var(--primary);
+      gap: 6px;
+      padding: 7px 14px;
+      border-radius: var(--radius);
+      color: var(--text-secondary);
+      text-decoration: none;
       font-size: 14px;
+      font-weight: 600;
+      white-space: nowrap;
+      transition: background var(--ease-state), color var(--ease-state);
     }
-    .side-stat-val.ok { color: var(--loss); }
-    .side-stat-val.warn { color: var(--gain); }
-
-    .side-footer {
-      margin-top: auto;
-      padding-top: 16px;
+    .nav-tab:hover {
+      background: var(--surface-low);
+      color: var(--text);
     }
-    .side-disclaimer {
+    .nav-tab.active {
+      background: var(--amber-tint);
+      color: var(--primary);
+    }
+    .nav-tab svg { width: 17px; height: 17px; flex-shrink: 0; }
+    .nav-count {
+      font-family: var(--font-mono);
       font-size: 11px;
-      color: var(--muted);
-      line-height: 1.45;
-      margin-top: 10px;
-      padding: 0 2px;
+      font-weight: 700;
+      padding: 0 6px;
+      border-radius: var(--radius-full);
+      background: var(--surface-mid);
+      color: var(--text-secondary);
+      line-height: 18px;
+    }
+    .nav-count.red { background: var(--error-container); color: var(--error); }
+
+    .topbar-right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+    .topbar-date {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      margin-right: 4px;
+      font-variant-numeric: tabular-nums;
     }
 
-    /* Main Content Area */
-    .main-wrap {
+    .main-container {
       flex: 1;
-      min-width: 0;
-      display: flex;
-      flex-direction: column;
+      max-width: 1280px;
+      width: 100%;
+      margin: 0 auto;
+      padding: 28px 32px 44px;
     }
-    .topbar {
-      height: 58px;
-      padding: 0 26px;
-      border-bottom: 1px solid var(--border-soft);
-      background: rgba(255, 248, 245, 0.92);
-      backdrop-filter: blur(8px);
+
+    .site-footer {
+      border-top: 1px solid var(--outline-variant);
+      background: var(--surface-low);
+      padding: 15px 0;
+    }
+    .footer-inner {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 0 32px;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      position: sticky;
-      top: 0;
-      z-index: 40;
-    }
-    .topbar-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap; }
-    .page-title { font-size: 18px; font-weight: 700; color: var(--text); margin: 0; }
-    .topbar-right { display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--muted); flex-wrap: wrap; }
-    .sep { color: var(--outline-variant); }
-    main {
-      padding: 20px 26px 40px;
-      max-width: 1280px;
-      width: 100%;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      flex-wrap: wrap;
     }
 
+    /* Surfaces & Cards */
     .card {
-      background: var(--surface);
+      background: var(--surface-lowest);
       border: 1px solid var(--outline-variant);
-      border-radius: var(--radius);
-      padding: 16px 18px;
-      margin-bottom: 14px;
+      border-radius: var(--radius-md);
+      padding: 20px 22px;
+      margin-bottom: 16px;
       box-shadow: var(--shadow-sm);
     }
+    .card-lg { border-radius: var(--radius-lg); }
     .card-soft {
       background: var(--surface-low);
       border: 1px solid var(--border-soft);
-      border-radius: 10px;
-      padding: 11px 14px;
+      border-radius: var(--radius);
+      padding: 12px 14px;
     }
 
+    /* Typography helpers */
+    .muted { color: var(--muted); font-size: 12px; }
+    .subtle { color: var(--text-secondary); font-size: 13.5px; }
+    .eyebrow {
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--primary);
+    }
+
+    /* Badges */
     .badge {
       display: inline-flex;
       align-items: center;
-      gap: 4px;
+      gap: 5px;
       padding: 2px 9px;
-      border-radius: 999px;
-      font-size: 11.5px;
-      font-weight: 700;
+      border-radius: var(--radius-full);
+      font-size: 12px;
+      font-weight: 600;
+      line-height: 18px;
       white-space: nowrap;
     }
-    .badge-amber { background: var(--primary-soft); color: var(--primary); }
-    .badge-stone { background: var(--surface-mid); color: var(--text-secondary); }
-    .badge-teal { background: var(--teal-soft); color: var(--teal); }
-    .badge-red { background: var(--gain-soft); color: var(--gain); }
-    .badge-green { background: var(--loss-soft); color: var(--loss); }
+    .badge-sm { border-radius: var(--radius-sm); padding: 2px 8px; }
+    .badge-amber { background: var(--amber-tint); color: var(--primary); }
+    .badge-stone { background: var(--surface-low); color: var(--text-secondary); border: 1px solid var(--border-soft); }
+    .badge-teal { background: var(--tertiary-soft); color: var(--tertiary); }
+    .badge-red { background: var(--error-container); color: var(--on-error-container); }
+    .badge-green { background: var(--loss-container); color: var(--loss); }
     .badge-yellow { background: #FFF2DC; color: #904D00; border: 1px solid #F3D1A0; }
-
-    .muted { color: var(--muted); font-size: 12px; }
-    .subtle { color: var(--text-secondary); font-size: 13px; }
-    .mono {
-      font-family: "Spline Sans Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-variant-numeric: tabular-nums;
-    }
+    .dot { width: 6px; height: 6px; border-radius: var(--radius-full); display: inline-block; flex-shrink: 0; }
+    .dot-green { background: var(--loss); }
+    .dot-yellow { background: var(--secondary-container); }
+    .dot-red { background: var(--error); }
 
     /* Buttons */
     .btn {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 5px;
+      gap: 6px;
       border: 1px solid var(--outline-variant);
-      background: var(--surface);
-      color: var(--text-secondary);
-      padding: 6px 12px;
-      border-radius: 8px;
+      background: var(--surface-lowest);
+      color: var(--text);
+      padding: 7px 13px;
+      border-radius: var(--radius);
+      font-family: var(--font-body);
       font-size: 12.5px;
       font-weight: 600;
       cursor: pointer;
       text-decoration: none;
-      transition: all 0.12s ease;
       white-space: nowrap;
+      transition: background var(--ease-state), color var(--ease-state), border-color var(--ease-state);
     }
-    .btn:hover { background: var(--surface-low); color: var(--text); border-color: var(--outline); }
+    .btn:hover { background: var(--surface-low); border-color: var(--outline); }
     .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn svg { width: 15px; height: 15px; flex-shrink: 0; }
     .btn-primary {
       background: var(--primary);
-      color: #FFFFFF;
+      color: var(--on-primary);
       border-color: var(--primary);
     }
-    .btn-primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); color: #FFFFFF; }
-    .btn-xs { padding: 2px 7px; font-size: 11px; border-radius: 6px; font-weight: 600; }
+    .btn-primary:hover {
+      background: var(--primary-container);
+      border-color: var(--primary-container);
+      color: var(--on-primary);
+    }
+    .btn-xs { padding: 2px 8px; font-size: 11px; border-radius: var(--radius-sm); }
 
-    input[type="text"], input[type="number"], input[type="password"], select {
+    /* Segmented Tabs */
+    .seg-group {
+      display: inline-flex;
+      align-items: center;
+      background: var(--surface-low);
       border: 1px solid var(--outline-variant);
-      border-radius: 8px;
-      padding: 6px 10px;
+      border-radius: var(--radius);
+      padding: 2px;
+      gap: 2px;
+      flex-wrap: wrap;
+    }
+    .seg-item {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 10px;
+      border-radius: var(--radius-sm);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      text-decoration: none;
+      border: none;
+      background: transparent;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background var(--ease-state), color var(--ease-state);
+    }
+    .seg-item:hover { color: var(--text); }
+    .seg-item.active {
+      background: var(--surface-lowest);
+      color: var(--primary);
+      font-weight: 700;
+      box-shadow: 0 1px 2px rgba(31, 27, 23, 0.06);
+    }
+
+    /* Form Controls */
+    input[type="text"], input[type="search"], input[type="number"], input[type="password"], select {
+      border: 1px solid var(--outline-variant);
+      border-radius: var(--radius);
+      padding: 7px 11px;
+      font-family: var(--font-body);
       font-size: 13px;
-      background: var(--surface);
+      background: var(--surface-lowest);
       color: var(--text);
       outline: none;
+      transition: border-color var(--ease-state), box-shadow var(--ease-state);
     }
     input:focus, select:focus {
       border-color: var(--primary);
-      box-shadow: 0 0 0 3px rgba(144, 63, 0, 0.10);
+      box-shadow: 0 0 0 3px rgba(144, 63, 0, 0.12);
     }
 
     /* Plain-Chinese Tooltip */
@@ -301,13 +366,14 @@
       transform: translateX(-50%);
       width: max-content;
       max-width: 260px;
-      background: #342F2B;
-      color: #F9EFE8;
+      background: var(--inverse-surface);
+      color: var(--inverse-on-surface);
+      font-family: var(--font-body);
       font-size: 12px;
       font-weight: 400;
       line-height: 1.45;
       padding: 8px 11px;
-      border-radius: 8px;
+      border-radius: var(--radius);
       box-shadow: 0 10px 24px rgba(31, 27, 23, 0.22);
       white-space: normal;
       text-align: left;
@@ -319,138 +385,172 @@
     .tip:hover::after, .tip:focus::after { opacity: 1; visibility: visible; }
 
     /* Tables */
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { padding: 11px 12px; border-bottom: 1px solid var(--border-soft); text-align: left; vertical-align: middle; }
-    th { background: var(--surface-low); color: var(--text-secondary); font-weight: 700; font-size: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th, td { padding: 12px 14px; border-bottom: 1px solid var(--outline-variant); text-align: left; vertical-align: middle; }
+    th { background: var(--surface-low); color: var(--text-secondary); font-weight: 600; font-size: 12px; white-space: nowrap; }
     tr:last-child td { border-bottom: none; }
-    tbody tr:hover td { background: #FFFBF8; }
+    tbody tr:hover td { background: rgba(252, 242, 235, 0.6); }
     .num { text-align: right; font-variant-numeric: tabular-nums; }
     .table-wrap { overflow-x: auto; }
 
-    /* Capability Bars */
-    .bar-track { width: 100%; height: 6px; background: var(--surface-high); border-radius: 999px; overflow: hidden; }
-    .bar-fill { height: 100%; border-radius: 999px; }
+    /* Progress Bars */
+    .bar-track { width: 100%; height: 4px; background: var(--surface-high); border-radius: var(--radius-full); overflow: hidden; }
+    .bar-track-md { height: 8px; }
+    .bar-fill { height: 100%; border-radius: var(--radius-full); }
+
+    /* Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(52, 47, 43, 0.42);
+      z-index: 150;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .modal-card {
+      background: var(--surface-lowest);
+      border: 1px solid var(--outline-variant);
+      border-radius: var(--radius-lg);
+      max-width: 500px;
+      width: 100%;
+      padding: 24px;
+      box-shadow: 0 20px 50px rgba(31, 27, 23, 0.2);
+    }
 
     /* Toast */
     #toast {
       position: fixed;
-      right: 22px;
-      bottom: 22px;
-      background: #342F2B;
-      color: #F9EFE8;
-      padding: 9px 15px;
-      border-radius: 9px;
+      top: 78px;
+      right: 28px;
+      background: var(--inverse-surface);
+      color: var(--inverse-on-surface);
+      padding: 10px 16px;
+      border-radius: var(--radius);
       font-size: 13px;
+      font-weight: 600;
       opacity: 0;
       pointer-events: none;
-      transition: opacity 0.16s ease;
+      transform: translateY(-4px);
+      transition: opacity 0.16s ease, transform 0.16s ease;
       z-index: 300;
+      box-shadow: 0 10px 24px rgba(31, 27, 23, 0.2);
     }
-    #toast.show { opacity: 1; }
+    #toast.show { opacity: 1; transform: translateY(0); }
     #toast.ok { background: var(--primary); color: #fff; }
     #toast.err { background: var(--gain); color: #fff; }
 
-    @media (max-width: 960px) {
-      .shell { flex-direction: column; }
-      .sidebar {
-        width: 100%;
-        height: auto;
-        position: static;
-        border-right: none;
-        border-bottom: 1px solid var(--border-soft);
-        padding: 12px 14px;
-      }
-      .side-nav { flex-direction: row; flex-wrap: wrap; }
-      .side-card, .side-footer { display: none; }
-      .topbar { padding: 0 14px; height: auto; min-height: 52px; padding-top: 8px; padding-bottom: 8px; }
-      main { padding: 14px 14px 36px; }
+    /* Two-column Grids */
+    .grid-7-5 { display: grid; grid-template-columns: minmax(0, 7fr) minmax(320px, 5fr); gap: 36px; align-items: start; }
+    .grid-8-4 { display: grid; grid-template-columns: minmax(0, 8fr) minmax(290px, 4fr); gap: 24px; align-items: start; }
+
+    /* Responsive */
+    @media (max-width: 1120px) {
+      .topbar-inner { padding: 0 18px; }
+      .main-container { padding: 20px 18px 36px; }
+      .footer-inner { padding: 0 18px; }
+      .grid-7-5, .grid-8-4 { grid-template-columns: 1fr; gap: 20px; }
+    }
+    @media (max-width: 900px) {
+      .topbar-inner { height: auto; padding: 10px 14px; flex-wrap: wrap; gap: 10px; }
+      .topbar-left { flex-wrap: wrap; gap: 10px; width: 100%; justify-content: space-between; }
+      .topnav { width: 100%; overflow-x: auto; padding-bottom: 2px; }
+      .topbar-right { width: 100%; justify-content: flex-end; flex-wrap: wrap; }
     }
   </style>
 </head>
 <body>
   <div class="shell">
-    <!-- Left Sidebar (Stitch Plan B) -->
-    <aside class="sidebar">
-      <a class="brand" href="/">
-        <div class="brand-icon">基</div>
-        <div>
-          <span class="brand-name">基金推荐与预警</span>
-          <span class="brand-sub">浅色工作台 · 个人版</span>
-        </div>
-      </a>
-
-      <nav class="side-nav">
-        <a href="/" class="nav-item {% if active_nav == 'dashboard' %}active{% endif %}">
-          <span class="nav-left"><span class="nav-dot"></span>今日推荐</span>
-        </a>
-        <a href="/tracking" class="nav-item {% if active_nav == 'tracking' %}active{% endif %}">
-          <span class="nav-left"><span class="nav-dot"></span>关注与预警</span>
-          <span class="nav-pill {% if sidebar and sidebar.red_count > 0 %}red{% endif %}">{{ sidebar.active_count if sidebar else 0 }}</span>
-        </a>
-        <a href="/vetos" class="nav-item {% if active_nav == 'vetos' %}active{% endif %}">
-          <span class="nav-left"><span class="nav-dot"></span>避雷记录</span>
-          <span class="nav-pill">{{ sidebar.veto_count if sidebar else 0 }}</span>
-        </a>
-        <a href="/system" class="nav-item {% if active_nav == 'system' %}active{% endif %}">
-          <span class="nav-left"><span class="nav-dot"></span>控制中心</span>
-          <span class="muted" style="font-size:11px;">🔒</span>
-        </a>
-      </nav>
-
-      <div class="side-card">
-        <div class="side-card-title">今日安全巡检</div>
-        <div class="side-stat-row">
-          <span class="subtle">已避雷基金</span>
-          <span class="side-stat-val">{{ sidebar.veto_count if sidebar else 0 }} 只</span>
-        </div>
-        <div class="side-stat-row">
-          <span class="subtle">红灯预警</span>
-          <span class="side-stat-val {% if sidebar and sidebar.red_count > 0 %}warn{% else %}ok{% endif %}">{{ sidebar.red_count if sidebar else 0 }}</span>
-        </div>
-        <div style="margin-top:10px;">
-          <span class="tip btn" tabindex="0" style="width:100%; background:var(--surface-low); border-color:var(--border-soft); font-size:12px;" data-tip="1. 仅从开放式主动股票/混合基金里筛选（剔除债基、ETF和低波伪债基）；2. 按独立赚钱、跑赢同类、抗跌修复打分；3. 主动跳过最前 5% 过热冠军及限购/自购/拥挤基金。">
-            选基规则说明
-          </span>
-        </div>
-      </div>
-
-      <div class="side-footer">
-        <a href="/system#sync-panel" class="btn btn-primary" style="width:100%; padding:9px 10px;">
-          刷新数据（管理员）
-        </a>
-        <div class="side-disclaimer">
-          仅提供基金筛选参考与风险提醒，不涉及自动交易或仓位建议。虚线词悬停可看白话说明。
-        </div>
-      </div>
-    </aside>
-
-    <!-- Main Column -->
-    <div class="main-wrap">
-      <header class="topbar">
+    <!-- Integrated Top Navigation Bar (Stitch AmberFund v2) -->
+    <header class="topbar">
+      <div class="topbar-inner">
         <div class="topbar-left">
-          <h1 class="page-title">{% block page_title %}今日推荐工作台{% endblock %}</h1>
-          {% block topbar_badge %}{% endblock %}
+          <a class="brand" href="/">
+            <img class="brand-logo" src="/static/amber_mark_logo.jpg" alt="基金推荐与预警助手 Logo" />
+            <span class="brand-name">基金推荐与预警助手</span>
+          </a>
+
+          <nav class="topnav" aria-label="顶部主导航">
+            <a href="/" class="nav-tab {% if active_nav == 'dashboard' %}active{% endif %}" {% if active_nav == 'dashboard' %}aria-current="page"{% endif %}>
+              <svg viewBox="0 0 24 24" fill="{% if active_nav == 'dashboard' %}currentColor{% else %}none{% endif %}" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2l2.9 6.26L22 9.27l-5 4.87L18.18 22 12 18.56 5.82 22 7 14.14l-5-4.87 7.1-1.01L12 2z"/></svg>
+              <span>今日推荐</span>
+            </a>
+            <a href="/tracking" class="nav-tab {% if active_nav == 'tracking' %}active{% endif %}" {% if active_nav == 'tracking' %}aria-current="page"{% endif %}>
+              <svg viewBox="0 0 24 24" fill="{% if active_nav == 'tracking' %}currentColor{% else %}none{% endif %}" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+              <span>关注与预警</span>
+              {% if sidebar and sidebar.active_count > 0 %}
+                <span class="nav-count {% if sidebar.red_count > 0 %}red{% endif %}">{{ sidebar.active_count }}</span>
+              {% endif %}
+            </a>
+            <a href="/vetos" class="nav-tab {% if active_nav == 'vetos' %}active{% endif %}" {% if active_nav == 'vetos' %}aria-current="page"{% endif %}>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m14.5 9.5-5 5"/><path d="m9.5 9.5 5 5"/></svg>
+              <span>避雷记录</span>
+              {% if sidebar and sidebar.veto_count > 0 %}
+                <span class="nav-count">{{ sidebar.veto_count }}</span>
+              {% endif %}
+            </a>
+            <a href="/system" class="nav-tab {% if active_nav == 'system' %}active{% endif %}" {% if active_nav == 'system' %}aria-current="page"{% endif %} title="仅管理员密码登录后进入">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{% if active_nav == 'system' and is_admin %}<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>{% else %}<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>{% endif %}</svg>
+              <span>控制中心</span>
+            </a>
+          </nav>
         </div>
+
         <div class="topbar-right">
           {% block topbar_right %}
-            <span>已避雷 <strong style="color:var(--text);">{{ sidebar.veto_count if sidebar else 0 }}</strong> 只</span>
-            <span class="sep">|</span>
-            <span>红灯预警 <strong style="color:{% if sidebar and sidebar.red_count > 0 %}var(--gain){% else %}var(--loss){% endif %};">{{ sidebar.red_count if sidebar else 0 }}</strong></span>
             {% if sidebar and sidebar.latest_date %}
-              <span class="sep">|</span>
-              <span>数据日期 <strong style="color:var(--text);">{{ sidebar.latest_date }}</strong></span>
+              <span class="topbar-date">数据日期 {{ sidebar.latest_date }}</span>
             {% endif %}
+            <button type="button" class="btn" onclick="openRulesModal()">
+              <svg viewBox="0 0 24 24" fill="none" stroke="var(--primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+              <span>选基规则说明</span>
+            </button>
+            <a href="/system#sync-panel" class="btn btn-primary">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
+              <span>刷新数据（管理员）</span>
+            </a>
           {% endblock %}
         </div>
-      </header>
-      <main>
-        {% block content %}{% endblock %}
-      </main>
+      </div>
+    </header>
+
+    <main class="main-container">
+      {% block content %}{% endblock %}
+    </main>
+
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <span>仅提供基金筛选参考与风险提醒，不涉及自动交易或仓位建议。虚线词悬停可看白话说明。</span>
+        <span class="mono" style="font-weight:500;">AmberFund · 浅色工作台</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- 选基规则说明弹窗（白话版） -->
+  <div id="rules-modal" class="modal-backdrop" hidden onclick="if(event.target===this) closeRulesModal()">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="rules-modal-title">
+      <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:14px;">
+        <h3 id="rules-modal-title" class="font-display" style="margin:0; font-size:20px; font-weight:600;">选基规则说明（白话版）</h3>
+        <button type="button" class="btn btn-xs" onclick="closeRulesModal()" aria-label="关闭" style="padding:5px 8px;">✕</button>
+      </div>
+      <div style="display:flex; flex-direction:column; gap:12px; color:var(--text-secondary); font-size:14px; line-height:1.6;">
+        <p style="margin:0;"><strong style="color:var(--text);">1. 先划安全池：</strong>仅从开放式主动股票型、偏股混合型、高仓位灵活配置型基金中筛选，并用滚动 242 交易日年化波动率 ≥ 12% 剔除伪债基 / ETF / 债基 / C/E/I 重复份额。</p>
+        <p style="margin:0;"><strong style="color:var(--text);">2. 三维能力打分：</strong>综合「独立赚钱（ETF 拟合纯 Alpha）」「跑赢同类（同类复制残差）」「抗跌修复（反向平均回撤面积）」三项 120–242 日低换手因子。</p>
+        <p style="margin:0;"><strong style="color:var(--text);">3. 排除高风险（一票否决）：</strong>跳过得分前 5% 过热冠军，剔除近 40 日限购、近 60 日自购、板块拥挤极值、季报 AI 排雷异常及公告未能核验的基金（今日已避雷 {{ sidebar.veto_count if sidebar else 0 }} 只）。</p>
+        <p style="margin:0;"><strong style="color:var(--text);">4. 市场温度仅作参考：</strong>17 行业相对 60 日均线占比与沪深 300 放量信号只用于展示大环境冷暖，不会在熊市停推基金。</p>
+      </div>
+      <div style="display:flex; justify-content:flex-end; margin-top:18px;">
+        <button type="button" class="btn btn-primary" onclick="closeRulesModal()" style="padding:8px 18px;">我知道了</button>
+      </div>
     </div>
   </div>
 
   <div id="toast"></div>
   <script>
+    function openRulesModal() { const m = document.getElementById("rules-modal"); if (m) m.hidden = false; }
+    function closeRulesModal() { const m = document.getElementById("rules-modal"); if (m) m.hidden = true; }
+    document.addEventListener("keydown", function (e) { if (e.key === "Escape") closeRulesModal(); });
     function showToast(msg, kind = "ok") {
       const el = document.getElementById("toast");
       el.textContent = msg;

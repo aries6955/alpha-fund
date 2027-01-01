@@ -1,86 +1,145 @@
 {% extends "base.html" %}
 {% block title %}避雷记录 - 基金推荐与预警助手{% endblock %}
-{% block page_title %}避雷记录{% endblock %}
-{% block topbar_badge %}
-  <span class="badge badge-stone">{{ trade_date or '-' }}</span>
-{% endblock %}
+
 {% block content %}
-  <div class="card" style="padding:12px 16px; display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px;">
-    <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
-      {% for r_code, r_label in [('ALL', '全部'), ('SKIP_TOP5_PCT', '涨太猛'), ('CAP_LIMIT', '限购'), ('SELF_BUY', '自购'), ('GUOXIN_CROWD', '太拥挤'), ('LLM_REPORT_VETO', '季报风险')] %}
-      <a class="btn {% if reason == r_code %}btn-primary{% endif %}" href="/vetos?reason={{ r_code }}&trade_date={{ trade_date or '' }}&q={{ q }}">{{ r_label }}</a>
-      {% endfor %}
-    </div>
-    <form method="get" action="/vetos" style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
-      <input type="hidden" name="reason" value="{{ reason }}" />
-      {% if available_dates %}
-      <select name="trade_date" onchange="this.form.submit()">
-        {% for d in available_dates %}
-          <option value="{{ d }}" {% if d == trade_date %}selected{% endif %}>{{ d }}</option>
-        {% endfor %}
-      </select>
-      {% endif %}
-      <input type="text" name="q" value="{{ q }}" placeholder="名称/代码" style="width:130px;" />
-      <button class="btn btn-primary" type="submit">查</button>
-    </form>
-  </div>
-
-  {% if reason_stats %}
-  <div class="card" style="padding:12px 16px;">
-    <div class="muted" style="margin-bottom:4px;">拦截原因分布（共 {{ reason_stats | sum(attribute='count') }} 只高分基金被挡掉）</div>
-    <div id="veto-dist-chart" style="width:100%; height:130px;"></div>
-  </div>
-  {% endif %}
-
-  <div class="card" style="padding:0; overflow:hidden;">
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>基金名称</th>
-            <th class="num"><span class="tip" tabindex="0" data-tip="被拦截前该基金的原始综合评分，越高说明原本越靠前。">原本得分</span></th>
-            <th>拦截原因</th>
-            <th>说明</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for it in items %}
-          {% set v_meta = veto_zh(it.veto_reason) %}
-          <tr>
-            <td><strong>{{ it.fund_name }}</strong> <span class="mono muted" style="margin-left:5px;">{{ it.fund_code }}</span></td>
-            <td class="num mono muted">{{ '%+.3f' % it.comp3_score }}</td>
-            <td>
-              <span class="tip" tabindex="0" data-tip="{{ v_meta[1] }}">
-                <span class="badge badge-red">{{ v_meta[0] }}</span>
-              </span>
-            </td>
-            <td class="subtle">{{ it.detail }}</td>
-          </tr>
-          {% else %}
-          <tr><td colspan="4" class="muted" style="text-align:center; padding:28px;">暂无拦截记录</td></tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    </div>
-  </div>
-
-  <script>
-    const vetoStats = {{ reason_stats | tojson }};
-    const vEl = document.getElementById("veto-dist-chart");
-    if (typeof echarts !== "undefined" && vEl && vetoStats.length > 0) {
-      const vc = echarts.init(vEl);
-      vc.setOption({
-        tooltip: { trigger: "axis", axisPointer: { type: "shadow" } },
-        grid: { left: 136, right: 24, top: 8, bottom: 20 },
-        xAxis: { type: "value", minInterval: 1 },
-        yAxis: { type: "category", data: vetoStats.map(s => s.name), axisLabel: { fontSize: 12, color: "#564338" } },
-        series: [{
-          type: "bar",
-          barWidth: 16,
-          data: vetoStats.map(s => s.count),
-          itemStyle: { color: "#903F00", borderRadius: [0, 5, 5, 0] }
-        }]
-      });
+  <style>
+    .veto-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+      margin-bottom: 16px;
     }
-  </script>
+    .veto-code-chip {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-low);
+      border: 1px solid var(--outline-variant);
+      color: var(--text);
+    }
+    .dist-row { margin-bottom: 12px; }
+    .dist-row:last-child { margin-bottom: 0; }
+    .dist-head {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12.5px;
+      font-weight: 600;
+      margin-bottom: 5px;
+    }
+  </style>
+
+  <div class="grid-8-4">
+    <!-- Left Column (8 cols): Veto List -->
+    <section aria-label="已避雷基金清单">
+      <div class="veto-head">
+        <div style="flex:1; min-width:240px;">
+          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:4px;">
+            <h1 class="font-display" style="margin:0; font-size:20px; font-weight:600;">避雷记录</h1>
+            <span class="badge badge-red">已避雷 {{ items | length }} 只</span>
+            <span class="mono muted">{{ trade_date or '-' }}</span>
+          </div>
+          <p class="subtle" style="margin:0; font-size:13.5px;">
+            以下高分候选基金触及冠军魔咒截断、限购、自购、板块拥挤极值或季报风险等硬否决条件，系统已自动排除。
+          </p>
+        </div>
+
+        <form method="get" action="/vetos" style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+          <input type="hidden" name="reason" value="{{ reason }}" />
+          {% if available_dates %}
+            <select name="trade_date" onchange="this.form.submit()" style="font-family:var(--font-mono); font-size:12.5px;">
+              {% for d in available_dates %}
+                <option value="{{ d }}" {% if d == trade_date %}selected{% endif %}>{{ d }}</option>
+              {% endfor %}
+            </select>
+          {% endif %}
+          <input type="text" name="q" value="{{ q }}" placeholder="名称或代码…" style="width:130px; font-size:12.5px;" />
+          <button class="btn btn-primary" type="submit">查询</button>
+        </form>
+      </div>
+
+      <div style="margin-bottom:14px;">
+        <div class="seg-group">
+          {% for r_code, r_label in [('ALL', '全部'), ('SKIP_TOP5_PCT', '涨太猛'), ('CAP_LIMIT', '限购'), ('SELF_BUY', '自购'), ('GUOXIN_CROWD', '太拥挤'), ('LLM_REPORT_VETO', '季报风险'), ('EVENT_UNVERIFIED', '公告未核验')] %}
+            <a class="seg-item {% if reason == r_code %}active{% endif %}" href="/vetos?reason={{ r_code }}&trade_date={{ trade_date or '' }}&q={{ q }}">{{ r_label }}</a>
+          {% endfor %}
+        </div>
+      </div>
+
+      <div class="card card-lg" style="padding:0; overflow:hidden; margin-bottom:0;">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>基金名称与代码</th>
+                <th>风险标签</th>
+                <th>白话避雷原因</th>
+                <th class="num"><span class="tip" tabindex="0" data-tip="被拦截前该基金的原始综合评分，越高说明原本越靠前。">原本得分</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for it in items %}
+                {% set v_meta = veto_zh(it.veto_reason) %}
+                <tr>
+                  <td>
+                    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                      <strong class="font-display" style="font-size:14.5px; color:var(--text);">{{ it.fund_name }}</strong>
+                      <span class="veto-code-chip">{{ it.fund_code }}</span>
+                    </div>
+                  </td>
+                  <td style="white-space:nowrap;">
+                    <span class="tip" tabindex="0" data-tip="{{ v_meta[1] }}">
+                      <span class="badge badge-sm {% if it.veto_reason in ['CAP_LIMIT', 'SELF_BUY', 'LLM_REPORT_VETO'] %}badge-red{% else %}badge-amber{% endif %}">{{ v_meta[0] }}</span>
+                    </span>
+                  </td>
+                  <td class="subtle" style="font-size:13px;">{{ it.detail }}</td>
+                  <td class="num mono muted" style="white-space:nowrap;">{{ '%+.3f' % it.comp3_score }}</td>
+                </tr>
+              {% else %}
+                <tr><td colspan="4" class="muted" style="text-align:center; padding:34px;">暂无拦截记录</td></tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Column (4 cols): Distribution + Why Avoid Matters -->
+    <aside aria-label="避雷维度统计">
+      <div class="card card-lg">
+        {% set total_v = reason_stats | sum(attribute='count') if reason_stats else 0 %}
+        <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:14px;">
+          <h2 class="font-display" style="margin:0; font-size:18px; font-weight:600;">避雷维度分布</h2>
+          <span class="mono" style="font-size:12.5px; font-weight:700; color:var(--primary);">共 {{ total_v }} 只</span>
+        </div>
+
+        {% if reason_stats and total_v > 0 %}
+          {% for s in reason_stats %}
+            {% set pct = ([6, (s.count / total_v * 100) | round(0)] | max) %}
+            <div class="dist-row">
+              <div class="dist-head">
+                <span style="color:var(--text-secondary);">{{ s.name }}</span>
+                <span class="mono" style="color:var(--text);">{{ s.count }} 只</span>
+              </div>
+              <div class="bar-track bar-track-md">
+                <div class="bar-fill" style="width:{{ pct }}%; background:{% if loop.index0 % 2 == 0 %}var(--error){% else %}var(--primary){% endif %};"></div>
+              </div>
+            </div>
+          {% endfor %}
+        {% else %}
+          <div class="muted" style="padding:12px 0;">当日暂无分布数据。</div>
+        {% endif %}
+      </div>
+
+      <div class="card card-lg" style="margin-bottom:0;">
+        <h2 class="font-display" style="margin:0 0 8px; font-size:16px; font-weight:700;">为什么避雷比选基更重要？</h2>
+        <p class="subtle" style="margin:0; font-size:13.5px; line-height:1.6;">
+          对于普通个人投资者而言，避开「短期冲顶过热、限购/自购反转、行业过度拥挤、季报基本面异动」的基金，往往比盲目追求冠军排名更能保护本金安全。
+        </p>
+      </div>
+    </aside>
+  </div>
 {% endblock %}

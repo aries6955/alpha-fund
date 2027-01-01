@@ -5,6 +5,7 @@ from collections import Counter
 from pathlib import Path
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from src.config import DUCKDB_PATH, SQLITE_PATH
@@ -35,6 +36,7 @@ from src.web.labels import (
 )
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 _ALLOWED_DATE_TABLES = {"daily_recommendations", "veto_audit_log"}
@@ -111,6 +113,8 @@ def create_app(
         }
     )
     app.include_router(api_router)
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
     @app.get("/", response_class=HTMLResponse)
     def page_dashboard(request: Request, trade_date: str | None = Query(default=None)):
@@ -144,9 +148,11 @@ def create_app(
         request: Request,
         status: str = Query(default="ACTIVE"),
         alert_level: str = Query(default="ALL"),
+        open_code: str | None = Query(default=None, alias="open"),
     ):
         items = api_tracking_list(request=request, status=status, alert_level=alert_level)
         all_active = api_tracking_list(request=request, status="ACTIVE", alert_level="ALL")
+        recent_alerts = api_alerts(request=request, trade_date=None, severity="ALL", fund_code=None)[:8]
         counts = {
             "active": len(all_active),
             "red": sum(1 for x in all_active if x.alert_level == "RED"),
@@ -160,6 +166,8 @@ def create_app(
             context={
                 "active_nav": "tracking",
                 "items": items,
+                "recent_alerts": recent_alerts,
+                "open_code": open_code,
                 "status": status,
                 "alert_level": alert_level,
                 "counts": counts,
