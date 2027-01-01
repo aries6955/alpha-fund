@@ -15,6 +15,7 @@ import time
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from src.config import PipelineCancelled
 from src.db.sqlite_client import get_sqlite_connection, init_sqlite
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
@@ -23,8 +24,9 @@ MAX_LOG_LINES = 60
 STALE_SECONDS = 4 * 3600  # a queued/running job without heartbeat this long is considered dead
 
 _DEFAULT_STATE: dict[str, Any] = {
-    "status": "idle",  # idle | running (queued or executing) | success | error
+    "status": "idle",  # idle | running (queued or executing) | success | error | cancelled
     "queued": False,
+    "stop_requested": False,
     "mode": None,
     "force": True,
     "requested_ts": None,
@@ -100,7 +102,70 @@ def get_job_status(sqlite_path: Path | str) -> dict[str, Any]:
     return state
 
 
-def request_sync_job(sqlite_path: Path | str, mode: str = "quick", force: bool = True) -> tuple[bool, dict[str, Any]]:
+class _StopToken:
+    """Throttled SQLite poller used by the pipeline to detect a Control Center stop request."""
+
+    def __init__(self, sqlite_path: Path | str) -> None:
+        self._path = sqlite_path
+        self._last_check = 0.0
+
+    def check(self) -> None:
+        now = time.monotonic()
+        if now - self._last_check < 0.5:
+            return
+        self._last_check = now
+        try:
+            con = get_sqlite_connection(self._path)
+            try:
+                state = _load(con)
+            finally:
+                con.close()
+        except Exception:
+            return
+        if state.get("stop_requested"):
+            raise PipelineCancelled("用户手动强制停止任务")
+
+
+def request_stop_job(sqlite_path: Path | str) -> tuple[bool, dict[str, Any]]:
+    """Cancel a queued job or request cooperative stop of the running pipeline job."""
+
+    def _fn(state: dict[str, Any]):
+        if state["status"] != "running":
+            return False, None
+        now_ts = time.time()
+        stamp = datetime.now(SHANGHAI_TZ).strftime("%H:%M:%S")
+        logs = list(state.get("logs") or [])
+        if state.get("queued"):
+            logs.append(f"[{stamp}] 已取消排队任务")
+            new = {
+                **state,
+                "status": "cancelled",
+                "queued": False,
+                "stop_requested": False,
+                "heartbeat_ts": now_ts,
+                "finished_at": _now_str(),
+                "duration_sec": 0,
+                "message": "已取消尚未开始的更新任务。",
+                "logs": logs[-MAX_LOG_LINES:],
+            }
+            return True, new
+        if state.get("stop_requested"):
+            return True, None
+        logs.append(f"[{stamp}] 收到强制停止请求，正在取消任务")
+        new = {
+            **state,
+            "stop_requested": True,
+            "heartbeat_ts": now_ts,
+            "message": "正在强制停止任务…",
+            "logs": logs[-MAX_LOG_LINES:],
+        }
+        return True, new
+
+    init_sqlite(sqlite_path)
+    return _mutate(sqlite_path, _fn)
+
+
+def request_sync_job(sqlite_path: Path | str, mode: str = "full", force: bool = True) -> tuple[bool, dict[str, Any]]:
     """Enqueue a sync request. Returns (accepted, state). Rejected while another job is queued/running."""
 
     def _fn(state: dict[str, Any]):
@@ -173,7 +238,7 @@ def run_pending_job(duckdb_path: Path | str, sqlite_path: Path | str) -> bool:
     init_sqlite(sqlite_path)
 
     def _claim(state: dict[str, Any]):
-        if state["status"] == "running" and state.get("queued") and not _is_stale(state):
+        if state["status"] == "running" and state.get("queued") and not state.get("stop_requested") and not _is_stale(state):
             new = {
                 **state,
                 "queued": False,
@@ -193,6 +258,7 @@ def run_pending_job(duckdb_path: Path | str, sqlite_path: Path | str) -> bool:
     limit = 200 if mode == "quick" else None
     t0 = time.time()
     cap = _LogCapture(sqlite_path)
+    stop_token = _StopToken(sqlite_path)
     final: dict[str, Any]
     try:
         from src.data.direct_fetcher import run_sync_and_daily
@@ -208,6 +274,7 @@ def run_pending_job(duckdb_path: Path | str, sqlite_path: Path | str) -> bool:
                 duckdb_path=duckdb_path,
                 sqlite_path=sqlite_path,
                 source="manual",
+                cancel_check=stop_token.check,
             )
         if res.get("stale") or res.get("integrity_failed"):
             final = {
@@ -236,6 +303,21 @@ def run_pending_job(duckdb_path: Path | str, sqlite_path: Path | str) -> bool:
                     "alert_count": res["alert_count"],
                 },
             }
+    except PipelineCancelled:
+        final = {"status": "cancelled", "message": "已强制停止任务，本次未交付新推荐。", "summary": {"cancelled": True}}
+        cap._pending.append("[STOP] 任务已被管理员强制停止")
+        try:
+            from src.db.sqlite_client import record_system_log
+
+            record_system_log(
+                sqlite_path,
+                level="WARN",
+                category="SYNC",
+                title="已强制停止手动更新任务",
+                detail="管理员在控制中心点击了强制停止，本次同步/推荐未完成。",
+            )
+        except Exception:
+            pass
     except Exception as exc:  # noqa: BLE001 - report every failure to the UI
         from src.db.sqlite_client import get_sync_health, record_system_log, set_sync_health
 
@@ -251,7 +333,15 @@ def run_pending_job(duckdb_path: Path | str, sqlite_path: Path | str) -> bool:
     dur = round(time.time() - t0, 1)
 
     def _finish(state: dict[str, Any]):
-        new = {**state, **final, "queued": False, "finished_at": _now_str(), "duration_sec": dur, "heartbeat_ts": time.time()}
+        new = {
+            **state,
+            **final,
+            "queued": False,
+            "stop_requested": False,
+            "finished_at": _now_str(),
+            "duration_sec": dur,
+            "heartbeat_ts": time.time(),
+        }
         return None, new
 
     _mutate(sqlite_path, _finish)

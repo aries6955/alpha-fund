@@ -10,7 +10,7 @@ from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-from src.config import LLM_MAX_DAILY_REPORT_AUDITS, SQLITE_PATH
+from src.config import LLM_MAX_DAILY_REPORT_AUDITS, SQLITE_PATH, PipelineCancelled
 from src.data.calendar import today_shanghai
 from src.data.report_fetcher import fetch_document_text, fetch_jjgg_periodic_reports
 from src.db.sqlite_client import get_sqlite_connection, init_sqlite
@@ -193,6 +193,7 @@ def sync_quarterly_report_audits(
     report_list_fetcher: Callable[..., list[dict[str, Any]]] | None = None,
     document_text_fetcher: Callable[..., str] | None = None,
     llm_auditor: Callable[..., QuarterlyReportAuditSchema | None] | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """
     Incrementally fetch and audit the latest causal periodic report for prioritized funds.
@@ -227,6 +228,8 @@ def sync_quarterly_report_audits(
     seen_codes: set[str] = set()
 
     for raw_code in fund_codes:
+        if cancel_check is not None:
+            cancel_check()
         fc = str(raw_code).strip()
         if not fc or fc in seen_codes:
             continue
@@ -267,6 +270,8 @@ def sync_quarterly_report_audits(
             audited += 1
             if result.triggers_hard_veto():
                 vetoed += 1
+        except PipelineCancelled:
+            raise
         except Exception as exc:
             failed += 1
             logger.warning("Periodic report audit failed for %s: %s", fc, exc)

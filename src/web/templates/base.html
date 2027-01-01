@@ -335,7 +335,7 @@
     }
 
     /* Form Controls */
-    input[type="text"], input[type="search"], input[type="number"], input[type="password"], select {
+    input[type="text"], input[type="search"], input[type="number"], input[type="password"], input[type="url"], select {
       border: 1px solid var(--outline-variant);
       border-radius: var(--radius);
       padding: 7px 11px;
@@ -540,14 +540,6 @@
             {% if sidebar and sidebar.latest_date %}
               <span class="topbar-date">数据日期 {{ sidebar.latest_date }}</span>
             {% endif %}
-            <button type="button" class="btn" onclick="openRulesModal()">
-              <svg viewBox="0 0 24 24" fill="none" stroke="var(--primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
-              <span>选基规则说明</span>
-            </button>
-            <a href="/system#sync-panel" class="btn btn-primary">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
-              <span>刷新数据（管理员）</span>
-            </a>
           {% endblock %}
         </div>
       </div>
@@ -575,7 +567,7 @@
             {% if active_nav != 'system' %}
               <a href="/system#important-logs" class="btn btn-primary">前往控制中心查看日志 / 重试</a>
             {% else %}
-              <a href="#important-logs" class="btn">查看重要日志</a>
+              <a href="#important-logs" class="btn">查看日志</a>
             {% endif %}
           </div>
         </div>
@@ -591,30 +583,8 @@
     </footer>
   </div>
 
-  <!-- 选基规则说明弹窗（白话版） -->
-  <div id="rules-modal" class="modal-backdrop" hidden onclick="if(event.target===this) closeRulesModal()">
-    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="rules-modal-title">
-      <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:14px;">
-        <h3 id="rules-modal-title" class="font-display" style="margin:0; font-size:20px; font-weight:600;">选基规则说明（白话版）</h3>
-        <button type="button" class="btn btn-xs" onclick="closeRulesModal()" aria-label="关闭" style="padding:5px 8px;">✕</button>
-      </div>
-      <div style="display:flex; flex-direction:column; gap:12px; color:var(--text-secondary); font-size:14px; line-height:1.6;">
-        <p style="margin:0;"><strong style="color:var(--text);">1. 先划安全池：</strong>仅从开放式主动股票型、偏股混合型、高仓位灵活配置型基金中筛选，并用滚动 242 交易日年化波动率 ≥ 12% 剔除伪债基 / ETF / 债基 / C/E/I 重复份额。</p>
-        <p style="margin:0;"><strong style="color:var(--text);">2. 三维能力打分：</strong>综合「独立赚钱（ETF 拟合纯 Alpha）」「跑赢同类（同类复制残差）」「抗跌修复（反向平均回撤面积）」三项 120–242 日低换手因子。</p>
-        <p style="margin:0;"><strong style="color:var(--text);">3. 排除高风险（一票否决）：</strong>跳过得分前 5% 过热冠军，剔除近 40 日限购、近 60 日自购、板块拥挤极值、季报 AI 排雷异常及公告未能核验的基金（今日已避雷 {{ sidebar.veto_count if sidebar else 0 }} 只）。</p>
-        <p style="margin:0;"><strong style="color:var(--text);">4. 市场温度仅作参考：</strong>17 行业相对 60 日均线占比与沪深 300 放量信号只用于展示大环境冷暖，不会在熊市停推基金。</p>
-      </div>
-      <div style="display:flex; justify-content:flex-end; margin-top:18px;">
-        <button type="button" class="btn btn-primary" onclick="closeRulesModal()" style="padding:8px 18px;">我知道了</button>
-      </div>
-    </div>
-  </div>
-
   <div id="toast"></div>
   <script>
-    function openRulesModal() { const m = document.getElementById("rules-modal"); if (m) m.hidden = false; }
-    function closeRulesModal() { const m = document.getElementById("rules-modal"); if (m) m.hidden = true; }
-    document.addEventListener("keydown", function (e) { if (e.key === "Escape") closeRulesModal(); });
     function showToast(msg, kind = "ok") {
       const el = document.getElementById("toast");
       el.textContent = msg;

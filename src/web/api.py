@@ -25,6 +25,7 @@ from src.db.sqlite_client import (
     record_system_log,
 )
 from src.evolution.ai_reviewer import (
+    format_review_for_ai,
     get_review_report,
     list_review_reports,
     run_and_save_project_review,
@@ -53,7 +54,7 @@ from src.web.auth import (
     verify_admin_password,
     web_setup_allowed,
 )
-from src.web.jobs import get_job_status, request_sync_job
+from src.web.jobs import get_job_status, request_stop_job, request_sync_job
 from src.web.labels import sector_zh
 from src.web.schemas import (
     AlertOut,
@@ -474,7 +475,7 @@ def api_evolution_activate(request: Request, version_id: str):
 
 
 class SyncTriggerRequest(BaseModel):
-    mode: str = Field(default="quick", pattern="^(quick|full)$")
+    mode: str = Field(default="full", pattern="^(quick|full)$")
     force: bool = True
 
 
@@ -492,7 +493,7 @@ class AdminPasswordRequest(BaseModel):
 
 
 class ChangePasswordRequest(BaseModel):
-    current_password: str = Field(..., min_length=1, max_length=128)
+    current_password: str = Field(default="", max_length=128)
     new_password: str = Field(..., min_length=8, max_length=128)
 
 
@@ -570,12 +571,10 @@ def api_auth_logout(response: Response):
 def api_auth_change_password(request: Request, response: Response, body: ChangePasswordRequest):
     require_admin(request)
     sqlite_p, _ = _paths(request)
-    if not verify_admin_password(body.current_password, sqlite_p):
-        raise HTTPException(status_code=401, detail="当前密码不正确。")
     new_pw = body.new_password.strip()
     if len(new_pw) < 8 or new_pw.lower() in PLACEHOLDER_PASSWORDS:
         raise HTTPException(status_code=400, detail="新密码至少 8 位，且不能是常见弱口令。")
-    if new_pw == body.current_password:
+    if verify_admin_password(new_pw, sqlite_p):
         raise HTTPException(status_code=400, detail="新密码不能与当前密码相同。")
     set_db_admin_password(new_pw, sqlite_p)
     issue_admin_cookie(response, sqlite_p)
@@ -634,6 +633,16 @@ def api_system_sync(request: Request, body: SyncTriggerRequest):
     started, state = request_sync_job(sqlite_path=sqlite_p, mode=body.mode, force=body.force)
     if not started:
         raise HTTPException(status_code=409, detail="当前已有更新任务排队或运行中，请等待完成。")
+    return state
+
+
+@router.post("/system/job-stop")
+def api_system_job_stop(request: Request):
+    require_admin(request)
+    sqlite_p, _ = _paths(request)
+    stopped, state = request_stop_job(sqlite_path=sqlite_p)
+    if not stopped:
+        raise HTTPException(status_code=409, detail="当前没有可停止的运行任务。")
     return state
 
 
@@ -747,7 +756,8 @@ def api_system_test_llm(request: Request, body: LLMTestRequest | None = None):
             sqlite_path=sqlite_p,
         )
     else:
-        ok, msg = test_llm_connection()
+        sqlite_p, _ = _paths(request)
+        ok, msg = test_llm_connection(sqlite_path=sqlite_p)
     return {"ok": ok, "message": msg}
 
 
@@ -821,6 +831,7 @@ def api_review_detail(request: Request, review_id: str):
     row = get_review_report(review_id, sqlite_path=sqlite_p)
     if row is None:
         raise HTTPException(status_code=404, detail="未找到该复盘报告。")
+    row["ai_copy_text"] = format_review_for_ai(row)
     return row
 
 

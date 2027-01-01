@@ -2,326 +2,206 @@
 {% block title %}控制中心 - 基金推荐与预警助手{% endblock %}
 
 {% block content %}
+  {% set llm_ready = integration.llm_configured or (integration.llm_api_key_configured and integration.llm_base_url and integration.llm_fast_model) %}
+  {% set latest_rev = reviews[0] if reviews else None %}
+  {% set veto_names = {
+    'SKIP_TOP5_PCT': '近期涨太猛（防追高）',
+    'CAP_LIMIT': '限制大额申购（防过热）',
+    'SELF_BUY': '基金公司自购（历史偏弱）',
+    'GUOXIN_CROWD': '行业过于拥挤（防见顶）',
+    'LLM_REPORT_VETO': '季报发现风险',
+    'EVENT_LLM_RISK': '公告检出重大风险',
+    'EVENT_UNVERIFIED': '公告未能核验（保守回避）'
+  } %}
+  {% set sector_names = {
+    'SEMI_ELEC': '半导体电子', 'AI_COMP': '计算机AI', 'COMM': '通信', 'MEDIA': '传媒',
+    'PHARMA': '医药', 'CONSUMER': '消费', 'LIQUOR': '食品饮料', 'NEW_ENERGY': '新能源车',
+    'PV_POWER': '光伏电力', 'DEFENSE': '军工', 'BANK': '银行', 'SECURITIES': '证券',
+    'INSURANCE': '保险', 'REAL_ESTATE': '地产', 'INFRA': '基建', 'COAL': '煤炭', 'STEEL': '钢铁', 'UNKNOWN': '均衡配置'
+  } %}
   <style>
-    .sys-head {
-      display: flex;
-      align-items: flex-end;
-      justify-content: space-between;
-      gap: 16px;
-      flex-wrap: wrap;
-      margin-bottom: 20px;
-    }
-    .sys-title {
-      font-family: var(--font-display);
-      font-size: 28px;
-      font-weight: 700;
-      line-height: 1.2;
-      letter-spacing: -0.02em;
-      margin: 3px 0 7px;
-      color: var(--text);
-    }
+    .system-page { display: flex; flex-direction: column; gap: 18px; }
+    .sys-panel { margin-bottom: 0; }
+    .sys-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+    .sys-title { font-family: var(--font-display); font-size: 28px; font-weight: 700; line-height: 1.2; letter-spacing: -0.02em; margin: 3px 0 7px; color: var(--text); }
     .sys-head-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .sys-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
-    .sys-stats {
-      display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 14px;
-      margin-bottom: 18px;
-    }
-    .sys-stat {
-      background: var(--surface-lowest);
-      border: 1px solid var(--outline-variant);
-      border-radius: var(--radius-md);
-      padding: 14px 16px;
-      box-shadow: var(--shadow-sm);
-      min-width: 0;
-    }
-    .sys-stat-label {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      color: var(--text-secondary);
-      font-size: 11.5px;
-      font-weight: 700;
-      letter-spacing: 0.04em;
-      text-transform: uppercase;
-    }
-    .sys-stat-val {
-      display: block;
-      margin-top: 6px;
-      font-family: var(--font-display);
-      font-size: 19px;
-      font-weight: 700;
-      color: var(--text);
-      line-height: 1.3;
-      overflow-wrap: anywhere;
-    }
+    /* Overview tiles */
+    .sys-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+    .sys-stat { position: relative; background: var(--surface-lowest); border: 1px solid var(--outline-variant); border-radius: var(--radius-md); padding: 16px 18px; box-shadow: var(--shadow-sm); min-width: 0; overflow: hidden; }
+    .sys-stat::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 3px; background: var(--amber-tint); }
+    .sys-stat-icon { position: absolute; right: 14px; top: 14px; width: 30px; height: 30px; border-radius: 9px; background: var(--surface-low); color: var(--primary); display: grid; place-items: center; }
+    .sys-stat-icon svg { width: 16px; height: 16px; }
+    .sys-stat-label { display: flex; align-items: center; gap: 6px; color: var(--text-secondary); font-size: 11.5px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; padding-right: 36px; }
+    .sys-stat-val { display: block; margin-top: 7px; font-family: var(--font-display); font-size: 19px; font-weight: 700; color: var(--text); line-height: 1.3; overflow-wrap: anywhere; }
     .sys-stat-val.mono { font-size: 15.5px; font-family: var(--font-mono); }
-    .sys-stat-sub {
-      display: block;
-      margin-top: 5px;
-      color: var(--muted);
-      font-size: 12px;
-      line-height: 1.5;
-    }
+    .sys-stat-sub { display: block; margin-top: 5px; color: var(--muted); font-size: 12px; line-height: 1.5; }
 
-    .sys-pair {
-      display: grid;
-      grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
-      gap: 18px;
-      align-items: stretch;
-      margin-bottom: 18px;
-    }
-    .sys-pair > .card {
-      margin-bottom: 0;
-      height: 100%;
-      display: flex;
-      flex-direction: column;
-    }
+    /* Bento rows */
+    .sys-pair { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 18px; align-items: stretch; }
+    .sys-pair-health { grid-template-columns: minmax(0, 8fr) minmax(320px, 4fr); }
+    .sys-pair > .card { margin-bottom: 0; height: 100%; display: flex; flex-direction: column; }
     .sys-pair > .card > .sys-panel-head { flex-shrink: 0; }
-    .sys-pair-8-4 { grid-template-columns: minmax(0, 8fr) minmax(320px, 4fr); }
-    .sync-modes { margin-bottom: 14px; }
+
+    .sys-panel-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+    .sys-panel-title { font-family: var(--font-display); font-size: 17px; font-weight: 700; margin: 0; color: var(--text); letter-spacing: -0.01em; }
+    .sys-panel-sub { margin-top: 4px; color: var(--muted); font-size: 12px; line-height: 1.55; }
+
+    /* Sync controls */
+    .sync-force-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 10px 12px; background: var(--surface-low); border: 1px solid var(--border-soft); border-radius: var(--radius); font-size: 12.5px; }
+    .sync-force-row label { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--text-secondary); cursor: pointer; }
+    .sync-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 14px; }
+    .btn-stop { border-color: rgba(191, 7, 21, 0.35); color: var(--error); }
+    .btn-stop:hover:not(:disabled) { background: var(--error-container); border-color: var(--error); color: var(--error); }
+    .sync-action-hint { font-size: 12px; color: var(--muted); }
+    .sync-flow { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 14px; }
+    .sync-flow-step { display: flex; align-items: center; gap: 8px; padding: 9px 11px; border: 1px solid var(--border-soft); border-radius: var(--radius); background: var(--surface-low); font-size: 12px; color: var(--text-secondary); }
+    .sync-flow-num { width: 18px; height: 18px; border-radius: 50%; background: var(--amber-tint); color: var(--primary); display: inline-flex; align-items: center; justify-content: center; font-family: var(--font-mono); font-size: 10.5px; font-weight: 700; flex-shrink: 0; }
     .sync-job { margin-top: auto; }
-    .llm-footer { margin-top: auto; padding-top: 14px; }
+    .sync-job-top { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .sync-job details { margin-top: 8px; }
+    .sync-job summary { cursor: pointer; font-weight: 600; color: var(--muted); font-size: 12px; }
+    .sync-job pre { margin: 8px 0 0; padding: 12px 14px; background: var(--inverse-surface); color: var(--inverse-on-surface); border-radius: var(--radius); font-size: 12px; max-height: 180px; overflow: auto; white-space: pre-wrap; }
 
-    .sys-panel-head {
-      display: flex;
-      justify-content: space-between;
-      align-items: flex-start;
-      gap: 12px;
-      flex-wrap: wrap;
-      margin-bottom: 12px;
-    }
-    .sys-panel-title {
-      font-family: var(--font-display);
-      font-size: 17px;
-      font-weight: 600;
-      margin: 0;
-      color: var(--text);
-    }
-    .sys-panel-sub {
-      margin-top: 3px;
-      color: var(--muted);
-      font-size: 12px;
-      line-height: 1.5;
-    }
-
-    /* Data sync mode tiles */
-    .sync-modes {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 12px;
-      margin-top: 14px;
-    }
-    .sync-mode {
-      border: 1px solid var(--outline-variant);
-      border-radius: var(--radius-md);
-      padding: 14px 16px;
-      background: var(--surface-lowest);
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-    .sync-mode.is-primary {
-      border-color: rgba(144, 63, 0, 0.35);
-      background: linear-gradient(180deg, var(--surface-lowest), #FFFBF7);
-      box-shadow: var(--shadow-sm);
-    }
-    .sync-mode-title {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      font-family: var(--font-display);
-      font-size: 14.5px;
-      font-weight: 700;
-      color: var(--text);
-    }
-    .sync-mode-desc {
-      color: var(--text-secondary);
-      font-size: 12.5px;
-      line-height: 1.55;
-      margin: 0;
-      flex: 1;
-    }
-    .sync-mode .btn { align-self: flex-start; }
-    .sync-force-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      flex-wrap: wrap;
-      padding: 10px 12px;
-      background: var(--surface-low);
-      border: 1px solid var(--border-soft);
-      border-radius: var(--radius);
-      margin-top: 12px;
-      font-size: 12.5px;
-    }
-    .sync-force-row label {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      font-weight: 600;
-      color: var(--text-secondary);
-      cursor: pointer;
-    }
-
-    /* LLM config panel */
-    .llm-form { display: flex; flex-direction: column; gap: 12px; }
-    .llm-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
-    .llm-label {
-      display: flex;
-      align-items: baseline;
-      justify-content: space-between;
-      gap: 8px;
-      font-size: 12px;
-      font-weight: 600;
-      color: var(--text-secondary);
-    }
-    .llm-label em { font-style: normal; font-weight: 500; font-size: 11px; color: var(--muted); }
-    .llm-field > input { width: 100%; }
-
-    /* Custom searchable model picker (consistent with AmberFund controls) */
-    .model-picker { position: relative; }
-    .model-picker-trigger {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      width: 100%;
-      padding: 7px 11px;
-      border: 1px solid var(--outline-variant);
-      border-radius: var(--radius);
-      background: var(--surface-lowest);
-      color: var(--text);
+    /* LLM config — unified control typography */
+    .llm-form input[type="url"], .llm-form input[type="password"], .llm-form input[type="search"], .model-option {
       font-family: var(--font-body);
       font-size: 13px;
-      line-height: 1.45;
-      cursor: pointer;
-      text-align: left;
+      line-height: 1.5;
+    }
+    .llm-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 14px; }
+    .llm-form .llm-field { grid-column: span 1; }
+    .llm-form .llm-field-full, .llm-form .llm-notice { grid-column: 1 / -1; }
+    .llm-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+    .llm-label { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; flex-wrap: wrap; font-size: 12px; font-weight: 600; color: var(--text-secondary); }
+    .llm-label em { font-style: normal; font-weight: 500; font-size: 11px; color: var(--muted); }
+    .llm-field > input { width: 100%; }
+    .llm-notice { display: flex; align-items: flex-start; gap: 8px; padding: 9px 11px; border-radius: var(--radius); background: #FFF2DC; border: 1px solid #F3D1A0; color: #904D00; font-size: 12px; line-height: 1.55; }
+    .llm-notice.is-ready { background: var(--loss-container); border-color: rgba(0, 110, 45, 0.22); color: var(--loss); }
+    .model-picker { position: relative; }
+    .model-picker-trigger {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%;
+      padding: 7px 11px; border: 1px solid var(--outline-variant); border-radius: var(--radius);
+      background: var(--surface-lowest); color: var(--text);
+      font-family: var(--font-body); font-size: 13px; line-height: 1.5; cursor: pointer; text-align: left;
       transition: border-color var(--ease-state), box-shadow var(--ease-state), background var(--ease-state);
     }
     .model-picker-trigger:hover { border-color: var(--outline); background: var(--surface-low); }
-    .model-picker.open .model-picker-trigger,
-    .model-picker-trigger:focus-visible {
-      outline: none;
-      border-color: var(--primary);
-      background: var(--surface-lowest);
-      box-shadow: 0 0 0 3px rgba(144, 63, 0, 0.12);
-    }
-    .model-picker-value {
-      flex: 1;
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      font-family: var(--font-mono);
-      font-size: 12.5px;
-    }
-    .model-picker-value.placeholder { font-family: var(--font-body); color: var(--muted); }
-    .model-picker-caret {
-      width: 16px;
-      height: 16px;
-      flex-shrink: 0;
-      color: var(--muted);
-      transition: transform var(--ease-state), color var(--ease-state);
-    }
+    .model-picker.open .model-picker-trigger, .model-picker-trigger:focus-visible { outline: none; border-color: var(--primary); background: var(--surface-lowest); box-shadow: 0 0 0 3px rgba(144, 63, 0, 0.12); }
+    .model-picker-value { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: inherit; font-size: inherit; }
+    .model-picker-value.placeholder { color: var(--muted); }
+    .model-picker-caret { width: 16px; height: 16px; flex-shrink: 0; color: var(--muted); transition: transform var(--ease-state), color var(--ease-state); }
     .model-picker.open .model-picker-caret { transform: rotate(180deg); color: var(--primary); }
-    .model-picker-pop {
-      position: absolute;
-      left: 0;
-      right: 0;
-      top: calc(100% + 6px);
-      z-index: 60;
-      background: var(--surface-lowest);
-      border: 1px solid var(--outline-variant);
-      border-radius: var(--radius-md);
-      box-shadow: 0 14px 36px rgba(31, 27, 23, 0.16);
-      overflow: hidden;
-    }
+    .model-picker-pop { position: absolute; left: 0; right: 0; top: calc(100% + 6px); z-index: 60; background: var(--surface-lowest); border: 1px solid var(--outline-variant); border-radius: var(--radius-md); box-shadow: 0 14px 36px rgba(31, 27, 23, 0.16); overflow: hidden; }
     .model-picker-search { padding: 8px; background: var(--surface-low); border-bottom: 1px solid var(--border-soft); }
-    .model-picker-search input {
-      width: 100%;
-      padding: 6px 10px;
-      font-size: 12.5px;
-      border-radius: var(--radius-sm);
-    }
-    .model-picker-list {
-      max-height: 232px;
-      overflow-y: auto;
-      padding: 6px;
-      display: flex;
-      flex-direction: column;
-      gap: 2px;
-    }
-    .model-option {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      width: 100%;
-      padding: 7px 9px;
-      border: 0;
-      border-radius: var(--radius-sm);
-      background: transparent;
-      color: var(--text);
-      font-family: var(--font-mono);
-      font-size: 12.5px;
-      line-height: 1.4;
-      text-align: left;
-      cursor: pointer;
-      transition: background var(--ease-state), color var(--ease-state);
-    }
+    .model-picker-search input { width: 100%; padding: 6px 10px; font-size: 13px; border-radius: var(--radius-sm); }
+    .model-picker-list { max-height: 232px; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 2px; }
+    .model-option { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; padding: 7px 9px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text); text-align: left; cursor: pointer; transition: background var(--ease-state), color var(--ease-state); }
     .model-option:hover, .model-option:focus-visible { background: var(--surface-low); outline: none; }
     .model-option.is-selected { background: var(--amber-tint); color: var(--primary); font-weight: 700; }
-    .model-option.is-custom { font-family: var(--font-body); color: var(--primary); }
+    .model-option.is-custom { color: var(--primary); }
     .model-option-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-    .model-option-check { flex-shrink: 0; font-family: var(--font-body); font-size: 11px; font-weight: 700; }
+    .model-option-check { flex-shrink: 0; font-size: 11px; font-weight: 700; }
     .model-picker-empty { padding: 16px 10px; text-align: center; color: var(--muted); font-size: 12px; line-height: 1.55; }
-    .model-picker-foot {
-      padding: 6px 12px;
-      border-top: 1px solid var(--border-soft);
-      background: var(--surface-low);
-      color: var(--muted);
-      font-size: 11px;
-    }
+    .model-picker-foot { padding: 6px 12px; border-top: 1px solid var(--border-soft); background: var(--surface-low); color: var(--muted); font-size: 11px; }
+    .llm-footer { margin-top: auto; padding-top: 14px; }
     .llm-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .llm-hint { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+    .llm-hint { margin-top: 8px; font-size: 11.5px; color: var(--muted); line-height: 1.5; }
 
     /* System status rows */
     .sys-rows { display: flex; flex-direction: column; flex: 1; justify-content: space-between; }
-    .sys-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      flex-wrap: wrap;
-      padding: 10px 0;
-      border-bottom: 1px solid var(--border-soft);
-      font-size: 12.5px;
-    }
+    .sys-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 10px 0; border-bottom: 1px solid var(--border-soft); font-size: 12.5px; }
     .sys-row:last-child { border-bottom: none; padding-bottom: 0; }
     .sys-row-label { color: var(--text-secondary); font-weight: 600; }
     .sys-row-val { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--text); }
 
-    /* Password modal form */
+    /* Review panel */
+    .review-panel { padding: 22px 24px; }
+    .rev-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .rev-hero { border: 1px solid var(--outline-variant); border-left: 4px solid var(--primary); border-radius: var(--radius-md); background: linear-gradient(135deg, #FFFFFF 0%, #FFF9F5 100%); padding: 16px 18px; }
+    .rev-hero.rev-healthy { border-left-color: var(--loss); }
+    .rev-hero.rev-watch { border-left-color: var(--secondary-container); }
+    .rev-hero.rev-needs { border-left-color: var(--error); }
+    .rev-hero.rev-insufficient { border-left-color: var(--outline); }
+    .rev-hero-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
+    .rev-badges { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+    .rev-summary { margin: 10px 0 0; font-size: 14px; line-height: 1.7; color: var(--text); }
+    .rev-warning { margin-top: 10px; font-size: 12.5px; line-height: 1.6; color: #904D00; background: #FFF2DC; border: 1px solid #F3D1A0; padding: 9px 12px; border-radius: var(--radius); }
+    .rev-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-top: 14px; }
+    .rev-metric { background: var(--surface-low); border: 1px solid var(--border-soft); border-radius: var(--radius); padding: 10px 12px; min-width: 0; }
+    .rev-metric-label { color: var(--muted); font-size: 11.5px; font-weight: 600; }
+    .rev-metric-val { margin-top: 3px; font-family: var(--font-display); font-size: 16px; font-weight: 700; color: var(--text); overflow-wrap: anywhere; }
+    .rev-metric-val.mono { font-size: 14px; font-family: var(--font-mono); }
+    .rev-metric-sub { margin-top: 2px; color: var(--muted); font-size: 11px; }
+    .rev-evidence { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 14px; }
+    .rev-block { background: var(--surface-lowest); border: 1px solid var(--outline-variant); border-radius: var(--radius-md); padding: 14px 16px; min-width: 0; }
+    .rev-block-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-weight: 700; font-size: 13.5px; color: var(--text); margin-bottom: 4px; }
+    .rev-block-note { color: var(--muted); font-size: 11.5px; line-height: 1.55; margin-bottom: 8px; }
+    .rev-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    .rev-table th, .rev-table td { padding: 7px 8px; border-bottom: 1px solid var(--border-soft); text-align: left; }
+    .rev-table th { background: transparent; color: var(--muted); font-size: 11.5px; }
+    .rev-table tr:last-child td { border-bottom: none; }
+    .rev-dist { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 14px; }
+    .rev-dist-box { border: 1px solid var(--border-soft); background: var(--surface-low); border-radius: var(--radius); padding: 10px 12px; }
+    .rev-dist-title { font-size: 12px; font-weight: 700; color: var(--text-secondary); margin-bottom: 6px; }
+    .chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
+    .rev-lists { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 14px; }
+    .rev-list-card { border-radius: var(--radius-md); padding: 14px 16px; border: 1px solid var(--border-soft); }
+    .rev-list-card.is-good { background: rgba(230, 244, 236, 0.45); }
+    .rev-list-card.is-bad { background: rgba(255, 218, 214, 0.28); }
+    .rev-list-card.is-gap { background: var(--surface-low); }
+    .rev-list-title { font-size: 12.5px; font-weight: 700; margin-bottom: 6px; }
+    .rev-list-card.is-good .rev-list-title { color: var(--loss); }
+    .rev-list-card.is-bad .rev-list-title { color: var(--gain); }
+    .rev-list { margin: 0; padding-left: 18px; font-size: 12.5px; line-height: 1.65; color: var(--text-secondary); }
+    .rev-suggestions { display: flex; flex-direction: column; gap: 10px; margin-top: 14px; }
+    .rev-suggestion { background: var(--surface-lowest); border: 1px solid var(--outline-variant); border-radius: var(--radius-md); padding: 13px 15px; }
+    .rev-suggestion-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-bottom: 6px; }
+    .rev-suggestion-title { font-size: 13.5px; font-weight: 700; color: var(--text); }
+    .rev-suggestion-grid { display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 4px 10px; font-size: 12.5px; line-height: 1.6; color: var(--text-secondary); }
+    .rev-suggestion-grid dt { color: var(--muted); font-weight: 600; }
+    .rev-suggestion-grid dd { margin: 0; }
+    .rev-actions { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--outline-variant); display: flex; flex-direction: column; gap: 12px; }
+    .rev-copy-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .rev-decision-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .rev-decision-row input { flex: 1; min-width: 200px; }
+    .rev-empty { text-align: center; padding: 28px; color: var(--muted); background: var(--surface-low); border: 1px dashed var(--outline-variant); border-radius: var(--radius-md); }
+
+    /* Collapsible logs at page bottom */
+    .logs-panel { padding: 0; overflow: hidden; }
+    .logs-details > summary { list-style: none; cursor: pointer; padding: 18px 22px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .logs-details > summary::-webkit-details-marker { display: none; }
+    .logs-summary-main { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .logs-chevron { display: inline-flex; width: 26px; height: 26px; border-radius: 8px; background: var(--surface-low); color: var(--primary); align-items: center; justify-content: center; font-size: 12px; flex-shrink: 0; transition: transform var(--ease-state), background var(--ease-state); }
+    .logs-details[open] .logs-chevron { transform: rotate(90deg); background: var(--amber-tint); }
+    .logs-summary-hint { font-size: 12px; color: var(--muted); }
+    .logs-body { border-top: 1px solid var(--border-soft); padding: 16px 22px 20px; }
+    .logs-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+    .logs-search-wrap { position: relative; flex: 1; min-width: 220px; }
+    .logs-search-wrap svg { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); width: 15px; height: 15px; color: var(--muted); pointer-events: none; }
+    .logs-search-wrap input { width: 100%; padding-left: 32px; }
+    .logs-table-wrap { border: 1px solid var(--outline-variant); border-radius: var(--radius); max-height: 380px; overflow: auto; }
+    .logs-count { margin-top: 8px; font-size: 11.5px; color: var(--muted); }
+
+    /* Password modal */
     .pw-form { display: flex; flex-direction: column; gap: 12px; margin-top: 14px; }
     .pw-form label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; font-weight: 600; color: var(--text-secondary); }
     .pw-form input { width: 100%; }
 
     @media (max-width: 1080px) {
-      .sys-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .sys-pair, .sys-pair-8-4 { grid-template-columns: 1fr; }
+      .sys-stats, .rev-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .sys-pair, .sys-pair-health, .rev-evidence, .rev-lists, .rev-dist { grid-template-columns: 1fr; }
       .sys-pair > .card { height: auto; }
     }
     @media (max-width: 640px) {
-      .sys-stats { grid-template-columns: 1fr; }
-      .sync-modes { grid-template-columns: 1fr; }
+      .sys-stats, .rev-metrics, .sync-flow, .llm-form { grid-template-columns: 1fr; }
       .sys-title { font-size: 24px; }
+      .review-panel { padding: 18px; }
     }
   </style>
 
+  <div class="system-page">
   <!-- Page header -->
   <div class="sys-head">
     <div>
@@ -332,20 +212,22 @@
         <span class="muted">密码来源：{% if auth_source == 'env' %}环境变量{% else %}本地库{% endif %}</span>
       </div>
     </div>
-    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+    <div class="sys-head-actions">
       <button class="btn" type="button" onclick="openPwModal()">修改密码</button>
       <button class="btn" type="button" onclick="logoutAdmin()">退出管理模式</button>
     </div>
   </div>
 
-  <!-- Status overview deck -->
+  <!-- Overview -->
   <div class="sys-stats">
     <div class="sys-stat">
+      <span class="sys-stat-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg></span>
       <span class="sys-stat-label">最新数据日期</span>
       <strong class="sys-stat-val mono">{{ health.latest_trade_date or '未生成' }}</strong>
       <span class="sys-stat-sub">合格基金 <b class="mono">{{ health.eligible_fund_count }}</b> 只 · 跟踪中 <b class="mono">{{ health.active_tracked_count }}</b> 只</span>
     </div>
     <div class="sys-stat">
+      <span class="sys-stat-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.7 4 3 9 3s9-1.3 9-3V5"/><path d="M3 12c0 1.7 4 3 9 3s9-1.3 9-3"/></svg></span>
       <span class="sys-stat-label">数据同步</span>
       <strong class="sys-stat-val" style="font-size:15px;">
         {% if health.sync_status == 'error' %}
@@ -359,346 +241,276 @@
       <span class="sys-stat-sub">{{ health.sync_updated_at or '尚未同步' }}</span>
     </div>
     <div class="sys-stat">
+      <span class="sys-stat-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span>
       <span class="sys-stat-label">自动运行</span>
       <strong class="sys-stat-val mono">交易日 {{ '%02d:%02d' % (integration.scheduler_hour, integration.scheduler_minute) }}</strong>
       <span class="sys-stat-sub">今日{% if integration.is_today_trading_day %}开市{% else %}休市{% endif %} · {{ integration.scheduler_pool_mode }}</span>
     </div>
     <div class="sys-stat">
+      <span class="sys-stat-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l2.2 5.3L20 10l-4.3 3.8L17 20l-5-2.8L7 20l1.3-6.2L4 10l5.8-1.7L12 3z"/></svg></span>
       <span class="sys-stat-label">OpenAI 兼容 AI</span>
       <strong class="sys-stat-val" style="font-size:14.5px;">
-        {% if integration.llm_configured %}
-          <span class="badge badge-green">已配置</span>
+        {% if llm_ready %}
+          <span class="badge badge-green"><span class="dot dot-green"></span>已配置</span>
         {% else %}
           <span class="badge badge-stone">未配置</span>
         {% endif %}
       </strong>
-      <span class="sys-stat-sub">季报 {{ integration.llm_report_audit_count }} · 公告 {{ integration.llm_event_audit_count }}</span>
+      <span class="sys-stat-sub">{% if llm_ready %}模型已就绪{% else %}尚未填写 API Key{% endif %} · 季报审计 {{ integration.llm_report_audit_count }} / 公告审计 {{ integration.llm_event_audit_count }}</span>
     </div>
   </div>
 
-  <!-- Row 1: data update + AI config -->
+  <!-- Row 1: run pipeline + AI configuration -->
   <div class="sys-pair">
-  <!-- Data sync & re-recommend -->
-  <section id="sync-panel" class="card card-lg">
-    <div class="sys-panel-head">
-      <div>
-        <h2 class="sys-panel-title">数据更新与重新推荐</h2>
-        <div class="sys-panel-sub">手动触发一次净值同步并重新生成 Top-3 推荐；任务由后台调度线程执行。</div>
-      </div>
-      <span id="job-badge" class="badge {% if job.status == 'running' %}badge-amber{% elif job.status == 'success' %}badge-green{% elif job.status == 'error' %}badge-red{% else %}badge-stone{% endif %}">
-        {% if job.status == 'running' %}运行中{% elif job.status == 'success' %}成功{% elif job.status == 'error' %}失败{% else %}待命{% endif %}
-      </span>
-    </div>
-
-    <div class="sync-force-row">
-      <label>
-        <input type="checkbox" id="sync-force" checked />
-        强制重算
-        <span class="tip muted" tabindex="0" data-tip="勾选：忽略休市日与今日已生成记录，立即强制重新同步并计算；取消：仅交易日且当日未生成时才执行。">?</span>
-      </label>
-      <span class="muted">最新数据：<span class="mono">{{ health.latest_trade_date or '未生成' }}</span></span>
-    </div>
-
-    <div class="sync-modes">
-      <div class="sync-mode">
-        <div class="sync-mode-title">快速更新 <span class="badge badge-stone badge-sm">抽样 200 只</span></div>
-        <p class="sync-mode-desc">只抽取候选池前 200 只基金同步计算，速度快，适合调试或临时验证；<b>不是全市场完整结果</b>，可能漏掉其它基金。</p>
-        <button class="btn" id="btn-sync-quick" type="button" onclick="triggerSync('quick')">运行快速更新</button>
-      </div>
-      <div class="sync-mode is-primary">
-        <div class="sync-mode-title">全量更新 <span class="badge badge-amber badge-sm">全部合格基金</span></div>
-        <p class="sync-mode-desc">覆盖全部合格基金（当前 {{ health.eligible_fund_count }} 只）同步净值与公告并重算推荐，耗时较长，<b>正式结果请用全量</b>。</p>
-        <button class="btn btn-primary" id="btn-sync-full" type="button" onclick="triggerSync('full')">运行全量更新</button>
-      </div>
-    </div>
-
-    <div class="card-soft sync-job">
-      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-        <div style="min-width:0;">
-          <span id="job-msg" class="subtle" style="font-size:13px;">{{ job.message }}</span>
+    <section id="sync-panel" class="card card-lg sys-panel">
+      <div class="sys-panel-head">
+        <div>
+          <h2 class="sys-panel-title">数据更新与重新推荐</h2>
+          <div class="sys-panel-sub">启动推荐流程：全量同步合格基金净值与公告，重新打分并生成 Top-3 推荐与预警。</div>
         </div>
-        <span id="job-time" class="mono muted">
-          {% if job.finished_at %}{{ job.finished_at }}{% if job.duration_sec is not none %} · {{ job.duration_sec }}s{% endif %}{% elif job.started_at %}开始于 {{ job.started_at }}{% endif %}
+        <span id="job-badge" class="badge {% if job.status == 'running' %}badge-amber{% elif job.status == 'success' %}badge-green{% elif job.status == 'error' %}badge-red{% else %}badge-stone{% endif %}">
+          {% if job.status == 'running' %}运行中{% elif job.status == 'success' %}成功{% elif job.status == 'error' %}失败{% elif job.status == 'cancelled' %}已停止{% else %}待命{% endif %}
         </span>
       </div>
-      <details style="margin-top:8px;" {% if job.status == 'running' or job.status == 'error' %}open{% endif %}>
-        <summary class="muted" style="cursor:pointer; font-weight:600;">运行日志</summary>
-        <pre id="job-logs" class="mono" style="margin:8px 0 0; padding:12px 14px; background:var(--inverse-surface); color:var(--inverse-on-surface); border-radius:var(--radius); font-size:12px; max-height:190px; overflow:auto; white-space:pre-wrap;">{% if job.logs %}{{ job.logs | join('\n') }}{% else %}暂无日志{% endif %}</pre>
-      </details>
-    </div>
-  </section>
 
-  <!-- LLM config card -->
-  <section id="llm-config-panel" class="card card-lg">
-    <div class="sys-panel-head">
-      <div>
-        <h2 class="sys-panel-title">AI 模型配置</h2>
-        <div class="sys-panel-sub">OpenAI 兼容接口，支持 DeepSeek / OpenAI / 通义千问 / OpenRouter / Ollama 等。保存后立即生效，留空 API Key 表示保持原配置。</div>
+      <div class="sync-force-row">
+        <label>
+          <input type="checkbox" id="sync-force" checked />
+          强制重算
+          <span class="tip muted" tabindex="0" data-tip="勾选：忽略休市日与今日已生成记录，立即强制重新同步并计算；取消：仅交易日且当日未生成时才执行。">?</span>
+        </label>
+        <span class="muted">全量范围：<b class="mono">{{ health.eligible_fund_count }}</b> 只合格基金 · 最新数据 <span class="mono">{{ health.latest_trade_date or '未生成' }}</span></span>
       </div>
-      <span id="llm-config-badge" class="badge {% if integration.llm_configured %}badge-green{% else %}badge-stone{% endif %}">
-        {% if integration.llm_configured %}已配置{% else %}未配置{% endif %}
-      </span>
-    </div>
 
-    <div class="llm-form">
-      <label class="llm-field">
-        <span class="llm-label">Base URL <em>如 https://api.deepseek.com/v1</em></span>
-        <input id="llm-base-url" type="url" placeholder="https://api.deepseek.com/v1" value="{{ integration.llm_base_url }}">
-      </label>
-      <label class="llm-field">
-        <span class="llm-label">API Key <em>{% if integration.llm_api_key_configured %}已配置，留空保持不变{% else %}尚未配置{% endif %}</em></span>
-        <input id="llm-api-key" type="password" autocomplete="off" placeholder="{% if integration.llm_api_key_configured %}••••••••（留空保持不变）{% else %}sk-...{% endif %}">
-      </label>
-      <div class="llm-field">
-        <span class="llm-label">快速模型 <em>每日简报 / 公告排雷</em></span>
-        <div class="model-picker" id="llm-fast-picker">
-          <button type="button" class="model-picker-trigger" id="llm-fast-trigger" onclick="toggleModelPicker('fast')" aria-haspopup="listbox" aria-expanded="false">
-            <span class="model-picker-value{% if not integration.llm_fast_model %} placeholder{% endif %}" id="llm-fast-value">{{ integration.llm_fast_model or '选择模型…' }}</span>
-            <svg class="model-picker-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-          </button>
-          <div class="model-picker-pop" id="llm-fast-pop" hidden>
-            <div class="model-picker-search">
-              <input type="search" id="llm-fast-search" placeholder="搜索模型，或输入自定义模型名后回车" autocomplete="off" oninput="renderModelOptions('fast', this.value)" onkeydown="onModelSearchKeydown(event, 'fast')">
+      <div class="sync-actions">
+        <button class="btn btn-primary" id="btn-run-now" type="button" onclick="triggerSync()">现在运行</button>
+        <button class="btn btn-stop" id="btn-stop-job" type="button" onclick="stopSyncJob()" {% if job.status != 'running' %}disabled{% endif %}>强制停止</button>
+        <span class="sync-action-hint">点击「现在运行」启动推荐流程，运行中可随时强制停止。</span>
+      </div>
+
+      <div class="sync-flow">
+        <div class="sync-flow-step"><span class="sync-flow-num">1</span>同步全量基金净值与行业指数</div>
+        <div class="sync-flow-step"><span class="sync-flow-num">2</span>核验限购 / 自购 / 风险公告</div>
+        <div class="sync-flow-step"><span class="sync-flow-num">3</span>Comp3 打分与四道硬否决</div>
+        <div class="sync-flow-step"><span class="sync-flow-num">4</span>生成 Top-3 推荐与反转预警</div>
+      </div>
+
+      <div class="card-soft sync-job">
+        <div class="sync-job-top">
+          <span id="job-msg" class="subtle" style="font-size:13px;">{{ job.message }}</span>
+          <span id="job-time" class="mono muted">
+            {% if job.finished_at %}{{ job.finished_at }}{% if job.duration_sec is not none %} · {{ job.duration_sec }}s{% endif %}{% elif job.started_at %}开始于 {{ job.started_at }}{% endif %}
+          </span>
+        </div>
+        <details {% if job.status == 'running' or job.status == 'error' %}open{% endif %}>
+          <summary>运行日志</summary>
+          <pre id="job-logs" class="mono">{% if job.logs %}{{ job.logs | join('\n') }}{% else %}暂无日志{% endif %}</pre>
+        </details>
+      </div>
+    </section>
+
+    <section id="llm-config-panel" class="card card-lg sys-panel">
+      <div class="sys-panel-head">
+        <div>
+          <h2 class="sys-panel-title">AI 模型配置</h2>
+          <div class="sys-panel-sub">OpenAI 兼容接口，支持 DeepSeek / OpenAI / 通义千问 / OpenRouter / Ollama 等。保存后立即生效。</div>
+        </div>
+        <span id="llm-config-badge" class="badge {% if llm_ready %}badge-green{% else %}badge-stone{% endif %}">
+          {% if llm_ready %}已配置{% else %}未配置{% endif %}
+        </span>
+      </div>
+
+      <div class="llm-form">
+        <label class="llm-field">
+          <span class="llm-label">Base URL <em>如 https://api.deepseek.com/v1</em></span>
+          <input id="llm-base-url" type="url" placeholder="https://api.deepseek.com/v1" value="{{ integration.llm_base_url }}">
+        </label>
+        <label class="llm-field">
+          <span class="llm-label">API Key <em>{% if integration.llm_api_key_configured %}已配置，留空保持不变{% else %}尚未配置{% endif %}</em></span>
+          <input id="llm-api-key" type="password" autocomplete="off" placeholder="{% if integration.llm_api_key_configured %}••••••••（留空保持不变）{% else %}sk-...{% endif %}">
+        </label>
+        <div class="llm-field">
+          <span class="llm-label">快速模型 <em>每日简报 / 公告排雷</em></span>
+          <div class="model-picker" id="llm-fast-picker">
+            <button type="button" class="model-picker-trigger" id="llm-fast-trigger" onclick="toggleModelPicker('fast')" aria-haspopup="listbox" aria-expanded="false">
+              <span class="model-picker-value{% if not integration.llm_fast_model %} placeholder{% endif %}" id="llm-fast-value">{{ integration.llm_fast_model or '选择模型…' }}</span>
+              <svg class="model-picker-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <div class="model-picker-pop" id="llm-fast-pop" hidden>
+              <div class="model-picker-search">
+                <input type="search" id="llm-fast-search" placeholder="搜索模型，或输入自定义模型名后回车" autocomplete="off" oninput="renderModelOptions('fast', this.value)" onkeydown="onModelSearchKeydown(event, 'fast')">
+              </div>
+              <div class="model-picker-list" id="llm-fast-list" role="listbox"></div>
+              <div class="model-picker-foot" id="llm-fast-foot"></div>
             </div>
-            <div class="model-picker-list" id="llm-fast-list" role="listbox"></div>
-            <div class="model-picker-foot" id="llm-fast-foot"></div>
           </div>
         </div>
-      </div>
-      <div class="llm-field">
-        <span class="llm-label">推理模型 <em>季报排雷 / AI 复盘</em></span>
-        <div class="model-picker" id="llm-reasoning-picker">
-          <button type="button" class="model-picker-trigger" id="llm-reasoning-trigger" onclick="toggleModelPicker('reasoning')" aria-haspopup="listbox" aria-expanded="false">
-            <span class="model-picker-value{% if not integration.llm_reasoning_model %} placeholder{% endif %}" id="llm-reasoning-value">{{ integration.llm_reasoning_model or '选择模型…' }}</span>
-            <svg class="model-picker-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-          </button>
-          <div class="model-picker-pop" id="llm-reasoning-pop" hidden>
-            <div class="model-picker-search">
-              <input type="search" id="llm-reasoning-search" placeholder="搜索模型，或输入自定义模型名后回车" autocomplete="off" oninput="renderModelOptions('reasoning', this.value)" onkeydown="onModelSearchKeydown(event, 'reasoning')">
+        <div class="llm-field">
+          <span class="llm-label">推理模型 <em>季报排雷 / AI 复盘</em></span>
+          <div class="model-picker" id="llm-reasoning-picker">
+            <button type="button" class="model-picker-trigger" id="llm-reasoning-trigger" onclick="toggleModelPicker('reasoning')" aria-haspopup="listbox" aria-expanded="false">
+              <span class="model-picker-value{% if not integration.llm_reasoning_model %} placeholder{% endif %}" id="llm-reasoning-value">{{ integration.llm_reasoning_model or '选择模型…' }}</span>
+              <svg class="model-picker-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <div class="model-picker-pop" id="llm-reasoning-pop" hidden>
+              <div class="model-picker-search">
+                <input type="search" id="llm-reasoning-search" placeholder="搜索模型，或输入自定义模型名后回车" autocomplete="off" oninput="renderModelOptions('reasoning', this.value)" onkeydown="onModelSearchKeydown(event, 'reasoning')">
+              </div>
+              <div class="model-picker-list" id="llm-reasoning-list" role="listbox"></div>
+              <div class="model-picker-foot" id="llm-reasoning-foot"></div>
             </div>
-            <div class="model-picker-list" id="llm-reasoning-list" role="listbox"></div>
-            <div class="model-picker-foot" id="llm-reasoning-foot"></div>
           </div>
         </div>
+        <div id="llm-notice" class="llm-notice{% if llm_ready %} is-ready{% endif %}">
+          {% if llm_ready %}
+            当前已生效：快速模型 <b class="mono">{{ integration.llm_fast_model }}</b> · 推理模型 <b class="mono">{{ integration.llm_reasoning_model }}</b>
+          {% else %}
+            尚未填写 API Key，当前 AI 配置还未生效；填写并保存后，季报排雷、公告二审与 AI 复盘才会启用。
+          {% endif %}
+        </div>
       </div>
-    </div>
 
-    <div class="llm-footer">
-      <div class="llm-actions">
-        <button class="btn btn-primary" type="button" onclick="saveLlmConfig()">保存配置</button>
-        <button class="btn" id="btn-llm-models" type="button" onclick="fetchLlmModels()">获取模型列表</button>
-        <button class="btn" id="btn-llm-test" type="button" onclick="testLlmConfig()">测试连接</button>
+      <div class="llm-footer">
+        <div class="llm-actions">
+          <button class="btn btn-primary" type="button" onclick="saveLlmConfig()">保存配置</button>
+          <button class="btn" id="btn-llm-models" type="button" onclick="fetchLlmModels()">获取模型列表</button>
+          <button class="btn" id="btn-llm-test" type="button" onclick="testLlmConfig()">测试连接</button>
+        </div>
+        <div id="llm-models-hint" class="llm-hint">点击模型选择框可搜索并从接口模型列表中选择（首次打开会自动获取）；也支持直接输入自定义模型名后回车。</div>
       </div>
-      <div id="llm-models-hint" class="llm-hint" style="margin-top:8px;">点击模型选择框可搜索并从接口模型列表中选择（首次打开会自动获取）；也支持直接输入自定义模型名后回车。</div>
-    </div>
-  </section>
-
+    </section>
   </div>
 
   <!-- Row 2: scoring weights + runtime status -->
-  <div class="sys-pair sys-pair-8-4">
-  <!-- Scoring weight strategy -->
-  <section class="card card-lg">
-    <div class="sys-panel-head">
-      <div>
-        <h2 class="sys-panel-title">评分权重方案</h2>
-        <div class="sys-panel-sub">切换后需重新更新推荐才会按新权重重排。</div>
+  <div class="sys-pair sys-pair-health">
+    <section class="card card-lg sys-panel">
+      <div class="sys-panel-head">
+        <div>
+          <h2 class="sys-panel-title">评分权重方案</h2>
+          <div class="sys-panel-sub">切换后需重新运行推荐才会按新权重重排。</div>
+        </div>
+        <span class="muted"><span class="tip" tabindex="0" data-tip="每项权重限制在 20%–50% 之间，防止过度拟合历史数据。">单项权重范围 20%–50%</span></span>
       </div>
-      <span class="muted">
-        <span class="tip" tabindex="0" data-tip="每项权重限制在 20%–50% 之间，防止过度拟合历史数据。">单项权重范围 20%–50%</span>
-      </span>
-    </div>
 
-    <div class="table-wrap" style="border:1px solid var(--outline-variant); border-radius:var(--radius);">
-      <table>
-        <thead>
-          <tr>
-            <th>方案</th>
-            <th class="num">独立赚钱</th>
-            <th class="num">跑赢同类</th>
-            <th class="num">抗跌修复</th>
-            <th class="num">
-              <span class="tip" tabindex="0" data-tip="过拟合风险概率（PBO，越低越可靠） / 碰运气概率（SPA p-value，越小越可能真有效）。未做离线检验显示 -。">检验指标</span>
-            </th>
-            <th>说明</th>
-            <th style="width:96px;">操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for v in versions %}
-          <tr>
-            <td><strong class="mono" style="white-space:nowrap;">{{ v.version_id }}</strong></td>
-            <td class="num mono">{{ '%.0f' % (v.w_fit_etf * 100) }}%</td>
-            <td class="num mono">{{ '%.0f' % (v.w_peer_resid * 100) }}%</td>
-            <td class="num mono">{{ '%.0f' % (v.w_inv_dda * 100) }}%</td>
-            <td class="num mono muted">{{ v.pbo_score if v.pbo_score is not none else '-' }} / {{ v.spa_pvalue if v.spa_pvalue is not none else '-' }}</td>
-            <td class="muted">{{ v.notes or '-' }}</td>
-            <td>
-              {% if v.is_active %}
-                <span class="badge badge-teal">使用中</span>
-              {% else %}
-                <button class="btn btn-primary btn-xs" style="padding:4px 10px;" type="button" data-version-id="{{ v.version_id }}" onclick="activateVer(this.dataset.versionId)">启用</button>
-              {% endif %}
-            </td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    </div>
+      <div class="table-wrap" style="border:1px solid var(--outline-variant); border-radius:var(--radius);">
+        <table>
+          <thead>
+            <tr>
+              <th>方案</th>
+              <th class="num">独立赚钱</th>
+              <th class="num">跑赢同类</th>
+              <th class="num">抗跌修复</th>
+              <th class="num"><span class="tip" tabindex="0" data-tip="过拟合风险概率（PBO，越低越可靠） / 碰运气概率（SPA p-value，越小越可能真有效）。未做离线检验显示 -。">检验指标</span></th>
+              <th>说明</th>
+              <th style="width:96px;">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for v in versions %}
+            <tr>
+              <td><strong class="mono" style="white-space:nowrap;">{{ v.version_id }}</strong></td>
+              <td class="num mono">{{ '%.0f' % (v.w_fit_etf * 100) }}%</td>
+              <td class="num mono">{{ '%.0f' % (v.w_peer_resid * 100) }}%</td>
+              <td class="num mono">{{ '%.0f' % (v.w_inv_dda * 100) }}%</td>
+              <td class="num mono muted">{{ v.pbo_score if v.pbo_score is not none else '-' }} / {{ v.spa_pvalue if v.spa_pvalue is not none else '-' }}</td>
+              <td class="muted">{{ v.notes or '-' }}</td>
+              <td>
+                {% if v.is_active %}
+                  <span class="badge badge-teal">使用中</span>
+                {% else %}
+                  <button class="btn btn-primary btn-xs" style="padding:4px 10px;" type="button" data-version-id="{{ v.version_id }}" onclick="activateVer(this.dataset.versionId)">启用</button>
+                {% endif %}
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
 
-    <details style="margin-top:14px;">
-      <summary style="cursor:pointer; color:var(--primary); font-weight:600; font-size:13px;">+ 新建自定义权重方案</summary>
-      <form onsubmit="createVersion(event)" style="margin-top:12px; display:flex; flex-wrap:wrap; gap:10px; align-items:end;">
-        <div>
-          <label class="muted" style="display:block; margin-bottom:4px;">名称</label>
-          <input type="text" id="ev-id" placeholder="steady-v1" required style="width:130px; font-family:var(--font-mono);" />
-        </div>
-        <div>
-          <label class="muted" style="display:block; margin-bottom:4px;">独立赚钱</label>
-          <input type="number" id="ev-fit" step="0.01" min="0.20" max="0.50" value="0.30" required style="width:86px; font-family:var(--font-mono);" />
-        </div>
-        <div>
-          <label class="muted" style="display:block; margin-bottom:4px;">跑赢同类</label>
-          <input type="number" id="ev-peer" step="0.01" min="0.20" max="0.50" value="0.25" required style="width:86px; font-family:var(--font-mono);" />
-        </div>
-        <div>
-          <label class="muted" style="display:block; margin-bottom:4px;">抗跌修复</label>
-          <input type="number" id="ev-dd" step="0.01" min="0.20" max="0.50" value="0.45" required style="width:86px; font-family:var(--font-mono);" />
-        </div>
-        <div>
-          <label class="muted" style="display:block; margin-bottom:4px;">备注</label>
-          <input type="text" id="ev-notes" value="偏好抗跌" style="width:140px;" />
-        </div>
-        <label class="muted" style="padding-bottom:8px; font-weight:600;"><input type="checkbox" id="ev-act" checked /> 立即启用</label>
-        <button class="btn btn-primary" type="submit">保存</button>
-      </form>
-    </details>
-  </section>
+      <details style="margin-top:14px;">
+        <summary style="cursor:pointer; color:var(--primary); font-weight:600; font-size:13px;">+ 新建自定义权重方案</summary>
+        <form onsubmit="createVersion(event)" style="margin-top:12px; display:flex; flex-wrap:wrap; gap:10px; align-items:end;">
+          <div>
+            <label class="muted" style="display:block; margin-bottom:4px;">名称</label>
+            <input type="text" id="ev-id" placeholder="steady-v1" required style="width:130px; font-family:var(--font-mono);" />
+          </div>
+          <div>
+            <label class="muted" style="display:block; margin-bottom:4px;">独立赚钱</label>
+            <input type="number" id="ev-fit" step="0.01" min="0.20" max="0.50" value="0.30" required style="width:86px; font-family:var(--font-mono);" />
+          </div>
+          <div>
+            <label class="muted" style="display:block; margin-bottom:4px;">跑赢同类</label>
+            <input type="number" id="ev-peer" step="0.01" min="0.20" max="0.50" value="0.25" required style="width:86px; font-family:var(--font-mono);" />
+          </div>
+          <div>
+            <label class="muted" style="display:block; margin-bottom:4px;">抗跌修复</label>
+            <input type="number" id="ev-dd" step="0.01" min="0.20" max="0.50" value="0.45" required style="width:86px; font-family:var(--font-mono);" />
+          </div>
+          <div>
+            <label class="muted" style="display:block; margin-bottom:4px;">备注</label>
+            <input type="text" id="ev-notes" value="偏好抗跌" style="width:140px;" />
+          </div>
+          <label class="muted" style="padding-bottom:8px; font-weight:600;"><input type="checkbox" id="ev-act" checked /> 立即启用</label>
+          <button class="btn btn-primary" type="submit">保存</button>
+        </form>
+      </details>
+    </section>
 
-  <!-- Runtime status & notifications -->
-  <section class="card card-lg">
-    <div class="sys-panel-head">
-      <div>
-        <h2 class="sys-panel-title">系统与通知</h2>
-        <div class="sys-panel-sub">当前运行环境与外部集成状态。</div>
+    <section class="card card-lg sys-panel">
+      <div class="sys-panel-head">
+        <div>
+          <h2 class="sys-panel-title">系统与通知</h2>
+          <div class="sys-panel-sub">当前运行环境与外部集成状态。</div>
+        </div>
       </div>
-    </div>
-    <div class="sys-rows">
-      <div class="sys-row">
-        <span class="sys-row-label">数据同步</span>
-        <span class="sys-row-val">
-          {% if health.sync_status == 'error' %}
-            <span class="badge badge-red"><span class="dot dot-red"></span>数据下载失败</span>
-          {% elif health.sync_status == 'ok' %}
-            <span class="badge badge-green"><span class="dot dot-green"></span>正常</span>
-          {% else %}
-            <span class="badge badge-stone">待首次同步</span>
-          {% endif %}
-        </span>
+      <div class="sys-rows">
+        <div class="sys-row">
+          <span class="sys-row-label">数据同步</span>
+          <span class="sys-row-val">
+            {% if health.sync_status == 'error' %}
+              <span class="badge badge-red"><span class="dot dot-red"></span>数据下载失败</span>
+            {% elif health.sync_status == 'ok' %}
+              <span class="badge badge-green"><span class="dot dot-green"></span>正常</span>
+            {% else %}
+              <span class="badge badge-stone">待首次同步</span>
+            {% endif %}
+          </span>
+        </div>
+        <div class="sys-row">
+          <span class="sys-row-label">消息推送</span>
+          <span class="sys-row-val">
+            {% if integration.webhook_configured %}
+              <span class="badge badge-green">已配置</span>
+              <button class="btn btn-xs" type="button" onclick="testWebhook()">测试</button>
+            {% else %}
+              <span class="badge badge-stone">未配置</span>
+            {% endif %}
+          </span>
+        </div>
+        <div class="sys-row">
+          <span class="sys-row-label">自动运行</span>
+          <span class="sys-row-val mono">交易日 {{ '%02d:%02d' % (integration.scheduler_hour, integration.scheduler_minute) }} · {{ integration.scheduler_pool_mode }}</span>
+        </div>
+        <div class="sys-row">
+          <span class="sys-row-label">AI 审计记录</span>
+          <span class="sys-row-val mono">季报 {{ integration.llm_report_audit_count }} · 公告 {{ integration.llm_event_audit_count }}</span>
+        </div>
+        <div class="sys-row">
+          <span class="sys-row-label">数据库占用</span>
+          <span class="sys-row-val mono">{{ '%.1f' % (health.duckdb_size_mb + health.sqlite_size_mb) }} MB</span>
+        </div>
       </div>
-      <div class="sys-row">
-        <span class="sys-row-label">消息推送</span>
-        <span class="sys-row-val">
-          {% if integration.webhook_configured %}
-            <span class="badge badge-green">已配置</span>
-            <button class="btn btn-xs" type="button" onclick="testWebhook()">测试</button>
-          {% else %}
-            <span class="badge badge-stone">未配置</span>
-          {% endif %}
-        </span>
-      </div>
-      <div class="sys-row">
-        <span class="sys-row-label">自动运行</span>
-        <span class="sys-row-val mono">交易日 {{ '%02d:%02d' % (integration.scheduler_hour, integration.scheduler_minute) }} · {{ integration.scheduler_pool_mode }}</span>
-      </div>
-      <div class="sys-row">
-        <span class="sys-row-label">AI 审计记录</span>
-        <span class="sys-row-val mono">季报 {{ integration.llm_report_audit_count }} · 公告 {{ integration.llm_event_audit_count }}</span>
-      </div>
-      <div class="sys-row">
-        <span class="sys-row-label">数据库占用</span>
-        <span class="sys-row-val mono">{{ '%.1f' % (health.duckdb_size_mb + health.sqlite_size_mb) }} MB</span>
-      </div>
-    </div>
-  </section>
-
+    </section>
   </div>
 
-  <!-- Important Persistent System Logs -->
-  <section id="important-logs" class="card card-lg">
-    <div class="sys-panel-head">
-      <div>
-        <h2 class="sys-panel-title">重要运行日志</h2>
-        <div class="sys-panel-sub">记录定时调度、数据下载失败、限流补抓恢复、锚点自愈对齐与方案变更（自动保留最近 500 条）</div>
-      </div>
-      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-        <div class="seg-group" id="log-level-tabs" role="tablist" aria-label="日志级别筛选">
-          <button type="button" class="seg-item active" data-level="ALL" onclick="loadSystemLogs('ALL', this)">全部</button>
-          <button type="button" class="seg-item" data-level="ERROR" onclick="loadSystemLogs('ERROR', this)">错误</button>
-          <button type="button" class="seg-item" data-level="WARN" onclick="loadSystemLogs('WARN', this)">警告</button>
-          <button type="button" class="seg-item" data-level="INFO" onclick="loadSystemLogs('INFO', this)">信息</button>
-        </div>
-        <button type="button" class="btn" onclick="loadSystemLogs(currentLogLevel)">刷新日志</button>
-      </div>
-    </div>
-
-    {% set _cat_map = {
-      'INTEGRITY': '数据校验',
-      'SYNC': '数据同步',
-      'PIPELINE': '推荐流水线',
-      'SCHEDULER': '定时调度',
-      'EVOLUTION': '权重方案',
-      'LLM': 'AI 配置'
-    } %}
-    <div class="table-wrap" style="border:1px solid var(--outline-variant); border-radius:var(--radius); max-height:360px; overflow-y:auto;">
-      <table>
-        <thead>
-          <tr>
-            <th style="width:155px;">时间</th>
-            <th style="width:76px;">级别</th>
-            <th style="width:96px;">模块</th>
-            <th>事件与详情</th>
-          </tr>
-        </thead>
-        <tbody id="system-logs-tbody">
-          {% if system_logs %}
-            {% for log in system_logs %}
-              <tr>
-                <td class="mono muted" style="white-space:nowrap;">{{ log.created_at }}</td>
-                <td>
-                  {% if log.level == 'ERROR' %}
-                    <span class="badge badge-red">错误</span>
-                  {% elif log.level == 'WARN' %}
-                    <span class="badge badge-yellow">警告</span>
-                  {% else %}
-                    <span class="badge badge-green">信息</span>
-                  {% endif %}
-                </td>
-                <td><span class="badge badge-stone badge-sm">{{ _cat_map.get(log.category, log.category) }}</span></td>
-                <td>
-                  <div style="font-weight:600; color:var(--text);">{{ log.title }}</div>
-                  <div class="muted" style="margin-top:2px; word-break:break-word;">{{ log.detail }}</div>
-                </td>
-              </tr>
-            {% endfor %}
-          {% else %}
-            <tr>
-              <td colspan="4" class="muted" style="text-align:center; padding:22px;">暂无重要运行日志（执行一次数据同步或定时调度后将自动记录）</td>
-            </tr>
-          {% endif %}
-        </tbody>
-      </table>
-    </div>
-  </section>
-
   <!-- AI / Rule-Based Post-Mortem Review Section -->
-  <section id="review-panel" class="card card-lg">
+  <section id="review-panel" class="card card-lg sys-panel review-panel">
     <div class="sys-panel-head">
       <div>
         <h2 class="sys-panel-title">AI 复盘与推荐逻辑体检</h2>
-        <div class="sys-panel-sub">只给证据与修改建议，绝不自动改代码或参数，由你决定是否采纳</div>
+        <div class="sys-panel-sub">只给证据与修改建议，绝不自动改代码或参数，由你决定是否采纳。报告可一键复制给 AI 做进一步审查与代码修改。</div>
       </div>
-      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+      <div class="rev-controls">
         <select id="rev-days">
           <option value="30">复盘近 30 天</option>
           <option value="90" selected>复盘近 90 天</option>
@@ -709,13 +521,19 @@
       </div>
     </div>
 
-    {% set latest_rev = reviews[0] if reviews else None %}
     <div id="review-detail-box">
       {% if latest_rev %}
+        {% set report = latest_rev.report or {} %}
+        {% set snap = latest_rev.metrics or {} %}
+        {% set perf = snap.get('performance', {}) %}
+        {% set evo = snap.get('active_evolution', {}) %}
+        {% set ic = snap.get('factor_ic_20d', {}) %}
+        {% set veto_cf = snap.get('veto_counterfactual_20d', {}) %}
+        {% set dist = snap.get('distributions', {}) %}
         {% set v_map = {
-          'HEALTHY': ('badge-green', '逻辑运行健康'),
-          'WATCH': ('badge-yellow', '建议持续观察'),
-          'NEEDS_ATTENTION': ('badge-red', '需要重点调整'),
+          'HEALTHY': ('badge-green', '运行健康'),
+          'WATCH': ('badge-yellow', '建议继续观察'),
+          'NEEDS_ATTENTION': ('badge-red', '需要重点检查'),
           'INSUFFICIENT_DATA': ('badge-stone', '样本不足 · 暂不建议调参')
         } %}
         {% set d_map = {
@@ -726,78 +544,223 @@
         } %}
         {% set v_info = v_map.get(latest_rev.overall_verdict, ('badge-stone', latest_rev.overall_verdict)) %}
         {% set d_info = d_map.get(latest_rev.user_decision, ('badge-stone', latest_rev.user_decision)) %}
-        <div class="card-soft" style="padding:16px;">
-          <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px;">
-            <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap;">
+        {% set hero_cls = 'rev-healthy' if latest_rev.overall_verdict == 'HEALTHY' else ('rev-watch' if latest_rev.overall_verdict == 'WATCH' else ('rev-needs' if latest_rev.overall_verdict == 'NEEDS_ATTENTION' else 'rev-insufficient')) %}
+
+        <div class="rev-hero {{ hero_cls }}">
+          <div class="rev-hero-top">
+            <div class="rev-badges">
               <span class="badge {{ v_info[0] }}">{{ v_info[1] }}</span>
-              <span class="badge badge-amber">{% if latest_rev.used_llm %}AI 分析 ({{ latest_rev.model_name }}){% else %}规则引擎诊断{% endif %}</span>
+              <span class="badge badge-amber">{% if latest_rev.used_llm %}AI 分析 · {{ latest_rev.model_name }}{% else %}规则引擎诊断{% endif %}</span>
               <span class="badge {{ d_info[0] }}" id="rev-decision-badge">{{ d_info[1] }}</span>
             </div>
             <span class="mono muted">{{ latest_rev.review_id }} · {{ latest_rev.created_at[:10] }} · 样本 {{ latest_rev.sample_days }} 天</span>
           </div>
-
-          <p class="subtle" style="margin:6px 0 10px; line-height:1.6;">{{ latest_rev.summary }}</p>
-          {% if latest_rev.report.sample_warning %}
-            <div style="font-size:12.5px; color:#904D00; background:#FFF2DC; border:1px solid #F3D1A0; padding:8px 12px; border-radius:var(--radius); margin-bottom:10px;">
-              {{ latest_rev.report.sample_warning }}
-            </div>
+          <p class="rev-summary">{{ latest_rev.summary }}</p>
+          {% if report.get('sample_warning') %}
+            <div class="rev-warning"><strong>样本提示：</strong>{{ report.get('sample_warning') }}</div>
           {% endif %}
+        </div>
 
-          {% if latest_rev.report.strengths or latest_rev.report.weaknesses %}
-            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(240px, 1fr)); gap:12px; margin-bottom:12px;">
-              {% if latest_rev.report.strengths %}
-                <div>
-                  <div class="muted" style="font-weight:700; margin-bottom:4px; color:var(--tertiary);">做得好的地方</div>
-                  <ul style="margin:0; padding-left:18px; font-size:13px; color:var(--text-secondary);">
-                    {% for s in latest_rev.report.strengths %}<li>{{ s }}</li>{% endfor %}
-                  </ul>
+        <div class="rev-metrics">
+          <div class="rev-metric">
+            <div class="rev-metric-label">复盘区间</div>
+            <div class="rev-metric-val mono">{{ latest_rev.period_start or '暂无' }} ~ {{ latest_rev.period_end or '暂无' }}</div>
+            <div class="rev-metric-sub">回看 {{ latest_rev.lookback_days }} 天</div>
+          </div>
+          <div class="rev-metric">
+            <div class="rev-metric-label">样本天数</div>
+            <div class="rev-metric-val mono">{{ latest_rev.sample_days }} 天</div>
+            <div class="rev-metric-sub">少于 20 天不建议调参</div>
+          </div>
+          <div class="rev-metric">
+            <div class="rev-metric-label">跟踪基金</div>
+            <div class="rev-metric-val mono">{{ snap.get('active_tracked_count', 0) }} 只</div>
+            <div class="rev-metric-sub">累计推荐过 {{ snap.get('unique_recommended_funds', 0) }} 只 · 红灯 {{ snap.get('red_alert_funds_now', 0) }} 只</div>
+          </div>
+          <div class="rev-metric">
+            <div class="rev-metric-label">合格基金池</div>
+            <div class="rev-metric-val mono">{{ snap.get('eligible_fund_count', 0) }} 只</div>
+            <div class="rev-metric-sub">当前权重 {{ evo.get('version_id', '-') }}</div>
+          </div>
+          <div class="rev-metric">
+            <div class="rev-metric-label">平均累计收益</div>
+            <div class="rev-metric-val mono">{% if perf.get('avg_cum_return_pct') is not none %}{{ '%+.2f' % perf.get('avg_cum_return_pct') }}%{% else %}暂无数据{% endif %}</div>
+            <div class="rev-metric-sub">正收益比例 {{ perf.get('positive_return_rate_pct') if perf.get('positive_return_rate_pct') is not none else '-' }}%</div>
+          </div>
+          <div class="rev-metric">
+            <div class="rev-metric-label">平均超额（相对沪深300）</div>
+            <div class="rev-metric-val mono">{% if perf.get('avg_excess_vs_csi300_pct') is not none %}{{ '%+.2f' % perf.get('avg_excess_vs_csi300_pct') }}%{% else %}暂无数据{% endif %}</div>
+            <div class="rev-metric-sub">跑赢比例 {{ perf.get('beat_csi300_rate_pct') if perf.get('beat_csi300_rate_pct') is not none else '-' }}%</div>
+          </div>
+          <div class="rev-metric">
+            <div class="rev-metric-label">因子有效截面</div>
+            <div class="rev-metric-val mono">{{ ic.get('evaluated_dates', 0) }} 个</div>
+            <div class="rev-metric-sub">前瞻 {{ ic.get('horizon_td', 20) }} 个交易日</div>
+          </div>
+          <div class="rev-metric">
+            <div class="rev-metric-label">否决拦截评估</div>
+            <div class="rev-metric-val mono">{{ veto_cf.get('evaluated_count', 0) }} 条</div>
+            <div class="rev-metric-sub">季报审计 {{ snap.get('llm_audit_count', 0) }} 条 · 公告 {{ snap.get('llm_event_audit_count', 0) }} 条</div>
+          </div>
+        </div>
+
+        <div class="rev-evidence">
+          <div class="rev-block">
+            <div class="rev-block-title">三个因子近期有没有区分度 <span class="muted">20 日 Rank IC</span></div>
+            <div class="rev-block-note">Rank IC 可以理解为「系统打分高低」与「基金后面 20 天涨跌」的排序吻合度：越接近 +1 越好，接近 0 表示没有区分度，负数表示短期反向。单期数值噪声很大，需要结合评估次数一起看。</div>
+            <table class="rev-table">
+              <thead><tr><th>因子</th><th class="num">平均 Rank IC</th><th class="num">样本数</th><th class="num">正向率</th></tr></thead>
+              <tbody>
+                {% for fk, fname in [('z_fit_etf', '独立赚钱'), ('z_peer_resid', '跑赢同类'), ('z_inv_dda', '抗跌修复'), ('comp3_score', 'Comp3 综合分')] %}
+                  {% set info = ic.get('factors', {}).get(fk, {}) %}
+                  <tr>
+                    <td>{{ fname }}<div class="muted mono" style="font-size:11px;">{{ fk }}</div></td>
+                    <td class="num mono">{% if info.get('mean_ic') is not none %}{{ '%+.4f' % info.get('mean_ic') }}{% else %}-{% endif %}</td>
+                    <td class="num mono">{{ info.get('n', 0) }}</td>
+                    <td class="num mono">{% if info.get('ic_positive_rate_pct') is not none %}{{ info.get('ic_positive_rate_pct') }}%{% else %}-{% endif %}</td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+
+          <div class="rev-block">
+            <div class="rev-block-title">硬否决拦得对不对 <span class="muted">被拦后 20 日反事实</span></div>
+            <div class="rev-block-note">看被规则挡掉的基金，在被挡之后 20 个交易日相对沪深300是涨还是跌：平均超额为负说明拦对了；为正且样本足够多，要怀疑是否误杀。</div>
+            {% if veto_cf.get('by_reason') %}
+              <table class="rev-table">
+                <thead><tr><th>拦截规则</th><th class="num">拦截数</th><th class="num">后 20 日平均超额</th><th class="num">跑输比例</th></tr></thead>
+                <tbody>
+                  {% for r_code, stats in veto_cf.get('by_reason', {}).items() %}
+                  <tr>
+                    <td>{{ veto_names.get(r_code, r_code) }}<div class="muted mono" style="font-size:11px;">{{ r_code }}</div></td>
+                    <td class="num mono">{{ stats.get('count', 0) }}</td>
+                    <td class="num mono{% if stats.get('avg_excess_pct', 0) > 0 %}" style="color:var(--gain);{% endif %}">{{ '%+.2f' % stats.get('avg_excess_pct', 0) }}%</td>
+                    <td class="num mono">{{ stats.get('underperform_rate_pct', 0) }}%</td>
+                  </tr>
+                  {% endfor %}
+                </tbody>
+              </table>
+            {% else %}
+              <div class="muted" style="padding:10px 0; line-height:1.6;">暂无可评估记录：可能还没有足够多的拦截样本，或拦截后尚未走满 20 个交易日。</div>
+            {% endif %}
+          </div>
+        </div>
+
+        <div class="rev-dist">
+          <div class="rev-dist-box">
+            <div class="rev-dist-title">推荐行业分布</div>
+            <div class="chip-row">
+              {% if dist.get('sectors') %}
+                {% for k, v in dist.get('sectors', {}).items() %}<span class="badge badge-stone">{{ sector_names.get(k, k) }} <b class="mono">{{ v }}</b></span>{% endfor %}
+              {% else %}<span class="muted">暂无数据</span>{% endif %}
+            </div>
+          </div>
+          <div class="rev-dist-box">
+            <div class="rev-dist-title">否决原因分布</div>
+            <div class="chip-row">
+              {% if dist.get('vetos') %}
+                {% for k, v in dist.get('vetos', {}).items() %}<span class="badge badge-stone">{{ veto_names.get(k, k) }} <b class="mono">{{ v }}</b></span>{% endfor %}
+              {% else %}<span class="muted">暂无数据</span>{% endif %}
+            </div>
+          </div>
+          <div class="rev-dist-box">
+            <div class="rev-dist-title">预警级别分布</div>
+            <div class="chip-row">
+              {% if dist.get('alerts') %}
+                {% for k, v in dist.get('alerts', {}).items() %}<span class="badge badge-stone">{{ {'RED':'红灯','YELLOW':'黄灯','GREEN':'绿灯'}.get(k, k) }} <b class="mono">{{ v }}</b></span>{% endfor %}
+              {% else %}<span class="muted">暂无数据</span>{% endif %}
+            </div>
+          </div>
+          <div class="rev-dist-box">
+            <div class="rev-dist-title">市场温度状态</div>
+            <div class="chip-row">
+              {% if dist.get('regimes') %}
+                {% for k, v in dist.get('regimes', {}).items() %}<span class="badge badge-stone">{{ {'OFFENSIVE':'偏暖','BREAKOUT_UNLOCK':'放量突破','DEFENSIVE':'偏冷防守'}.get(k, k) }} <b class="mono">{{ v }}</b></span>{% endfor %}
+              {% else %}<span class="muted">暂无数据</span>{% endif %}
+            </div>
+          </div>
+        </div>
+
+        {% if report.get('strengths') or report.get('weaknesses') %}
+          <div class="rev-lists">
+            {% if report.get('strengths') %}
+              <div class="rev-list-card is-good">
+                <div class="rev-list-title">做得好的地方</div>
+                <ul class="rev-list">{% for s in report.get('strengths', []) %}<li>{{ s }}</li>{% endfor %}</ul>
+              </div>
+            {% endif %}
+            {% if report.get('weaknesses') %}
+              <div class="rev-list-card is-bad">
+                <div class="rev-list-title">需要关注的问题</div>
+                <ul class="rev-list">{% for w in report.get('weaknesses', []) %}<li>{{ w }}</li>{% endfor %}</ul>
+              </div>
+            {% endif %}
+          </div>
+        {% endif %}
+
+        {% if report.get('suggestions') %}
+          <div class="rev-suggestions">
+            {% for sg in report.get('suggestions', []) %}
+              {% set cat_map = {'UNIVERSE':'基金池范围','FACTOR_WEIGHT':'因子权重','VETO_RULE':'硬否决规则','ALERT_RULE':'预警规则','DATA_QUALITY':'数据质量','NO_CHANGE':'暂不调整'} %}
+              {% set pri_map = {'HIGH':'高优先级','MEDIUM':'中优先级','LOW':'低优先级'} %}
+              <div class="rev-suggestion">
+                <div class="rev-suggestion-head">
+                  <span class="badge badge-sm {% if sg.get('priority') == 'HIGH' %}badge-red{% elif sg.get('priority') == 'MEDIUM' %}badge-yellow{% else %}badge-stone{% endif %}">{{ pri_map.get(sg.get('priority'), sg.get('priority')) }}</span>
+                  <span class="rev-suggestion-title">{{ sg.get('title') }}</span>
+                  <span class="badge badge-stone badge-sm">{{ cat_map.get(sg.get('category'), sg.get('category')) }}</span>
                 </div>
+                <dl class="rev-suggestion-grid">
+                  <dt>为什么</dt><dd>{{ sg.get('rationale') }}</dd>
+                  <dt>证据</dt><dd class="mono" style="font-size:12px;">{{ sg.get('evidence_ref') }}</dd>
+                  <dt>建议做法</dt><dd>{{ sg.get('proposed_action') }}</dd>
+                  <dt>风险提示</dt><dd>{{ sg.get('risk_note') }}</dd>
+                </dl>
+              </div>
+            {% endfor %}
+          </div>
+        {% endif %}
+
+        <div class="rev-lists" style="grid-template-columns:1fr;">
+          <div class="rev-list-card is-gap">
+            <div class="rev-list-title" style="color:var(--text-secondary);">证据缺口与限制（先看清楚哪些结论还不能下）</div>
+            <ul class="rev-list">
+              {% if latest_rev.sample_days < 20 %}<li>推荐样本只有 {{ latest_rev.sample_days }} 个交易日，少于 20 日门槛，当前收益和胜率还不具有统计意义。</li>{% endif %}
+              {% if not ic.get('evaluated_dates') %}<li>还没有足够多的因子截面数据来计算 Rank IC，无法判断各因子近期是否有效。</li>{% endif %}
+              {% if not veto_cf.get('evaluated_count') %}<li>还没有可评估的否决拦截样本（或拦截后未满 20 个交易日），无法验证硬否决近期是否误杀。</li>{% endif %}
+              {% if not snap.get('llm_audit_count') %}<li>尚无季报 AI 审计记录；公告与季报语义排雷的效果暂时无法评估。</li>{% endif %}
+              {% if not snap.get('eligible_fund_count') %}<li>数据库中还没有合格基金池数据，需要先在控制中心运行一次推荐流程。</li>{% endif %}
+              {% if latest_rev.sample_days >= 20 and snap.get('eligible_fund_count') and ic.get('evaluated_dates') and veto_cf.get('evaluated_count') and snap.get('llm_audit_count') %}
+                <li>当前样本较完整，但复盘只基于历史数据，不能保证未来收益；任何调参都需要离线验证与人工审批。</li>
               {% endif %}
-              {% if latest_rev.report.weaknesses %}
-                <div>
-                  <div class="muted" style="font-weight:700; margin-bottom:4px; color:var(--gain);">潜在问题</div>
-                  <ul style="margin:0; padding-left:18px; font-size:13px; color:var(--text-secondary);">
-                    {% for w in latest_rev.report.weaknesses %}<li>{{ w }}</li>{% endfor %}
-                  </ul>
-                </div>
-              {% endif %}
-            </div>
-          {% endif %}
+              <li>以上数字全部来自系统真实数据库快照；如需核对，可复制下方完整报告交给 AI，对照代码逐项验证。</li>
+            </ul>
+          </div>
+        </div>
 
-          {% if latest_rev.report.suggestions %}
-            <div class="muted" style="font-weight:700; margin-bottom:6px;">修改建议（由你决定是否执行）</div>
-            <div style="display:flex; flex-direction:column; gap:8px;">
-              {% for sg in latest_rev.report.suggestions %}
-                <div style="background:var(--surface-lowest); border:1px solid var(--outline-variant); border-radius:var(--radius); padding:11px 13px;">
-                  <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap; margin-bottom:4px;">
-                    <span class="badge badge-sm {% if sg.priority == 'HIGH' %}badge-red{% elif sg.priority == 'MEDIUM' %}badge-yellow{% else %}badge-stone{% endif %}">{{ sg.priority }}</span>
-                    <strong style="font-size:13.5px;">{{ sg.title }}</strong>
-                    <span class="muted mono">{{ sg.evidence_ref }}</span>
-                  </div>
-                  <div class="subtle" style="font-size:12.5px;">{{ sg.rationale }}</div>
-                  <div style="font-size:12.5px; margin-top:4px;"><strong>建议做法：</strong>{{ sg.proposed_action }}</div>
-                  <div class="muted" style="font-size:12px; margin-top:2px;">风险提示：{{ sg.risk_note }}</div>
-                </div>
-              {% endfor %}
-            </div>
-          {% endif %}
-
-          <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-top:12px; padding-top:12px; border-top:1px solid var(--outline-variant);">
-            <input type="text" id="rev-note" value="{{ latest_rev.user_note or '' }}" placeholder="可选：记录你的判断或待办备注" style="flex:1; min-width:200px;" />
+        <div class="rev-actions">
+          <div class="rev-copy-row">
+            <button class="btn btn-primary" type="button" onclick="copyReviewText()">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="width:15px;height:15px;"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>
+              复制完整报告 + AI 审查提示词
+            </button>
+            <span class="muted">复制后可直接粘贴给 AI，让它复核证据、验证逻辑并给出修改方案（包含项目铁律与快照 JSON）。</span>
+          </div>
+          <textarea id="rev-copy-text" hidden>{{ latest_rev.ai_copy_text or '' }}</textarea>
+          <div class="rev-decision-row">
+            <input type="text" id="rev-note" value="{{ latest_rev.user_note or '' }}" placeholder="可选：记录你的判断或待办备注" />
             <button class="btn btn-primary" type="button" onclick="decideReview('{{ latest_rev.review_id }}', 'ACCEPTED')">采纳待办</button>
             <button class="btn" type="button" onclick="decideReview('{{ latest_rev.review_id }}', 'DEFERRED')">暂缓</button>
             <button class="btn" type="button" onclick="decideReview('{{ latest_rev.review_id }}', 'REJECTED')">忽略</button>
           </div>
         </div>
       {% else %}
-        <div class="card-soft muted" style="text-align:center; padding:26px;">
-          尚未生成过复盘报告。点击右上角「生成复盘报告」即可对当前真实运行数据做体检。
-        </div>
+        <div class="rev-empty">尚未生成过复盘报告。点击右上角「生成复盘报告」即可对当前真实运行数据做体检；报告会给出证据、问题、建议，并支持一键复制给 AI 继续审查代码。</div>
       {% endif %}
     </div>
 
     {% if reviews | length > 1 %}
-      <details style="margin-top:12px;">
+      <details style="margin-top:14px;">
         <summary class="muted" style="cursor:pointer; font-weight:600;">历史复盘记录（{{ reviews | length }} 份）</summary>
         <div class="table-wrap" style="margin-top:8px; border:1px solid var(--outline-variant); border-radius:var(--radius);">
           <table>
@@ -820,6 +783,68 @@
     {% endif %}
   </section>
 
+  <!-- Logs: collapsed at bottom, expand to search -->
+  <section id="important-logs" class="card card-lg sys-panel logs-panel">
+    <details id="logs-details" class="logs-details">
+      <summary>
+        <div class="logs-summary-main">
+          <span class="logs-chevron">▸</span>
+          <div>
+            <h2 class="sys-panel-title">日志</h2>
+            <div class="sys-panel-sub">记录定时调度、数据下载失败、限流补抓恢复、锚点自愈对齐与方案变更（保留最近 500 条，页面最多加载最近 200 条）</div>
+          </div>
+        </div>
+        <span class="logs-summary-hint">平时收起，需要时展开查看或搜索</span>
+      </summary>
+      <div class="logs-body">
+        <div class="logs-toolbar">
+          <div class="logs-search-wrap">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <input type="search" id="log-search" placeholder="搜索时间、级别、模块或事件内容…" autocomplete="off" oninput="onLogSearchInput()" />
+          </div>
+          <div class="seg-group" id="log-level-tabs" role="tablist" aria-label="日志级别筛选">
+            <button type="button" class="seg-item active" data-level="ALL" onclick="loadSystemLogs('ALL', this)">全部</button>
+            <button type="button" class="seg-item" data-level="ERROR" onclick="loadSystemLogs('ERROR', this)">错误</button>
+            <button type="button" class="seg-item" data-level="WARN" onclick="loadSystemLogs('WARN', this)">警告</button>
+            <button type="button" class="seg-item" data-level="INFO" onclick="loadSystemLogs('INFO', this)">信息</button>
+          </div>
+          <button type="button" class="btn" onclick="loadSystemLogs(currentLogLevel)">刷新日志</button>
+        </div>
+        {% set _cat_map = {'INTEGRITY': '数据校验','SYNC': '数据同步','PIPELINE': '推荐流水线','SCHEDULER': '定时调度','EVOLUTION': '权重方案','LLM': 'AI 配置'} %}
+        <div class="table-wrap logs-table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:155px;">时间</th>
+                <th style="width:76px;">级别</th>
+                <th style="width:96px;">模块</th>
+                <th>事件与详情</th>
+              </tr>
+            </thead>
+            <tbody id="system-logs-tbody">
+              {% if system_logs %}
+                {% for log in system_logs %}
+                  <tr>
+                    <td class="mono muted" style="white-space:nowrap;">{{ log.created_at }}</td>
+                    <td>{% if log.level == 'ERROR' %}<span class="badge badge-red">错误</span>{% elif log.level == 'WARN' %}<span class="badge badge-yellow">警告</span>{% else %}<span class="badge badge-green">信息</span>{% endif %}</td>
+                    <td><span class="badge badge-stone badge-sm">{{ _cat_map.get(log.category, log.category) }}</span></td>
+                    <td>
+                      <div style="font-weight:600; color:var(--text);">{{ log.title }}</div>
+                      <div class="muted" style="margin-top:2px; word-break:break-word;">{{ log.detail }}</div>
+                    </td>
+                  </tr>
+                {% endfor %}
+              {% else %}
+                <tr><td colspan="4" class="muted" style="text-align:center; padding:22px;">暂无日志（执行一次数据同步或定时调度后将自动记录）</td></tr>
+              {% endif %}
+            </tbody>
+          </table>
+        </div>
+        <div id="log-count-hint" class="logs-count">展开后将加载最近 200 条日志，可按关键词和级别筛选。</div>
+      </div>
+    </details>
+  </section>
+
   <!-- Change admin password modal -->
   <div id="pw-modal" class="modal-backdrop" hidden onclick="if(event.target===this) closePwModal()">
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="pw-modal-title">
@@ -827,9 +852,8 @@
         <h3 id="pw-modal-title" class="font-display" style="margin:0; font-size:20px; font-weight:600;">修改管理密码</h3>
         <button class="btn btn-xs" type="button" onclick="closePwModal()" aria-label="关闭" style="padding:5px 8px;">✕</button>
       </div>
-      <div class="muted">修改后以本地库密码为准（优先于 .env 里的 ADMIN_PASSWORD），下次登录请使用新密码。</div>
+      <div class="muted">修改后以本地库密码为准（优先于 .env 里的 ADMIN_PASSWORD），下次登录请使用新密码。当前设备会保持登录。</div>
       <div class="pw-form">
-        <label>当前密码<input type="password" id="pw-current" autocomplete="current-password"></label>
         <label>新密码（至少 8 位）<input type="password" id="pw-new" autocomplete="new-password"></label>
         <label>确认新密码<input type="password" id="pw-confirm" autocomplete="new-password"></label>
       </div>
@@ -838,6 +862,7 @@
         <button class="btn btn-primary" type="button" onclick="changePassword()">保存新密码</button>
       </div>
     </div>
+  </div>
   </div>
 
   <script>
@@ -984,14 +1009,20 @@
       updateModelPickerLabel("reasoning");
     }
 
-    function setButtonsDisabled(disabled) {
-      document.getElementById("btn-sync-quick").disabled = disabled;
-      document.getElementById("btn-sync-full").disabled = disabled;
+    function setJobButtons(running) {
+      document.getElementById("btn-run-now").disabled = running;
+      document.getElementById("btn-stop-job").disabled = !running;
     }
 
     function renderJobState(s) {
       const badge = document.getElementById("job-badge");
-      const map = { idle: ["badge-stone", "待命"], running: ["badge-amber", "运行中"], success: ["badge-green", "成功"], error: ["badge-red", "失败"] };
+      const map = {
+        idle: ["badge-stone", "待命"],
+        running: ["badge-amber", "运行中"],
+        success: ["badge-green", "成功"],
+        error: ["badge-red", "失败"],
+        cancelled: ["badge-stone", "已停止"]
+      };
       const [cls, text] = map[s.status] || map.idle;
       badge.className = "badge " + cls;
       badge.textContent = text;
@@ -1004,44 +1035,73 @@
         el.textContent = s.logs.join("\n");
         el.scrollTop = el.scrollHeight;
       }
-      setButtonsDisabled(s.status === "running");
+      setJobButtons(s.status === "running");
     }
 
+    let pollTimer = null;
+
     async function pollJob() {
+      pollTimer = null;
       const resp = await fetch("/api/v1/system/job-status");
       if (!resp.ok) return;
       const s = await resp.json();
       renderJobState(s);
       if (s.status === "running") {
-        setTimeout(pollJob, 1500);
+        pollTimer = setTimeout(pollJob, 1500);
       } else if (s.status === "success") {
-        showToast("更新完成，正在刷新…");
+        showToast("推荐流程完成，正在刷新…");
         setTimeout(() => location.reload(), 900);
+      } else if (s.status === "cancelled") {
+        showToast("任务已强制停止");
+        loadSystemLogs(currentLogLevel);
       } else if (s.status === "error") {
-        showToast("更新失败，请查看日志", "err");
+        showToast("运行失败，请查看日志", "err");
         loadSystemLogs(currentLogLevel);
       }
     }
 
-    async function triggerSync(mode) {
+    async function triggerSync() {
       const force = document.getElementById("sync-force").checked;
-      setButtonsDisabled(true);
+      const runBtn = document.getElementById("btn-run-now");
+      runBtn.disabled = true;
       const resp = await fetch("/api/v1/system/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode, force })
+        body: JSON.stringify({ mode: "full", force })
       });
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({}));
         showToast(err.detail || "启动失败", "err");
-        setButtonsDisabled(false);
+        runBtn.disabled = false;
         return;
       }
-      renderJobState(await resp.json());
-      showToast(mode === "full" ? "已排队全量更新" : "已排队快速更新");
+      const state = await resp.json();
+      renderJobState(state);
+      setJobButtons(true);
+      showToast("已启动推荐流程");
       pollJob();
     }
 
+    async function stopSyncJob() {
+      const btn = document.getElementById("btn-stop-job");
+      btn.disabled = true;
+      btn.textContent = "停止中…";
+      const resp = await fetch("/api/v1/system/job-stop", { method: "POST" });
+      const data = await resp.json().catch(() => ({}));
+      btn.textContent = "强制停止";
+      if (!resp.ok) {
+        showToast(data.detail || "停止失败", "err");
+        setJobButtons(true);
+        return;
+      }
+      renderJobState(data);
+      document.getElementById("btn-run-now").disabled = true;
+      btn.disabled = true;
+      showToast("已发送强制停止请求，等待任务停止…");
+      if (!pollTimer) pollTimer = setTimeout(pollJob, 1000);
+    }
+
+    /* ---------- Logs with search ---------- */
     const LOG_CAT_ZH = {
       INTEGRITY: "数据校验",
       SYNC: "数据同步",
@@ -1051,6 +1111,77 @@
       LLM: "AI 配置"
     };
     let currentLogLevel = "ALL";
+    let cachedLogs = null;
+    let logKeyword = "";
+
+    function escapeHtml(s) {
+      return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    function renderSystemLogs() {
+      const tbody = document.getElementById("system-logs-tbody");
+      const hint = document.getElementById("log-count-hint");
+      const rows = cachedLogs || [];
+      const kw = logKeyword.trim().toLowerCase();
+      const filtered = kw
+        ? rows.filter(r => {
+            const lvlZh = r.level === "ERROR" ? "错误" : (r.level === "WARN" ? "警告" : "信息");
+            const hay = [r.created_at, r.level, lvlZh, r.category, LOG_CAT_ZH[r.category] || "", r.title, r.detail].join(" ").toLowerCase();
+            return hay.includes(kw);
+          })
+        : rows;
+      tbody.innerHTML = "";
+      if (!filtered.length) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 4;
+        td.className = "muted";
+        td.style.textAlign = "center";
+        td.style.padding = "22px";
+        td.textContent = cachedLogs && cachedLogs.length ? "没有匹配当前关键词的日志" : "当前筛选条件下暂无日志";
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+      } else {
+        for (const r of filtered) {
+          const tr = document.createElement("tr");
+          const tdTime = document.createElement("td");
+          tdTime.className = "mono muted";
+          tdTime.style.whiteSpace = "nowrap";
+          tdTime.textContent = r.created_at;
+
+          const tdLvl = document.createElement("td");
+          const lvlBadge = document.createElement("span");
+          lvlBadge.className = r.level === "ERROR" ? "badge badge-red" : (r.level === "WARN" ? "badge badge-yellow" : "badge badge-green");
+          lvlBadge.textContent = r.level === "ERROR" ? "错误" : (r.level === "WARN" ? "警告" : "信息");
+          tdLvl.appendChild(lvlBadge);
+
+          const tdCat = document.createElement("td");
+          const catBadge = document.createElement("span");
+          catBadge.className = "badge badge-stone badge-sm";
+          catBadge.textContent = LOG_CAT_ZH[r.category] || r.category;
+          tdCat.appendChild(catBadge);
+
+          const tdMsg = document.createElement("td");
+          const titleDiv = document.createElement("div");
+          titleDiv.style.fontWeight = "600";
+          titleDiv.style.color = "var(--text)";
+          titleDiv.textContent = r.title;
+          const detailDiv = document.createElement("div");
+          detailDiv.className = "muted";
+          detailDiv.style.marginTop = "2px";
+          detailDiv.style.wordBreak = "break-word";
+          detailDiv.textContent = r.detail;
+          tdMsg.appendChild(titleDiv);
+          tdMsg.appendChild(detailDiv);
+
+          tr.append(tdTime, tdLvl, tdCat, tdMsg);
+          tbody.appendChild(tr);
+        }
+      }
+      hint.textContent = kw
+        ? `匹配关键词「${kw}」：${filtered.length} / ${rows.length} 条（已加载最近 ${rows.length} 条）`
+        : `共显示 ${filtered.length} 条（已加载最近 ${rows.length} 条，最多 200 条）`;
+    }
 
     async function loadSystemLogs(level = "ALL", tabEl = null) {
       currentLogLevel = level;
@@ -1058,61 +1189,31 @@
         document.querySelectorAll("#log-level-tabs .seg-item").forEach(b => b.classList.remove("active"));
         tabEl.classList.add("active");
       }
-      const resp = await fetch(`/api/v1/system/logs?level=${encodeURIComponent(level)}&limit=50`);
+      const resp = await fetch(`/api/v1/system/logs?level=${encodeURIComponent(level)}&limit=200`);
       if (!resp.ok) {
         showToast("加载日志失败", "err");
         return;
       }
-      const rows = await resp.json();
-      const tbody = document.getElementById("system-logs-tbody");
-      tbody.innerHTML = "";
-      if (!rows.length) {
-        const tr = document.createElement("tr");
-        const td = document.createElement("td");
-        td.colSpan = 4;
-        td.className = "muted";
-        td.style.textAlign = "center";
-        td.style.padding = "22px";
-        td.textContent = "当前筛选条件下暂无重要运行日志";
-        tr.appendChild(td);
-        tbody.appendChild(tr);
-        return;
+      cachedLogs = await resp.json();
+      renderSystemLogs();
+    }
+
+    function onLogSearchInput() {
+      logKeyword = document.getElementById("log-search").value || "";
+      if (cachedLogs === null) {
+        loadSystemLogs(currentLogLevel);
+      } else {
+        renderSystemLogs();
       }
-      for (const r of rows) {
-        const tr = document.createElement("tr");
+    }
 
-        const tdTime = document.createElement("td");
-        tdTime.className = "mono muted";
-        tdTime.style.whiteSpace = "nowrap";
-        tdTime.textContent = r.created_at;
-
-        const tdLvl = document.createElement("td");
-        const lvlBadge = document.createElement("span");
-        lvlBadge.className = r.level === "ERROR" ? "badge badge-red" : (r.level === "WARN" ? "badge badge-yellow" : "badge badge-green");
-        lvlBadge.textContent = r.level === "ERROR" ? "错误" : (r.level === "WARN" ? "警告" : "信息");
-        tdLvl.appendChild(lvlBadge);
-
-        const tdCat = document.createElement("td");
-        const catBadge = document.createElement("span");
-        catBadge.className = "badge badge-stone badge-sm";
-        catBadge.textContent = LOG_CAT_ZH[r.category] || r.category;
-        tdCat.appendChild(catBadge);
-
-        const tdMsg = document.createElement("td");
-        const titleDiv = document.createElement("div");
-        titleDiv.style.fontWeight = "600";
-        titleDiv.style.color = "var(--text)";
-        titleDiv.textContent = r.title;
-        const detailDiv = document.createElement("div");
-        detailDiv.className = "muted";
-        detailDiv.style.marginTop = "2px";
-        detailDiv.style.wordBreak = "break-word";
-        detailDiv.textContent = r.detail;
-        tdMsg.appendChild(titleDiv);
-        tdMsg.appendChild(detailDiv);
-
-        tr.append(tdTime, tdLvl, tdCat, tdMsg);
-        tbody.appendChild(tr);
+    function initLogsPanel() {
+      const details = document.getElementById("logs-details");
+      details.addEventListener("toggle", function () {
+        if (details.open && cachedLogs === null) loadSystemLogs(currentLogLevel);
+      });
+      if (location.hash === "#important-logs" || location.hash === "#logs-details") {
+        details.open = true;
       }
     }
 
@@ -1123,26 +1224,25 @@
 
     function openPwModal() {
       document.getElementById("pw-modal").hidden = false;
-      document.getElementById("pw-current").focus();
+      document.getElementById("pw-new").focus();
     }
     function closePwModal() {
       document.getElementById("pw-modal").hidden = true;
     }
 
     async function changePassword() {
-      const cur = document.getElementById("pw-current").value;
       const nw = document.getElementById("pw-new").value;
       const cf = document.getElementById("pw-confirm").value;
-      if (!cur || !nw) { showToast("请填写当前密码和新密码", "err"); return; }
+      if (!nw) { showToast("请填写新密码", "err"); return; }
+      if (nw.length < 8) { showToast("新密码至少需要 8 位", "err"); return; }
       if (nw !== cf) { showToast("两次输入的新密码不一致", "err"); return; }
       const resp = await fetch("/api/v1/auth/change-password", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ current_password: cur, new_password: nw })
+        body: JSON.stringify({ new_password: nw })
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) { showToast(data.detail || "修改失败", "err"); return; }
-      document.getElementById("pw-current").value = "";
       document.getElementById("pw-new").value = "";
       document.getElementById("pw-confirm").value = "";
       closePwModal();
@@ -1151,13 +1251,6 @@
 
     async function testWebhook() {
       const resp = await fetch("/api/v1/system/test-webhook", { method: "POST" });
-      const data = await resp.json();
-      showToast(data.message || "已检测", data.ok ? "ok" : "err");
-    }
-
-    async function testLlm() {
-      showToast("正在测试 OpenAI 兼容接口…");
-      const resp = await fetch("/api/v1/system/test-llm", { method: "POST" });
       const data = await resp.json();
       showToast(data.message || "已检测", data.ok ? "ok" : "err");
     }
@@ -1281,6 +1374,35 @@
       }
     }
 
+    function copyReviewText() {
+      const el = document.getElementById("rev-copy-text");
+      if (!el) return;
+      const text = el.value || el.textContent || "";
+      if (!text.trim()) { showToast("暂无可复制的报告内容", "err"); return; }
+      const done = () => showToast("已复制完整报告与 AI 审查提示词");
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopyText(text, done));
+      } else {
+        fallbackCopyText(text, done);
+      }
+    }
+
+    function fallbackCopyText(text, done) {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand("copy");
+        done();
+      } catch (e) {
+        showToast("复制失败，请手动选择报告文本", "err");
+      }
+      document.body.removeChild(ta);
+    }
+
     async function decideReview(reviewId, decision) {
       const note = document.getElementById("rev-note").value.trim();
       const resp = await fetch(`/api/v1/reviews/${encodeURIComponent(reviewId)}/decision`, {
@@ -1328,6 +1450,7 @@
     });
 
     initModelPickers();
+    initLogsPanel();
     {% if job.status == 'running' %}pollJob();{% endif %}
   </script>
 {% endblock %}

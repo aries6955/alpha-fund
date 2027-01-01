@@ -145,10 +145,11 @@ def test_change_password_overrides_env_password(tmp_path, monkeypatch):
     monkeypatch.setattr(auth_mod, "ADMIN_SESSION_SECRET", "")
     auth_mod.login_limiter.reset()
     client = _client(tmp_path)
-    assert client.post("/api/v1/auth/change-password", json={"current_password": "a-real-strong-password", "new_password": "brand-new-strong-pass"}).status_code == 401
+    assert client.post("/api/v1/auth/change-password", json={"new_password": "brand-new-strong-pass"}).status_code == 401
     assert client.post("/api/v1/auth/login", json={"password": "a-real-strong-password"}).status_code == 200
-    assert client.post("/api/v1/auth/change-password", json={"current_password": "wrong", "new_password": "brand-new-strong-pass"}).status_code == 401
-    assert client.post("/api/v1/auth/change-password", json={"current_password": "a-real-strong-password", "new_password": "brand-new-strong-pass"}).status_code == 200
+    # Direct change without providing the old password (session already proves admin identity)
+    assert client.post("/api/v1/auth/change-password", json={"new_password": "a-real-strong-password"}).status_code == 400
+    assert client.post("/api/v1/auth/change-password", json={"new_password": "brand-new-strong-pass"}).status_code == 200
     assert auth_mod.get_auth_source(tmp_path / "s.sqlite") == "db"
     # session cookie is reissued so the current device stays logged in
     assert client.get("/api/v1/system/integration-status").status_code == 200
@@ -187,6 +188,62 @@ def test_job_failure_is_reported(tmp_path, monkeypatch):
     jobs.run_pending_job(tmp_path / "m.duckdb", sql)
     st = jobs.get_job_status(sql)
     assert st["status"] == "error" and "boom" in st["message"]
+
+
+def test_job_stop_cancels_queued_and_running(tmp_path, monkeypatch):
+    from src.config import PipelineCancelled
+
+    sql = tmp_path / "s.sqlite"
+    init_sqlite(sql)
+    ok, st = jobs.request_sync_job(sql, mode="full", force=True)
+    assert ok and st["status"] == "running" and st["queued"]
+    stopped, st2 = jobs.request_stop_job(sql)
+    assert stopped and st2["status"] == "cancelled" and not st2["queued"]
+    assert jobs.run_pending_job(tmp_path / "m.duckdb", sql) is False  # cancelled before claim
+
+    assert jobs.request_sync_job(sql, mode="full", force=True)[0]
+    seen = {}
+
+    def fake_run(**kwargs):
+        cancel_check = kwargs.get("cancel_check")
+        assert callable(cancel_check)
+        stopped_again, _ = jobs.request_stop_job(sql)
+        assert stopped_again is True
+        cancel_check()
+        raise AssertionError("cancel_check should have raised")
+
+    monkeypatch.setattr(df_mod, "run_sync_and_daily", fake_run)
+    assert jobs.run_pending_job(tmp_path / "m.duckdb", sql) is True
+    final = jobs.get_job_status(sql)
+    assert final["status"] == "cancelled" and "强制停止" in final["message"]
+    assert final["stop_requested"] is False
+
+
+def test_job_stop_api_cancels_pending_job(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALLOW_WEB_SETUP", "1")
+    sql_p = tmp_path / "s.sqlite"
+    init_sqlite(sql_p)
+    client = TestClient(create_app(sqlite_path=sql_p, duckdb_path=tmp_path / "m.duckdb"))
+    assert client.post("/api/v1/system/job-stop").status_code in (401, 403)
+    assert client.post("/api/v1/auth/setup", json={"password": "strong-test-pass"}).status_code == 200
+    assert client.post("/api/v1/system/job-stop").status_code == 409
+    ok, _ = jobs.request_sync_job(sql_p, mode="full", force=True)
+    assert ok
+    resp = client.post("/api/v1/system/job-stop")
+    assert resp.status_code == 200 and resp.json()["status"] == "cancelled"
+
+
+def test_fetcher_honors_cancel_check_before_network(monkeypatch):
+    from src.config import PipelineCancelled
+
+    def cancel():
+        raise PipelineCancelled("stop")
+
+    monkeypatch.setattr(df_mod, "_get_session", lambda: (_ for _ in ()).throw(AssertionError("no network allowed")))
+    with pytest.raises(PipelineCancelled):
+        df_mod.fetch_pingzhongdata_nav("000001", cancel_check=cancel)
+    with pytest.raises(PipelineCancelled):
+        df_mod.fetch_jjgg_events("000001", cancel_check=cancel)
 
 
 # ---------- freshness retry & pre-market schedule ----------
@@ -594,7 +651,8 @@ def test_web_shows_download_failure_banner_and_control_center_important_logs(tmp
     # Login to Control Center -> displays Important Logs panel & filter API works
     assert client.post("/api/v1/auth/login", json={"password": "strong-admin-pass"}).status_code == 200
     sys_html = client.get("/system").text
-    assert "重要运行日志" in sys_html
+    assert "重要运行日志" not in sys_html
+    assert 'id="logs-details"' in sys_html and 'id="log-search"' in sys_html
     assert "数据下载失败" in sys_html
     assert "SEMI_ELEC" in sys_html
 
@@ -788,3 +846,61 @@ def test_tracking_detail_nav_curve_aligns_with_entry_nav_date(tmp_path):
     assert detail["nav_series"][0]["fund_cum_pct"] == 0.0
     assert abs(detail["nav_series"][-1]["fund_cum_pct"] - 10.0) < 1e-6
     assert abs(detail["nav_series"][-1]["csi300_cum_pct"] - 1.0) < 1e-6
+
+
+def test_control_center_llm_status_and_review_copy_export(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALLOW_WEB_SETUP", "1")
+    for k in (
+        "LLM_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "LLM_BASE_URL", "OPENAI_BASE_URL",
+        "LLM_FAST_MODEL", "LLM_REASONING_MODEL", "LLM_MODEL", "OPENAI_MODEL",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    sql_p = tmp_path / "state.sqlite"
+    duck_p = tmp_path / "market.duckdb"
+    init_sqlite(sql_p)
+    client = TestClient(create_app(sqlite_path=sql_p, duckdb_path=duck_p))
+    assert client.post("/api/v1/auth/setup", json={"password": "strong-test-pass"}).status_code == 200
+
+    # Before config: clear notice that API key is missing
+    html = client.get("/system").text
+    assert "尚未填写 API Key" in html
+
+    r = client.post(
+        "/api/v1/system/llm-config",
+        json={
+            "base_url": "https://api.example.com/v1",
+            "api_key": "sk-test-key",
+            "fast_model": "gpt-4o-mini",
+            "reasoning_model": "gpt-4o",
+        },
+    )
+    assert r.status_code == 200
+    html = client.get("/system").text
+    assert "尚未填写 API Key" not in html
+    assert "当前已生效" in html
+    assert "已配置" in html
+
+    # Run rule-based review and verify copy-for-AI export exists in HTML and API
+    rev = client.post("/api/v1/reviews/run", json={"lookback_days": 90, "use_llm": False})
+    assert rev.status_code == 200
+    rev_data = rev.json()
+    detail = client.get(f"/api/v1/reviews/{rev_data['review_id']}").json()
+    export = detail["ai_copy_text"]
+    for needle in (
+        "给非技术读者的摘要",
+        "三、推荐表现与证据",
+        "Rank IC",
+        "反事实",
+        "证据缺口与限制",
+        "可直接复制给 AI 的审查与修改提示词",
+        "项目铁律",
+        "关键证据快照（JSON）",
+    ):
+        assert needle in export
+    assert "sk-test-key" not in export
+
+    html = client.get("/system").text
+    assert "复制完整报告 + AI 审查提示词" in html
+    assert "证据缺口与限制" in html
+    assert "rev-copy-text" in html
+    assert "rev-metrics" in html

@@ -9,7 +9,7 @@ from typing import Any, Callable, Literal
 import pandas as pd
 from pydantic import BaseModel, Field, field_validator
 
-from src.config import LLM_MAX_DAILY_EVENT_AUDITS, SQLITE_PATH
+from src.config import LLM_MAX_DAILY_EVENT_AUDITS, SQLITE_PATH, PipelineCancelled
 from src.data.report_fetcher import fetch_document_text
 from src.db.sqlite_client import get_sqlite_connection, init_sqlite
 from src.llm.client import chat_completion_json, get_llm_config
@@ -164,6 +164,7 @@ def review_events_with_llm(
     inclusive: bool = False,
     text_fetcher: Callable[..., str] | None = None,
     llm_auditor: Callable[..., AnnouncementAuditSchema | None] | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """
     Perform cached semantic second-review on fetched JJGG announcements.
@@ -199,6 +200,8 @@ def review_events_with_llm(
     seen_out: set[tuple[str, str, str]] = set()
 
     for _, s_row in events_df.iterrows():
+        if cancel_check is not None:
+            cancel_check()
         row = s_row.to_dict()
         fc = str(row.get("fund_code") or "").strip()
         ev_date_str = str(row.get("date") or "")[:10]
@@ -241,6 +244,8 @@ def review_events_with_llm(
                     new_audits += 1
                 else:
                     failed += 1
+            except PipelineCancelled:
+                raise
             except Exception as exc:
                 failed += 1
                 logger.warning("Semantic announcement audit failed for %s (%s): %s", fc, ev_key, exc)

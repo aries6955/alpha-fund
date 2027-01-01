@@ -12,7 +12,7 @@ from fastapi.templating import Jinja2Templates
 
 from src.config import DUCKDB_PATH, SQLITE_PATH
 from src.db.sqlite_client import get_sqlite_connection, get_sync_health, init_sqlite, list_system_logs
-from src.evolution.ai_reviewer import list_review_reports
+from src.evolution.ai_reviewer import format_review_for_ai, list_review_reports
 from src.web.api import (
     api_alerts,
     api_dashboard,
@@ -257,6 +257,8 @@ def create_app(
         integration = api_system_integration_status(request=request)
         job = get_job_status(sqlite_p)
         reviews = list_review_reports(sqlite_path=sqlite_p, limit=15)
+        if reviews:
+            reviews[0]["ai_copy_text"] = format_review_for_ai(reviews[0])
         system_logs = list_system_logs(sqlite_p, limit=50)
         return templates.TemplateResponse(
             request=request,

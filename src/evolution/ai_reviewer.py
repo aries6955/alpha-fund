@@ -19,25 +19,49 @@ from src.config import BENCHMARK_CODE, DUCKDB_PATH, SQLITE_PATH
 from src.db.duckdb_client import get_duckdb_connection
 from src.db.sqlite_client import get_active_evolution_version, get_sqlite_connection, init_sqlite
 from src.llm.client import chat_completion_json, get_llm_config
+from src.web.labels import SECTOR_LABELS, VETO_LABELS
 
 
 class ReviewSuggestionSchema(BaseModel):
     priority: Literal["HIGH", "MEDIUM", "LOW"]
     category: Literal["UNIVERSE", "FACTOR_WEIGHT", "VETO_RULE", "ALERT_RULE", "DATA_QUALITY", "NO_CHANGE"]
-    title: str = Field(..., min_length=2, max_length=80)
-    rationale: str = Field(..., min_length=4, max_length=400)
-    evidence_ref: str = Field(..., min_length=2, max_length=240)
-    proposed_action: str = Field(..., min_length=4, max_length=320)
-    risk_note: str = Field(..., min_length=2, max_length=240)
+    title: str = Field(..., min_length=2, max_length=100)
+    rationale: str = Field(..., min_length=4, max_length=800)
+    evidence_ref: str = Field(..., min_length=2, max_length=300)
+    proposed_action: str = Field(..., min_length=4, max_length=600)
+    risk_note: str = Field(..., min_length=2, max_length=300)
 
 
 class ProjectReviewSchema(BaseModel):
     overall_verdict: Literal["HEALTHY", "WATCH", "NEEDS_ATTENTION", "INSUFFICIENT_DATA"]
-    executive_summary: str = Field(..., min_length=8, max_length=600)
+    executive_summary: str = Field(..., min_length=8, max_length=1200)
     strengths: list[str] = Field(default_factory=list)
     weaknesses: list[str] = Field(default_factory=list)
     suggestions: list[ReviewSuggestionSchema] = Field(default_factory=list)
     sample_warning: str | None = None
+
+
+VERDICT_ZH: dict[str, str] = {
+    "HEALTHY": "运行健康",
+    "WATCH": "建议继续观察",
+    "NEEDS_ATTENTION": "需要重点检查",
+    "INSUFFICIENT_DATA": "样本不足，暂不下调参结论",
+}
+CATEGORY_ZH: dict[str, str] = {
+    "UNIVERSE": "基金池范围",
+    "FACTOR_WEIGHT": "因子权重",
+    "VETO_RULE": "硬否决规则",
+    "ALERT_RULE": "预警规则",
+    "DATA_QUALITY": "数据质量",
+    "NO_CHANGE": "暂不调整",
+}
+PRIORITY_ZH: dict[str, str] = {"HIGH": "高优先级", "MEDIUM": "中优先级", "LOW": "低优先级"}
+FACTOR_ZH: dict[str, str] = {
+    "z_fit_etf": "独立赚钱",
+    "z_peer_resid": "跑赢同类",
+    "z_inv_dda": "抗跌修复",
+    "comp3_score": "Comp3 综合分",
+}
 
 
 def _safe_mean(vals: list[float]) -> float | None:
@@ -231,8 +255,11 @@ def build_review_snapshot(
         tracked_rows = [dict(r) for r in con.execute("SELECT * FROM tracked_funds").fetchall()]
         eligible_cnt = int(con.execute("SELECT COUNT(*) AS c FROM fund_meta WHERE is_eligible = 1").fetchone()["c"])
         llm_audit_cnt = int(con.execute("SELECT COUNT(*) AS c FROM llm_report_audits").fetchone()["c"])
+        llm_event_audit_cnt = int(con.execute("SELECT COUNT(*) AS c FROM llm_event_audits").fetchone()["c"])
     finally:
         con.close()
+
+    llm_conf = get_llm_config(sqlite_path=sqlite_path)
 
     evo = get_active_evolution_version(sqlite_path)
     rec_dates = sorted({str(r["trade_date"]) for r in rec_rows})
@@ -282,6 +309,15 @@ def build_review_snapshot(
         "archived_tracked_count": sum(1 for r in tracked_rows if r.get("status") == "ARCHIVED"),
         "red_alert_funds_now": sum(1 for r in tracked_rows if r.get("status") == "ACTIVE" and r.get("alert_level") == "RED"),
         "llm_audit_count": llm_audit_cnt,
+        "llm_event_audit_count": llm_event_audit_cnt,
+        "llm_configured": bool(llm_conf.configured),
+        "llm_summary": {
+            "configured": bool(llm_conf.configured),
+            "api_key_configured": bool(llm_conf.api_key),
+            "base_url": llm_conf.base_url,
+            "fast_model": llm_conf.fast_model,
+            "reasoning_model": llm_conf.reasoning_model,
+        },
         "active_evolution": {
             "version_id": evo["version_id"],
             "w_fit_etf": float(evo["w_fit_etf"]),
@@ -318,52 +354,81 @@ def generate_rule_based_review(snapshot: dict[str, Any]) -> ProjectReviewSchema:
     weaknesses: list[str] = []
     suggestions: list[ReviewSuggestionSchema] = []
 
-    if elig > 0:
-        if elig < 500:
-            weaknesses.append(f"当前参选基金池仅 {elig} 只（偏小），可能存在抽样偏差，漏掉部分中生代优质基金。")
-            suggestions.append(
-                ReviewSuggestionSchema(
-                    priority="HIGH",
-                    category="UNIVERSE",
-                    title="建议完成全量主动权益基金池同步",
-                    rationale="小样本池（如仅前 200 个代码）会显著偏向老牌基金，使推荐排序缺乏全市场代表性。",
-                    evidence_ref=f"eligible_fund_count={elig}（全市场合格池约 4,000+ 只）",
-                    proposed_action="在控制中心点击「全量更新（全部）」，并在自动调度中保持 DAILY_RUN_LIMIT=0。",
-                    risk_note="首次全量拉取预计需 2–4 分钟，后续为增量同步。",
-                )
+    if elig == 0:
+        weaknesses.append("当前还没有可用的合格基金池数据，推荐流水线可能尚未完成首次运行。")
+        suggestions.append(
+            ReviewSuggestionSchema(
+                priority="HIGH",
+                category="DATA_QUALITY",
+                title="先运行一次完整的数据更新与推荐",
+                rationale="系统依赖真实基金净值、行业指数与公告数据才能计算得分和生成推荐；目前数据库中没有合格基金数据，任何结论都无从谈起。",
+                evidence_ref="eligible_fund_count=0, sample_days=0",
+                proposed_action="在控制中心点击「现在运行」，等待同步完成后再次生成复盘报告。",
+                risk_note="首次全量同步需要拉取全市场基金数据，耗时可能较长。",
             )
-        else:
-            strengths.append(f"合格参选基金池覆盖 {elig} 只（已剔除债基、ETF 及低波伪债基），样本代表性良好。")
+        )
+    elif elig < 500:
+        weaknesses.append(f"当前参选基金池只有 {elig} 只（偏小），可能漏掉部分表现较好的基金，结论代表性有限。")
+        suggestions.append(
+            ReviewSuggestionSchema(
+                priority="HIGH",
+                category="UNIVERSE",
+                title="建议完成全量主动权益基金池同步",
+                rationale="过小的基金池会明显偏向少数老牌基金，让评分和排名无法代表全市场。",
+                evidence_ref=f"eligible_fund_count={elig}（完整全市场合格池通常约 3,000+ 只）",
+                proposed_action="在控制中心点击「现在运行」执行全量同步，并保持每日调度使用全部合格基金池。",
+                risk_note="首次全量拉取需要较长时间，之后会走增量同步。",
+            )
+        )
+    else:
+        strengths.append(f"合格基金池覆盖 {elig} 只（已剔除债基、ETF 及低波动伪债基），样本代表性良好。")
 
     if snapshot["llm_audit_count"] == 0:
+        if snapshot.get("llm_configured"):
+            llm_title = "AI 已配置，但尚未产生季报审计记录"
+            llm_why = "AI 接口配置已完成，但当前还没有季报排雷结果，因此暂时看不到 AI 对风格漂移、经理变动等风险的拦截效果。"
+            llm_action = "下一次推荐运行时会自动对候选基金做季报排雷；若长期为 0，请检查公告/季报抓取是否正常，以及候选基金是否有可用季报。"
+        else:
+            llm_title = "可按需接入季报 AI 排雷"
+            llm_why = "目前尚未配置 AI 接口，也未积累季报结构化审计记录，无法在基金经理变动或风格漂移早期提前拦截。"
+            llm_action = "在控制中心「AI 模型配置」中填写 OpenAI 兼容接口、API Key 与模型并保存，之后的运行会自动启用季报排雷。"
         suggestions.append(
             ReviewSuggestionSchema(
                 priority="LOW",
-                category="VETO_RULE",
-                title="可按需接入季报 AI 排雷",
-                rationale="目前尚未积累季度报告结构化审计记录，无法在风格漂移或经理变动早期提前拦截。",
-                evidence_ref="llm_audit_count=0",
-                proposed_action="在 .env 配置 OpenAI 兼容接口（LLM_API_KEY / LLM_BASE_URL / LLM_FAST_MODEL）后，每日更新会自动对前列候选与关注池做季报增量排雷。",
-                risk_note="产生少量 API 调用费用；若暂不需要，可继续仅用量化排雷规则。",
+                category="VETO_RULE" if snapshot.get("llm_configured") else "DATA_QUALITY",
+                title=llm_title,
+                rationale=llm_why,
+                evidence_ref=f"llm_configured={bool(snapshot.get('llm_configured'))}, llm_audit_count=0",
+                proposed_action=llm_action,
+                risk_note="启用 AI 审计会产生少量接口调用费用；若暂不需要，可继续只用量化排雷规则。",
             )
         )
 
     sample_warning = None
     if sample_days < 20:
         verdict: Literal["HEALTHY", "WATCH", "NEEDS_ATTENTION", "INSUFFICIENT_DATA"] = "INSUFFICIENT_DATA"
-        sample_warning = f"当前仅积累 {sample_days} 个交易日的推荐记录（低于 20 天最低复盘门槛），请勿据此频繁修改因子权重或风控规则，避免过拟合噪声。"
-        exec_sum = (
-            f"截至 {snapshot.get('period_end') or '暂无'}，系统已运行 {sample_days} 个交易日、累计跟踪 {snapshot['active_tracked_count']} 只基金。"
-            f"样本尚处于冷启动阶段，目前流程与风控规则运转正常，建议先稳定积累至少 20–60 个交易日再评估是否调参。"
+        sample_warning = (
+            f"当前只积累了 {sample_days} 个交易日的推荐记录（低于 20 个交易日的最低复盘门槛）。"
+            "此时任何收益或胜率都主要受运气影响，请不要据此频繁改因子权重或风控规则，避免把噪声当成规律。"
         )
+        if sample_days == 0:
+            exec_sum = (
+                f"截至 {snapshot.get('period_end') or '当前'}，系统还没有每日推荐记录可供复盘。"
+                "请先点击控制中心「现在运行」生成推荐，并持续积累至少 20 个交易日后再评估策略是否需要调整。"
+            )
+        else:
+            exec_sum = (
+                f"截至 {snapshot.get('period_end') or '暂无'}，系统已运行 {sample_days} 个交易日、累计跟踪 {snapshot['active_tracked_count']} 只基金。"
+                "目前处于冷启动阶段，样本太少还看不清策略好坏，建议保持现有规则继续积累到 20–60 个交易日再评估。"
+            )
         suggestions.append(
             ReviewSuggestionSchema(
                 priority="LOW",
                 category="NO_CHANGE",
                 title="当前阶段建议继续观察，暂不调整算法权重",
-                rationale="量化选基策略至少需要 20–60 个交易日乃至 1 个完整季度验证超额稳定性，过早改参数容易追着短期噪声跑。",
+                rationale="量化选基策略至少需要 20–60 个交易日甚至一个完整季度，才能判断超额收益是否稳定；过早改参数容易追着短期噪声跑。",
                 evidence_ref=f"sample_days={sample_days}, veto_evaluated={veto_cf['evaluated_count']}",
-                proposed_action="保持当前权重方案与四道硬否决运行，定期在控制中心发起复盘查看进度。",
+                proposed_action="保持当前权重方案和四道硬否决规则不变，继续积累记录，之后再到控制中心发起复盘查看进度。",
                 risk_note="无额外风险。",
             )
         )
@@ -372,59 +437,58 @@ def generate_rule_based_review(snapshot: dict[str, Any]) -> ProjectReviewSchema:
         beat = perf.get("beat_csi300_rate_pct")
         if avg_ex is not None and avg_ex >= 0 and (beat is None or beat >= 50):
             verdict = "HEALTHY"
-            strengths.append(f"推荐组合平均相对沪深300超额 {avg_ex:+.2f}%，胜率 {beat:.1f}%。")
+            strengths.append(f"推荐基金平均相对沪深300超额 {avg_ex:+.2f}%，跑赢沪深300的比例为 {beat:.1f}%。")
         elif avg_ex is not None and avg_ex < -3.0:
             verdict = "NEEDS_ATTENTION"
-            weaknesses.append(f"推荐组合平均相对沪深300跑输 {avg_ex:+.2f}%，建议重点核查因子有效性及行业集中度。")
+            weaknesses.append(f"推荐基金平均相对沪深300跑输 {avg_ex:+.2f}%，需要重点检查因子是否阶段性失效或行业过于集中。")
         else:
             verdict = "WATCH"
 
-        # Check factor IC signs if available
         if ic_diag["evaluated_dates"] >= 10:
             for fk, fname in [("z_fit_etf", "独立赚钱"), ("z_peer_resid", "跑赢同类"), ("z_inv_dda", "抗跌修复")]:
                 info = ic_diag["factors"].get(fk, {})
                 mic = info.get("mean_ic")
                 if mic is not None and mic < -0.02:
-                    weaknesses.append(f"因子「{fname}」近期 20 日平均 Rank IC 为 {mic:+.4f}，出现阶段性失效迹象。")
+                    weaknesses.append(f"因子「{fname}」近 20 日平均 Rank IC 为 {mic:+.4f}（负数表示得分高的基金短期反而跑输），存在阶段性失效迹象。")
                     suggestions.append(
                         ReviewSuggestionSchema(
                             priority="MEDIUM",
                             category="FACTOR_WEIGHT",
                             title=f"评估下调「{fname}」因子权重",
-                            rationale="该因子在复盘窗口内的截面排序与后续 20 日收益呈负相关，可能受近期市场风格切换影响。",
-                            evidence_ref=f"{fk} mean_ic={mic:+.4f} (n={info.get('n')})",
-                            proposed_action="待离线慢进化季度重算后，在控制中心比对 PBO/SPA 检验再决定是否切换权重（仍须在 20%–50% 内）。",
-                            risk_note="单季度风格切换可能导致 IC 短暂转负，切勿一次性大幅改动。",
+                            rationale="该因子在复盘窗口内给基金打分越高，后续 20 个交易日的表现反而越弱，可能受近期市场风格切换影响。",
+                            evidence_ref=f"{fk} 平均 Rank IC={mic:+.4f}（有效截面 {info.get('n')} 个）",
+                            proposed_action="先用更长历史数据做离线复算和过拟合检验，再决定是否在控制中心切换权重方案（单项权重仍须保持在 20%–50%）。",
+                            risk_note="单季度风格切换可能让 IC 短暂转负，不要一次性大幅调整权重。",
                         )
                     )
                 elif mic is not None and mic > 0.03:
-                    strengths.append(f"因子「{fname}」近期 20 日平均 Rank IC 为 {mic:+.4f}，选基区分度正向有效。")
+                    strengths.append(f"因子「{fname}」近 20 日平均 Rank IC 为 {mic:+.4f}，说明它能把后续表现更好的基金排到前面。")
 
-        # Check counterfactual veto effectiveness
         if veto_cf["evaluated_count"] >= 5:
             for r_code, stats in veto_cf["by_reason"].items():
                 avg_v = stats["avg_excess_pct"]
+                r_label = (VETO_LABELS.get(r_code) or (r_code, ""))[0]
                 if avg_v <= -1.0:
-                    strengths.append(f"拦截规则 {r_code} 有效：被挡基金后续 20 日平均跑输沪深300 {avg_v:+.2f}%。")
+                    strengths.append(f"拦截规则「{r_label}」有效：被挡基金后续 20 日平均跑输沪深300 {avg_v:+.2f}%。")
                 elif avg_v >= 2.5 and stats["count"] >= 5:
-                    weaknesses.append(f"拦截规则 {r_code} 近期误杀偏高：被挡基金后续 20 日平均跑赢沪深300 {avg_v:+.2f}%。")
+                    weaknesses.append(f"拦截规则「{r_label}」近期可能误杀：被挡基金后续 20 日平均跑赢沪深300 {avg_v:+.2f}%。")
                     suggestions.append(
                         ReviewSuggestionSchema(
                             priority="MEDIUM",
                             category="VETO_RULE",
-                            title=f"复核拦截规则「{r_code}」阈值",
-                            rationale="统计窗口内被该规则拦截的高分基金后续反而显著跑赢基准，建议人工核查是否处于单边热点行情。",
-                            evidence_ref=f"{r_code}: count={stats['count']}, avg_excess_20d={avg_v:+.2f}%",
-                            proposed_action="用更长历史（如 180 天）复测该规则胜率后再决定是否微调观察窗。",
-                            risk_note="放宽硬否决可能重新引入冠军魔咒或限购见顶回撤。",
+                            title=f"复核拦截规则「{r_label}」是否过于严格",
+                            rationale="在这个统计窗口内，被该规则拦截的高分基金后面反而明显跑赢沪深300，需要确认是否处于单边热点行情。",
+                            evidence_ref=f"{r_code}: 拦截 {stats['count']} 只，后续 20 日平均超额 {avg_v:+.2f}%",
+                            proposed_action="用更长历史（例如 180 天）重新检验该规则的胜率，再决定是否微调观察窗口；不要直接删除硬否决。",
+                            risk_note="贸然放宽硬否决可能重新引入冠军魔咒、限购见顶回撤等风险。",
                         )
                     )
 
         exec_sum = (
-            f"复盘区间 {snapshot['period_start']} 至 {snapshot['period_end']}（{sample_days} 个交易日），"
+            f"复盘区间 {snapshot['period_start']} 至 {snapshot['period_end']}，共 {sample_days} 个交易日。"
             f"跟踪基金平均累计收益 {perf['avg_cum_return_pct'] if perf['avg_cum_return_pct'] is not None else '-'}%，"
             f"相对沪深300平均超额 {perf['avg_excess_vs_csi300_pct'] if perf['avg_excess_vs_csi300_pct'] is not None else '-'}%。"
-            f"本次结论：{verdict}（基于规则诊断，建议结合下方证据由你决定是否调整）。"
+            f"综合判断为「{VERDICT_ZH[verdict]}」。"
         )
 
     return ProjectReviewSchema(
@@ -442,8 +506,9 @@ def _call_llm_for_review(
     api_key: str | None = None,
     base_url: str | None = None,
     model: str | None = None,
+    sqlite_path: Path | str | None = None,
 ) -> ProjectReviewSchema | None:
-    conf = get_llm_config(api_key=api_key, base_url=base_url)
+    conf = get_llm_config(api_key=api_key, base_url=base_url, sqlite_path=sqlite_path)
     if not conf.api_key:
         return None
     system_prompt = (
@@ -457,7 +522,9 @@ def _call_llm_for_review(
         "executive_summary, strengths(字符串数组), weaknesses(字符串数组), sample_warning(字符串或null), "
         "suggestions(对象数组，每项含 priority(HIGH|MEDIUM|LOW), "
         "category(UNIVERSE|FACTOR_WEIGHT|VETO_RULE|ALERT_RULE|DATA_QUALITY|NO_CHANGE), "
-        "title, rationale, evidence_ref, proposed_action, risk_note)。请使用简洁通俗中文。"
+        "title, rationale, evidence_ref, proposed_action, risk_note)。必须使用通俗易懂的中文，像给非量化背景的开发者写体检报告："
+        "首次出现 Rank IC、反事实、超额收益等词时用一句话解释；每个问题都要写清「看到了什么数据 → 说明什么 → 建议怎么改 → 风险是什么」；"
+        "不要编造快照里没有的数据，证据不足时直接说明证据不足。"
     )
     user_prompt = f"以下是系统真实复盘快照 JSON：\n{json.dumps(snapshot, ensure_ascii=False, indent=2)}"
     parsed = chat_completion_json(
@@ -493,10 +560,10 @@ def run_and_save_project_review(
     used_llm = False
     model_name = "deterministic-rules"
     report: ProjectReviewSchema | None = None
-    conf = get_llm_config()
+    conf = get_llm_config(sqlite_path=sqlite_path)
 
     if use_llm and conf.configured:
-        report = _call_llm_for_review(snapshot)
+        report = _call_llm_for_review(snapshot, sqlite_path=sqlite_path)
         if report is not None:
             used_llm = True
             model_name = conf.reasoning_model
@@ -544,6 +611,179 @@ def _deserialize_review_row(row: Any) -> dict[str, Any]:
     d["metrics"] = json.loads(d.pop("metrics_json") or "{}")
     d["report"] = json.loads(d.pop("report_json") or "{}")
     return d
+
+
+def _fmt_pct(v: Any, digits: int = 2) -> str:
+    if v is None:
+        return "暂无数据"
+    return f"{float(v):+.{digits}f}%"
+
+
+def _label_sector(code: str) -> str:
+    if code == "UNKNOWN":
+        return "均衡配置"
+    return SECTOR_LABELS.get(code, code)
+
+
+def format_review_for_ai(review: dict[str, Any]) -> str:
+    """Render a saved review as a plain-Chinese report + copy-paste AI audit prompt."""
+    report = review.get("report") or {}
+    snap = review.get("metrics") or {}
+    perf = snap.get("performance") or {}
+    evo = snap.get("active_evolution") or {}
+    llm_info = snap.get("llm_summary") or {}
+    veto_cf = snap.get("veto_counterfactual_20d") or {}
+    ic = snap.get("factor_ic_20d") or {}
+    dist = snap.get("distributions") or {}
+    verdict = str(review.get("overall_verdict") or report.get("overall_verdict") or "INSUFFICIENT_DATA")
+    lines: list[str] = []
+    add = lines.append
+
+    add(f"# Alpha-Fund 系统体检报告（{review.get('review_id', '-')}）")
+    add("")
+    add(f"- 生成时间：{review.get('created_at', '-')}")
+    add(f"- 复盘区间：{review.get('period_start') or '-'} 至 {review.get('period_end') or '-'}（回看 {review.get('lookback_days')} 天，样本 {review.get('sample_days', 0)} 个交易日）")
+    add(f"- 报告来源：{'AI 模型分析（' + str(review.get('model_name')) + '）' if review.get('used_llm') else '确定性规则引擎诊断'}")
+    add(f"- 当前结论：{VERDICT_ZH.get(verdict, verdict)}（{verdict}）")
+    add("")
+    add("## 一、给非技术读者的摘要")
+    add("")
+    add(str(review.get("summary") or report.get("executive_summary") or "暂无摘要。"))
+    if report.get("sample_warning"):
+        add("")
+        add(f"> ⚠️ 样本提示：{report['sample_warning']}")
+    add("")
+    add("## 二、系统当前状态")
+    add("")
+    add(f"- 合格基金池：{snap.get('eligible_fund_count', 0)} 只；累计推荐过 {snap.get('unique_recommended_funds', 0)} 只基金；当前跟踪中 {snap.get('active_tracked_count', 0)} 只，已归档 {snap.get('archived_tracked_count', 0)} 只，红灯预警 {snap.get('red_alert_funds_now', 0)} 只。")
+    add(f"- 当前权重方案：{evo.get('version_id', '-')}（独立赚钱 {float(evo.get('w_fit_etf', 0))*100:.0f}% / 跑赢同类 {float(evo.get('w_peer_resid', 0))*100:.0f}% / 抗跌修复 {float(evo.get('w_inv_dda', 0))*100:.0f}%）")
+    add(f"- AI 配置：{'已配置' if snap.get('llm_configured') else '未配置'}（模型 {llm_info.get('reasoning_model', '-')}；季报审计 {snap.get('llm_audit_count', 0)} 条、公告审计 {snap.get('llm_event_audit_count', 0)} 条）")
+    add("")
+    add("## 三、推荐表现与证据")
+    add("")
+    add("### 3.1 跟踪基金整体表现（相对沪深300）")
+    add("")
+    add(f"- 平均累计收益：{_fmt_pct(perf.get('avg_cum_return_pct'))}")
+    add(f"- 平均超额收益（跑赢或跑输沪深300多少）：{_fmt_pct(perf.get('avg_excess_vs_csi300_pct'))}")
+    add(f"- 正收益比例：{perf.get('positive_return_rate_pct') if perf.get('positive_return_rate_pct') is not None else '暂无数据'}%")
+    add(f"- 跑赢沪深300比例：{perf.get('beat_csi300_rate_pct') if perf.get('beat_csi300_rate_pct') is not None else '暂无数据'}%")
+    if perf.get("best_pick"):
+        b = perf["best_pick"]
+        add(f"- 表现最好：{b.get('fund_name') or ''}（{b.get('fund_code')}），超额 {b.get('excess_pct')}%")
+    if perf.get("worst_pick"):
+        w = perf["worst_pick"]
+        add(f"- 表现最差：{w.get('fund_name') or ''}（{w.get('fund_code')}），超额 {w.get('excess_pct')}%")
+    add("")
+    add("### 3.2 三个选基因子的区分能力（20 日 Rank IC）")
+    add("")
+    add("说明：Rank IC 可以理解为「系统给基金打的分数」与「这只基金后面 20 个交易日涨跌」的排序吻合度。越接近 +1 表示得分高的基金后续确实涨得更好；接近 0 表示没有区分度；负数表示短期反向。单期 IC 噪声很大，至少要看 10 个以上截面才有参考意义。")
+    add("")
+    add(f"- 有效评估截面数：{ic.get('evaluated_dates', 0)} 个；前瞻窗口：{ic.get('horizon_td', 20)} 个交易日")
+    for key in ("z_fit_etf", "z_peer_resid", "z_inv_dda", "comp3_score"):
+        info = (ic.get("factors") or {}).get(key) or {}
+        mic = info.get("mean_ic")
+        n = info.get("n", 0)
+        pos = info.get("ic_positive_rate_pct")
+        add(f"- {FACTOR_ZH.get(key, key)}（{key}）：平均 Rank IC {'暂无数据' if mic is None else f'{mic:+.4f}'}，有效样本 {n} 个，正向率 {pos if pos is not None else '暂无数据'}%")
+    add("")
+    add("### 3.3 硬否决拦截是否有效（被拦基金后续 20 日表现）")
+    add("")
+    add("说明：这里做的是「反事实检查」——看被规则挡掉的基金，在被挡之后 20 个交易日里相对沪深300是涨还是跌。平均超额为负数，说明拦得对（避开了一段下跌）；为正数且样本足够多，则要怀疑是否误杀。")
+    add("")
+    if veto_cf.get("evaluated_count"):
+        add(f"- 可评估拦截记录：{veto_cf.get('evaluated_count')} 条")
+        for r_code, stats in (veto_cf.get("by_reason") or {}).items():
+            r_label = (VETO_LABELS.get(r_code) or (r_code, ""))[0]
+            add(f"- {r_label}（{r_code}）：拦截 {stats.get('count', 0)} 只，后续 20 日平均超额 {_fmt_pct(stats.get('avg_excess_pct'))}，跑输沪深300比例 {stats.get('underperform_rate_pct')}%")
+    else:
+        add("- 暂无可评估记录：可能还没有足够多的拦截样本，或拦截后尚未走满 20 个交易日。")
+    add("")
+    add("### 3.4 推荐与拦截分布")
+    add("")
+    sectors = dist.get("sectors") or {}
+    vetos = dist.get("vetos") or {}
+    alerts = dist.get("alerts") or {}
+    regimes = dist.get("regimes") or {}
+    add("- 推荐行业分布：" + ("、".join(f"{_label_sector(k)} {v}" for k, v in sectors.items()) if sectors else "暂无数据"))
+    add("- 否决原因分布：" + ("、".join(f"{(VETO_LABELS.get(k) or (k, ''))[0]} {v}" for k, v in vetos.items()) if vetos else "暂无数据"))
+    add("- 预警分布：" + ("、".join(f"{k} {v}" for k, v in alerts.items()) if alerts else "暂无数据"))
+    add("- 市场温度状态分布：" + ("、".join(f"{k} {v}" for k, v in regimes.items()) if regimes else "暂无数据"))
+    add("")
+    strengths = report.get("strengths") or []
+    weaknesses = report.get("weaknesses") or []
+    if strengths or weaknesses:
+        add("## 四、做得好的地方与需要关注的问题")
+        add("")
+        if strengths:
+            add("### 做得好的地方")
+            for item in strengths:
+                add(f"- {item}")
+            add("")
+        if weaknesses:
+            add("### 需要关注的问题")
+            for item in weaknesses:
+                add(f"- {item}")
+            add("")
+    suggestions = report.get("suggestions") or []
+    if suggestions:
+        add("## 五、修改建议（仅供人工决策，不会自动改代码或参数）")
+        add("")
+        for idx, sg in enumerate(suggestions, 1):
+            add(f"### 建议 {idx}：[{PRIORITY_ZH.get(sg.get('priority'), sg.get('priority'))}] {sg.get('title', '')}")
+            add(f"- 类别：{CATEGORY_ZH.get(sg.get('category'), sg.get('category'))}")
+            add(f"- 为什么：{sg.get('rationale', '')}")
+            add(f"- 证据：{sg.get('evidence_ref', '')}")
+            add(f"- 建议动作：{sg.get('proposed_action', '')}")
+            add(f"- 风险：{sg.get('risk_note', '')}")
+            add("")
+    add("## 六、证据缺口与限制")
+    add("")
+    gaps: list[str] = []
+    if int(review.get("sample_days") or 0) < 20:
+        gaps.append(f"推荐样本只有 {review.get('sample_days', 0)} 个交易日，少于 20 日门槛，收益与胜率尚不具统计意义。")
+    if not ic.get("evaluated_dates"):
+        gaps.append("还没有足够多的因子截面数据来计算 Rank IC，无法判断各因子当前是否有效。")
+    if not veto_cf.get("evaluated_count"):
+        gaps.append("还没有可评估的否决拦截样本（或拦截后未满 20 个交易日），无法验证硬否决规则近期是否误杀。")
+    if not snap.get("llm_audit_count"):
+        gaps.append("尚无季报 AI 审计记录；公告与季报的语义排雷效果还无法评估。")
+    if not snap.get("eligible_fund_count"):
+        gaps.append("数据库中还没有合格基金池数据，需要先运行一次推荐流程。")
+    if not gaps:
+        gaps.append("当前样本较完整，但复盘仍只基于历史数据，不能保证未来收益；任何调参都需要离线验证与人工审批。")
+    for g in gaps:
+        add(f"- {g}")
+    add("")
+    add("## 七、可直接复制给 AI 的审查与修改提示词")
+    add("")
+    add("你是一名资深 Python + 量化投研工程师。下面是我们「Alpha-Fund」A 股纯开放式主动权益基金推荐与反转预警系统的真实体检报告与诊断快照。请帮我做独立审查，并给出可直接落地的修改建议，必要时给出补丁思路和测试用例。")
+    add("")
+    add("项目铁律（不可违背）：")
+    add("1. 本系统只做「每日推荐 Top-3 主动权益基金 + 跟踪历史推荐并发出反转预警」，严禁加入自动交易、仓位比例指令、账户净值或资金分配建议。")
+    add("2. 仅允许普通股票型、偏股混合型、高仓位灵活配置型开放式基金；必须保留滚动 242 日年化波动率 >= 12% 的清洗门控。")
+    add("3. 严禁重新引入已证伪方向：20–60 日 Kalman/净值动量、7 特征 LightGBM 选基、40–60 日 Return Gap、买入限购或自购基金、单吊 Top-1、买前 5% 冠军基金；必须保持 Top-3 与跳过前 5%（Skip Top 5%）。")
+    add("4. 所有信号严格 T 日收盘生成、T+1 生效，因子标准化/滚动 ICIR/过滤只能使用 <= T 的因果历史，不能有未来函数；单因子权重限制在 [0.20, 0.50]。")
+    add("5. 以报告中的真实数字为准，不要编造数据；如果证据不足请明确说出还需要哪些数据或测试。")
+    add("")
+    add("请按以下结构输出：")
+    add("A. 先用非技术语言复述当前系统健康结论与最值得担心的 1–3 件事；")
+    add("B. 逐项核对报告中的证据是否支持其结论，指出矛盾、缺失或可能是统计噪声的地方；")
+    add("C. 审查相关模块（src/evolution/ai_reviewer.py、src/evolution/slow_evolve.py、src/quant/factors.py、src/quant/veto_and_alerts.py、src/pipeline/daily_run.py、src/data/direct_fetcher.py、src/web/api.py 等）的潜在 bug、未来函数、过拟合与边界条件问题；")
+    add("D. 针对每条高/中优先级问题给出：涉及文件与函数、修改原因、最小改动方案、风险与回滚方式、需要新增/调整的测试；")
+    add("E. 说明哪些建议现在不应该做（样本不足/证据不足），以及下一步需要收集哪些数据。")
+    add("")
+    add("下面是真实体检报告（由系统保存的复盘记录生成）：")
+    add("")
+    add(f"- 报告编号：{review.get('review_id', '-')}")
+    add(f"- 结论：{verdict}（{VERDICT_ZH.get(verdict, verdict)}）")
+    add(f"- 复盘区间：{review.get('period_start') or '-'} ~ {review.get('period_end') or '-'}，样本天数：{review.get('sample_days', 0)}")
+    add(f"- 摘要：{review.get('summary') or report.get('executive_summary') or '暂无摘要'}")
+    add("")
+    add("关键证据快照（JSON）：")
+    add("```json")
+    add(json.dumps(snap, ensure_ascii=False, indent=2))
+    add("```")
+    return "\n".join(lines)
 
 
 def list_review_reports(sqlite_path: Path | str = SQLITE_PATH, limit: int = 20) -> list[dict[str, Any]]:

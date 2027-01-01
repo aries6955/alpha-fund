@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 import requests
 
-from src.config import BENCHMARK_CODE, DUCKDB_PATH, SECTOR_ETF_PROXIES, SQLITE_PATH
+from src.config import BENCHMARK_CODE, DUCKDB_PATH, SECTOR_ETF_PROXIES, SQLITE_PATH, PipelineCancelled
 from src.data.calendar import (
     SHANGHAI_TZ,
     is_a_share_trading_day,
@@ -34,6 +34,29 @@ _T = TypeVar("_T")
 
 class DataIntegrityError(RuntimeError):
     """Raised when market data sync fails completeness or alignment gates (fail-closed: never emit recommendations)."""
+
+
+def _check_cancelled(cancel_check: Callable[[], None] | None) -> None:
+    if cancel_check is not None:
+        cancel_check()
+
+
+def _sleep_cancellable(
+    seconds: float,
+    sleep_fn: Callable[[float], None],
+    cancel_check: Callable[[], None] | None,
+) -> None:
+    """Sleep in short slices so a force-stop request is honored quickly instead of after a long backoff."""
+    if cancel_check is None:
+        sleep_fn(seconds)
+        return
+    remaining = max(0.0, float(seconds))
+    while remaining > 0:
+        cancel_check()
+        step = min(0.5, remaining)
+        sleep_fn(step)
+        remaining -= step
+    cancel_check()
 
 
 _RETRYABLE_STATUS_CODES = {403, 408, 429, 500, 502, 503, 504}
@@ -282,12 +305,14 @@ def fetch_pingzhongdata_nav(
     retries: int = 3,
     status: dict[str, Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    cancel_check: Callable[[], None] | None = None,
 ) -> pd.DataFrame:
     """
     Fetch dividend-reinvested adjusted NAV series directly from Eastmoney pingzhongdata (thread-safe, zero py_mini_racer).
     Distinguishes network/HTTP/rate-limit failures (`status["failed"] = True`) from legitimate empty/new funds.
     Returns DataFrame with columns: [fund_code, trade_date, unit_nav, cum_nav, adj_nav, adj_return].
     """
+    _check_cancelled(cancel_check)
     url = f"https://fund.eastmoney.com/pingzhongdata/{fund_code}.js"
     sess = _get_session()
     if status is not None:
@@ -295,6 +320,7 @@ def fetch_pingzhongdata_nav(
         status.setdefault("rate_limited", False)
 
     for attempt in range(retries + 1):
+        _check_cancelled(cancel_check)
         try:
             resp = sess.get(url, timeout=min(timeout, 10.0))
             if resp.status_code in _RETRYABLE_STATUS_CODES:
@@ -302,13 +328,15 @@ def fetch_pingzhongdata_nav(
                 if status is not None and is_rl:
                     status["rate_limited"] = True
                 if attempt < retries:
-                    sleep_fn(
+                    _sleep_cancellable(
                         _backoff_seconds(
                             attempt,
                             base_delay=0.5,
                             rate_limited=is_rl,
                             retry_after=resp.headers.get("Retry-After"),
-                        )
+                        ),
+                        sleep_fn,
+                        cancel_check,
                     )
                     continue
                 if status is not None:
@@ -320,9 +348,11 @@ def fetch_pingzhongdata_nav(
             if status is not None:
                 status["failed"] = False
             return df
+        except PipelineCancelled:
+            raise
         except Exception as exc:
             if attempt < retries:
-                sleep_fn(_backoff_seconds(attempt, base_delay=0.4))
+                _sleep_cancellable(_backoff_seconds(attempt, base_delay=0.4), sleep_fn, cancel_check)
             else:
                 if status is not None:
                     status["failed"] = True
@@ -340,8 +370,10 @@ def fetch_jjgg_events(
     status: dict[str, Any] | None = None,
     include_review_candidates: bool = False,
     sleep_fn: Callable[[float], None] = time.sleep,
+    cancel_check: Callable[[], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch fund announcements from Eastmoney JJGG API (type=0) and extract CAP_LIMIT & SELF_BUY events."""
+    _check_cancelled(cancel_check)
     url = "https://api.fund.eastmoney.com/f10/JJGG"
     headers = {"Referer": "https://fundf10.eastmoney.com/"}
     sess = _get_session()
@@ -352,6 +384,7 @@ def fetch_jjgg_events(
         status.setdefault("rate_limited", False)
 
     for page in range(1, max_pages + 1):
+        _check_cancelled(cancel_check)
         params = {
             "fundcode": str(fund_code),
             "pageIndex": page,
@@ -360,6 +393,7 @@ def fetch_jjgg_events(
         }
         data: list[dict[str, Any]] = []
         for attempt in range(retries + 1):
+            _check_cancelled(cancel_check)
             try:
                 resp = sess.get(url, params=params, headers=headers, timeout=min(timeout, 10.0))
                 if resp.status_code in _RETRYABLE_STATUS_CODES:
@@ -367,13 +401,15 @@ def fetch_jjgg_events(
                     if status is not None and is_rl:
                         status["rate_limited"] = True
                     if attempt < retries:
-                        sleep_fn(
+                        _sleep_cancellable(
                             _backoff_seconds(
                                 attempt,
                                 base_delay=0.4,
                                 rate_limited=is_rl,
                                 retry_after=resp.headers.get("Retry-After"),
-                            )
+                            ),
+                            sleep_fn,
+                            cancel_check,
                         )
                         continue
                     if status is not None:
@@ -383,9 +419,11 @@ def fetch_jjgg_events(
                 payload = resp.json()
                 data = payload.get("Data") or []
                 break
+            except PipelineCancelled:
+                raise
             except Exception:
                 if attempt < retries:
-                    sleep_fn(_backoff_seconds(attempt, base_delay=0.35))
+                    _sleep_cancellable(_backoff_seconds(attempt, base_delay=0.35), sleep_fn, cancel_check)
                 else:
                     if status is not None:
                         status["failed"] = True
@@ -456,6 +494,7 @@ def fetch_jjgg_events_batch(
     include_review_candidates: bool = False,
     recovery_cooldown_sec: float = 1.5,
     sleep_fn: Callable[[float], None] = time.sleep,
+    cancel_check: Callable[[], None] | None = None,
 ) -> pd.DataFrame:
     """Thread-safe batch fetcher for JJGG events with automatic low-concurrency recovery pass on failures."""
     if not fund_codes:
@@ -466,29 +505,40 @@ def fetch_jjgg_events_batch(
     statuses: dict[str, dict[str, Any]] = {c: {} for c in fund_codes}
 
     def _run_pass(codes: list[str], workers: int) -> None:
-        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-            if include_review_candidates:
-                futs = {
-                    pool.submit(
-                        fetch_jjgg_events, c, since_date, status=statuses[c], include_review_candidates=True
-                    ): c
-                    for c in codes
-                }
-            else:
-                futs = {pool.submit(fetch_jjgg_events, c, since_date, status=statuses[c]): c for c in codes}
+        _check_cancelled(cancel_check)
+        pool = ThreadPoolExecutor(max_workers=max(1, workers))
+        futs: dict[Any, str] = {}
+        try:
+            for c in codes:
+                submit_kwargs: dict[str, Any] = {"status": statuses[c]}
+                if include_review_candidates:
+                    submit_kwargs["include_review_candidates"] = True
+                if cancel_check is not None:
+                    submit_kwargs["cancel_check"] = cancel_check
+                futs[pool.submit(fetch_jjgg_events, c, since_date, **submit_kwargs)] = c
             for fut in as_completed(futs):
+                _check_cancelled(cancel_check)
                 code = futs[fut]
                 try:
                     all_events.extend(fut.result())
+                except PipelineCancelled:
+                    raise
                 except Exception:
                     statuses[code]["failed"] = True
+        except BaseException:
+            for f in futs:
+                f.cancel()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
 
     _run_pass(list(fund_codes), max_workers)
     retry_codes = sorted(c for c, s in statuses.items() if s.get("failed"))
     if retry_codes:
         is_rl = any(statuses[c].get("rate_limited") for c in retry_codes)
         if recovery_cooldown_sec > 0:
-            sleep_fn(recovery_cooldown_sec * (2.0 if is_rl else 1.0))
+            _sleep_cancellable(recovery_cooldown_sec * (2.0 if is_rl else 1.0), sleep_fn, cancel_check)
         for c in retry_codes:
             statuses[c] = {}
         _run_pass(retry_codes, max(2, max_workers // 3))
@@ -916,6 +966,7 @@ def sync_real_market_data(
     chunk_size: int = 400,
     recovery_cooldown_sec: float = 2.0,
     sleep_fn: Callable[[float], None] = time.sleep,
+    cancel_check: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """
     Sync real market indices & FULL (or capped) active equity fund NAVs incrementally into DuckDB/SQLite.
@@ -926,6 +977,7 @@ def sync_real_market_data(
     - Failed/rate-limited funds automatically enter a low-concurrency cooldown recovery pass.
     """
     t0 = time.time()
+    _check_cancelled(cancel_check)
     init_duckdb(duckdb_path)
     init_sqlite(sqlite_path)
     today = today_shanghai()
@@ -936,6 +988,7 @@ def sync_real_market_data(
     idx_rows, latest_bm_date = sync_indices_to_duckdb(
         duckdb_path=duckdb_path, min_date=min_date, sleep_fn=sleep_fn
     )
+    _check_cancelled(cancel_check)
     _, stale_indices = _check_index_alignment(duckdb_path, latest_bm_date)
     print(
         f"      -> Stored {idx_rows} index_daily rows "
@@ -945,6 +998,7 @@ def sync_real_market_data(
     scope_label = "FULL universe" if (limit is None or limit <= 0) else f"up to {limit} funds"
     print(f"[2/4] Selecting {scope_label} from ak.fund_purchase_em()...")
     cand_df = select_candidate_funds(limit=limit, sleep_fn=sleep_fn)
+    _check_cancelled(cancel_check)
     codes = cand_df["fund_code"].tolist()
     print(f"      -> Selected {len(codes)} clean active equity primary-share funds.")
 
@@ -1010,18 +1064,27 @@ def sync_real_market_data(
     def _fetch_pass(items: list[tuple[str, date, bool]], workers: int, retries: int) -> tuple[list[tuple[str, date, bool]], int]:
         statuses: dict[str, dict[str, Any]] = {c: {} for c, _, _ in items}
         done_cnt = 0
-        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-            futs = {
-                pool.submit(
-                    fetch_pingzhongdata_nav, c, s_dt, retries=retries, status=statuses[c], sleep_fn=sleep_fn
-                ): (c, s_dt, is_inc)
-                for c, s_dt, is_inc in items
-            }
+        pool = ThreadPoolExecutor(max_workers=max(1, workers))
+        futs: dict[Any, tuple[str, date, bool]] = {}
+        try:
+            for c, s_dt, is_inc in items:
+                _check_cancelled(cancel_check)
+                submit_kwargs: dict[str, Any] = {
+                    "retries": retries,
+                    "status": statuses[c],
+                    "sleep_fn": sleep_fn,
+                }
+                if cancel_check is not None:
+                    submit_kwargs["cancel_check"] = cancel_check
+                futs[pool.submit(fetch_pingzhongdata_nav, c, s_dt, **submit_kwargs)] = (c, s_dt, is_inc)
             for fut in as_completed(futs):
+                _check_cancelled(cancel_check)
                 c, s_dt, is_inc = futs[fut]
                 done_cnt += 1
                 try:
                     df = fut.result()
+                except PipelineCancelled:
+                    raise
                 except Exception as exc:
                     statuses[c]["failed"] = True
                     statuses[c]["reason"] = str(exc)
@@ -1030,6 +1093,13 @@ def sync_real_market_data(
                     _consume_df(c, is_inc, df)
                 if done_cnt % chunk_size == 0:
                     print(f"      ...progress {done_cnt}/{len(items)} fetched, {total_nav_written} rows written")
+        except BaseException:
+            for f in futs:
+                f.cancel()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
         failed_items = [(c, s_dt, is_inc) for c, s_dt, is_inc in items if statuses[c].get("failed")]
         rl_cnt = sum(1 for s in statuses.values() if s.get("rate_limited"))
         return failed_items, rl_cnt
@@ -1046,11 +1116,12 @@ def sync_real_market_data(
             f"cooling down {cooldown:.1f}s then retrying at {rec_workers} threads..."
         )
         if cooldown > 0:
-            sleep_fn(cooldown)
+            _sleep_cancellable(cooldown, sleep_fn, cancel_check)
         final_failed_items, rl_pass2 = _fetch_pass(failed_pass1, rec_workers, retries=3)
         rl_total += rl_pass2
         recovered_count = len(failed_pass1) - len(final_failed_items)
 
+    _check_cancelled(cancel_check)
     if buffer:
         total_nav_written += _flush_nav_batch(duckdb_path, buffer, realign_codes=realign_buf)
         buffer.clear()
@@ -1104,7 +1175,12 @@ def sync_real_market_data(
     if fetch_all_events:
         jjgg_since = today - timedelta(days=90)
         print(f"[4/4] Fetching JJGG events for {len(qualified_codes)} funds (since {jjgg_since})...")
-        events_df = fetch_jjgg_events_batch(sorted(qualified_codes), since_date=jjgg_since, max_workers=max_workers)
+        events_df = fetch_jjgg_events_batch(
+            sorted(qualified_codes),
+            since_date=jjgg_since,
+            max_workers=max_workers,
+            cancel_check=cancel_check,
+        )
         print(f"      -> Found {len(events_df)} events.")
     else:
         print("[4/4] Deferred JJGG fetch to targeted candidates + ACTIVE tracked funds in daily_run.")
@@ -1166,6 +1242,7 @@ def run_sync_and_daily(
     sleep_fn: Callable[[float], None] = time.sleep,
     notify: bool = True,
     source: str = "cli",
+    cancel_check: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """
     Unified entry point for CLI and automated daily scheduler (strict fail-closed delivery).
@@ -1178,6 +1255,7 @@ def run_sync_and_daily(
     """
     from src.notify.dispatch import notify_daily_result, notify_failure
 
+    _check_cancelled(cancel_check)
     run_started_at = now_shanghai()
     today = run_started_at.date()
     if respect_calendar and not force and not is_a_share_trading_day(today):
@@ -1188,6 +1266,7 @@ def run_sync_and_daily(
     expected = _resolve_expected_nav_date(run_started_at) if (require_fresh and not force) else None
     attempt = 0
     while True:
+        _check_cancelled(cancel_check)
         issues: list[str] = []
         sync_res: dict[str, Any] = {}
         try:
@@ -1200,7 +1279,10 @@ def run_sync_and_daily(
                 incremental=True,
                 fetch_all_events=False,
                 sleep_fn=sleep_fn,
+                cancel_check=cancel_check,
             )
+        except PipelineCancelled:
+            raise
         except DataIntegrityError as exc:
             issues.append(str(exc))
         except Exception as exc:
@@ -1288,7 +1370,7 @@ def run_sync_and_daily(
             detail=detail,
             trade_date=expected_str,
         )
-        sleep_fn(retry_interval_sec)
+        _sleep_cancellable(retry_interval_sec, sleep_fn, cancel_check)
 
     # Record notable sync recovery / rate-limit / split-realignment events for Control Center visibility
     rec_cnt = int(sync_res.get("recovered_count") or 0)
@@ -1318,6 +1400,7 @@ def run_sync_and_daily(
     jjgg_since = event_today - timedelta(days=90)
     llm_ready = is_llm_configured()
     print(f"[PIPELINE] Running daily_run with real data & targeted JJGG events (llm={'ON' if llm_ready else 'OFF'})...")
+    _check_cancelled(cancel_check)
     try:
         res = run_daily_engine(
             duckdb_path=duckdb_path,
@@ -1327,11 +1410,15 @@ def run_sync_and_daily(
                 since_date=jjgg_since,
                 max_workers=max_workers,
                 include_review_candidates=llm_ready,
+                cancel_check=cancel_check,
             ),
             report_auditor=(
                 (
                     lambda codes, as_of: sync_quarterly_report_audits(
-                        codes, as_of_date=as_of + timedelta(days=1), sqlite_path=sqlite_path
+                        codes,
+                        as_of_date=as_of + timedelta(days=1),
+                        sqlite_path=sqlite_path,
+                        cancel_check=cancel_check,
                     )
                 )
                 if llm_ready
@@ -1340,7 +1427,11 @@ def run_sync_and_daily(
             event_reviewer=(
                 (
                     lambda ev_df, as_of: review_events_with_llm(
-                        ev_df, as_of_date=as_of, sqlite_path=sqlite_path, inclusive=True
+                        ev_df,
+                        as_of_date=as_of,
+                        sqlite_path=sqlite_path,
+                        inclusive=True,
+                        cancel_check=cancel_check,
                     )
                 )
                 if llm_ready
@@ -1350,7 +1441,10 @@ def run_sync_and_daily(
             event_inclusive=True,
             briefing_use_llm=llm_ready,
             skip_if_already_generated=skip_if_already_generated and not force,
+            cancel_check=cancel_check,
         )
+    except PipelineCancelled:
+        raise
     except Exception as exc:
         err_msg = f"数据校验或推荐流水线失败：{exc}"
         set_sync_health(

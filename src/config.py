@@ -77,3 +77,7 @@ WEBHOOK_URL = os.getenv("WEBHOOK_URL", "")
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
 ADMIN_SESSION_SECRET = os.getenv("ADMIN_SESSION_SECRET", "")
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "0") == "1"
+
+
+class PipelineCancelled(Exception):
+    """Raised cooperatively when the user force-stops a running sync / recommendation job."""

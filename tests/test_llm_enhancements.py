@@ -345,7 +345,7 @@ def test_end_to_end_with_llm_hooks_briefing_and_system_endpoints(tmp_path, monke
     assert integ["llm_base_url"] == "https://api.openai.com/v1"
     assert "llm_report_audit_count" in integ and "llm_event_audit_count" in integ
 
-    monkeypatch.setattr("src.web.api.test_llm_connection", lambda: (True, "连接成功（模型 gpt-4o-mini）"))
+    monkeypatch.setattr("src.web.api.test_llm_connection", lambda **kwargs: (True, "连接成功（模型 gpt-4o-mini）"))
     t_resp = client.post("/api/v1/system/test-llm")
     assert t_resp.status_code == 200 and t_resp.json()["ok"] is True
     assert "OpenAI 兼容 AI" in client.get("/system").text

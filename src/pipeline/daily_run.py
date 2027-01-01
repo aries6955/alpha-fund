@@ -9,7 +9,7 @@ from typing import Any, Callable
 import numpy as np
 import pandas as pd
 
-from src.config import BENCHMARK_CODE, BOND_PROXY_CODE, DUCKDB_PATH, SECTOR_CODES, SQLITE_PATH
+from src.config import BENCHMARK_CODE, BOND_PROXY_CODE, DUCKDB_PATH, SECTOR_CODES, SQLITE_PATH, PipelineCancelled
 from src.data.direct_fetcher import DataIntegrityError
 from src.db.duckdb_client import get_duckdb_connection, init_duckdb
 from src.db.sqlite_client import get_active_evolution_version, get_sqlite_connection, init_sqlite
@@ -41,6 +41,7 @@ def run_daily_engine(
     event_inclusive: bool = False,
     briefing_use_llm: bool = False,
     min_latest_nav_coverage: float = 0.85,
+    cancel_check: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """
     Execute the complete v2.0 daily recommendation & tracked-fund turning-point alert pipeline:
@@ -53,6 +54,8 @@ def run_daily_engine(
     """
     init_duckdb(duckdb_path)
     init_sqlite(sqlite_path)
+    if cancel_check is not None:
+        cancel_check()
     now_iso = datetime.now(timezone.utc).isoformat()
 
     dcon = get_duckdb_connection(duckdb_path, read_only=True)  # read-only: never block web readers
@@ -199,6 +202,9 @@ def run_daily_engine(
         finally:
             dcon.close()
 
+    if cancel_check is not None:
+        cancel_check()
+
     # Layer 3: Hard Vetos + LLM Quarterly Audits
     if skip_if_already_generated:
         scon = get_sqlite_connection(sqlite_path)
@@ -236,6 +242,8 @@ def run_daily_engine(
         scon.close()
 
     if events_df is None and event_fetcher is not None and not comp3_df.empty:
+        if cancel_check is not None:
+            cancel_check()
         target_codes = sorted(set(cand_codes) | set(active_codes))
         events_df = event_fetcher(target_codes)
         failed_codes = {str(c) for c in getattr(events_df, "attrs", {}).get("failed_codes", [])}
@@ -250,8 +258,12 @@ def run_daily_engine(
     ev_ref_date = event_as_of_date or latest_date
     event_audit_stats: dict[str, Any] = {"skipped": True}
     if event_reviewer is not None and events_df is not None:
+        if cancel_check is not None:
+            cancel_check()
         try:
             events_df, event_audit_stats = event_reviewer(events_df, ev_ref_date)
+        except PipelineCancelled:
+            raise
         except Exception as exc:
             event_audit_stats = {"skipped": False, "error": str(exc)}
 
@@ -261,11 +273,17 @@ def run_daily_engine(
         priority_report_codes = list(
             dict.fromkeys(cand_codes[skip_n : skip_n + 25] + active_codes)
         )
+        if cancel_check is not None:
+            cancel_check()
         try:
             report_audit_stats = report_auditor(priority_report_codes, ev_ref_date)
+        except PipelineCancelled:
+            raise
         except Exception as exc:
             report_audit_stats = {"skipped": False, "error": str(exc)}
 
+    if cancel_check is not None:
+        cancel_check()
     cap_map, self_map = build_active_event_maps(events_df, ev_ref_date, inclusive=event_inclusive)
     fund_risk_map = build_active_risk_event_map(events_df, ev_ref_date, inclusive=event_inclusive)
     llm_veto_map, llm_audit_map = load_latest_llm_audits(sqlite_path)
@@ -514,6 +532,8 @@ def run_daily_engine(
     finally:
         scon.close()
 
+    if cancel_check is not None:
+        cancel_check()
     # Presentation-only plain-Chinese daily briefing (never alters recommendations or outputs position sizing)
     daily_briefing = generate_and_save_daily_briefing(
         trade_date=latest_date_str,
