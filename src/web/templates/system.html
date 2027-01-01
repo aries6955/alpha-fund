@@ -59,6 +59,37 @@
     </div>
   </div>
 
+  <!-- LLM API Configuration Card -->
+  <div id="llm-config-panel" class="card card-lg">
+    <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; margin-bottom:12px;">
+      <div>
+        <h2 class="font-display" style="margin:0; font-size:18px; font-weight:600;">AI 模型配置（OpenAI 兼容接口）</h2>
+        <div class="muted" style="margin-top:2px;">支持 OpenAI / DeepSeek / 通义千问 / OpenRouter / Ollama 等兼容接口；保存后立即生效，留空 API Key 表示保持原配置</div>
+      </div>
+      <span id="llm-config-badge" class="badge {% if integration.llm_configured %}badge-green{% else %}badge-stone{% endif %}">{% if integration.llm_configured %}已配置 ({{ integration.llm_fast_model }}){% else %}未配置{% endif %}</span>
+    </div>
+    <div style="display:flex; flex-wrap:wrap; gap:12px; align-items:flex-end;">
+      <label class="muted" style="font-size:12px; flex:2; min-width:220px;">Base URL<br>
+        <input id="llm-base-url" type="url" placeholder="https://api.deepseek.com/v1" value="{{ integration.llm_base_url }}" style="margin-top:4px; width:100%;">
+      </label>
+      <label class="muted" style="font-size:12px; flex:2; min-width:220px;">API Key<br>
+        <input id="llm-api-key" type="password" autocomplete="off" placeholder="{% if integration.llm_api_key_configured %}已配置（留空保持不变）{% else %}sk-...{% endif %}" style="margin-top:4px; width:100%;">
+      </label>
+    </div>
+    <div style="display:flex; flex-wrap:wrap; gap:12px; align-items:flex-end; margin-top:12px;">
+      <label class="muted" style="font-size:12px; flex:1; min-width:180px;">快速模型（简报/公告等）<br>
+        <input id="llm-fast-model" list="llm-model-options" value="{{ integration.llm_fast_model }}" style="margin-top:4px; width:100%;">
+      </label>
+      <label class="muted" style="font-size:12px; flex:1; min-width:180px;">推理模型（季报排雷/复盘等）<br>
+        <input id="llm-reasoning-model" list="llm-model-options" value="{{ integration.llm_reasoning_model }}" style="margin-top:4px; width:100%;">
+      </label>
+      <datalist id="llm-model-options"></datalist>
+      <button class="btn" id="btn-llm-models" type="button" onclick="fetchLlmModels()">获取模型列表</button>
+      <button class="btn btn-primary" type="button" onclick="saveLlmConfig()">保存配置</button>
+      <button class="btn" id="btn-llm-test" type="button" onclick="testLlmConfig()">测试连接</button>
+    </div>
+  </div>
+
   <!-- Compact Automation & Status Strip -->
   <div class="card card-lg" style="padding:14px 20px;">
     <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:14px; font-size:13px;">
@@ -117,7 +148,8 @@
       'SYNC': '数据同步',
       'PIPELINE': '推荐流水线',
       'SCHEDULER': '定时调度',
-      'EVOLUTION': '权重方案'
+      'EVOLUTION': '权重方案',
+      'LLM': 'AI 配置'
     } %}
     <div class="table-wrap" style="border:1px solid var(--outline-variant); border-radius:var(--radius); max-height:360px; overflow-y:auto;">
       <table>
@@ -428,7 +460,8 @@
       SYNC: "数据同步",
       PIPELINE: "推荐流水线",
       SCHEDULER: "定时调度",
-      EVOLUTION: "权重方案"
+      EVOLUTION: "权重方案",
+      LLM: "AI 配置"
     };
     let currentLogLevel = "ALL";
 
@@ -531,6 +564,77 @@
       const resp = await fetch("/api/v1/system/test-llm", { method: "POST" });
       const data = await resp.json();
       showToast(data.message || "已检测", data.ok ? "ok" : "err");
+    }
+
+    async function fetchLlmModels() {
+      const btn = document.getElementById("btn-llm-models");
+      btn.disabled = true;
+      try {
+        const resp = await fetch("/api/v1/system/llm-models", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            base_url: document.getElementById("llm-base-url").value.trim(),
+            api_key: document.getElementById("llm-api-key").value.trim()
+          })
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) { showToast(data.detail || "获取模型失败", "err"); return; }
+        const list = document.getElementById("llm-model-options");
+        list.innerHTML = "";
+        for (const id of (data.models || [])) {
+          const opt = document.createElement("option");
+          opt.value = id;
+          list.appendChild(opt);
+        }
+        showToast(data.message || "已获取模型列表", data.ok ? "ok" : "err");
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function saveLlmConfig() {
+      const body = {
+        base_url: document.getElementById("llm-base-url").value.trim(),
+        api_key: document.getElementById("llm-api-key").value.trim(),
+        fast_model: document.getElementById("llm-fast-model").value.trim(),
+        reasoning_model: document.getElementById("llm-reasoning-model").value.trim()
+      };
+      if (!body.base_url || !body.fast_model) {
+        showToast("请填写 Base URL 和快速模型", "err");
+        return;
+      }
+      const resp = await fetch("/api/v1/system/llm-config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) { showToast(data.detail || "保存失败", "err"); return; }
+      showToast(data.message || "已保存");
+      setTimeout(() => location.reload(), 600);
+    }
+
+    async function testLlmConfig() {
+      const btn = document.getElementById("btn-llm-test");
+      btn.disabled = true;
+      showToast("正在测试 OpenAI 兼容接口…");
+      try {
+        const resp = await fetch("/api/v1/system/test-llm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            base_url: document.getElementById("llm-base-url").value.trim(),
+            api_key: document.getElementById("llm-api-key").value.trim(),
+            model: document.getElementById("llm-fast-model").value.trim()
+          })
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) { showToast(data.detail || "测试失败", "err"); return; }
+        showToast(data.message || "已检测", data.ok ? "ok" : "err");
+      } finally {
+        btn.disabled = false;
+      }
     }
 
     async function activateVer(verId) {

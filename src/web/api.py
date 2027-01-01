@@ -31,7 +31,13 @@ from src.evolution.ai_reviewer import (
     update_review_decision,
 )
 from src.evolution.slow_evolve import register_evolution_candidate
-from src.llm.client import get_llm_config, test_llm_connection
+from src.llm.client import (
+    get_llm_config,
+    list_llm_models,
+    load_saved_llm_config,
+    save_llm_config_settings,
+    test_llm_connection,
+)
 from src.notify.webhook import send_webhook_card
 from src.quant.veto_and_alerts import csrc_2026_fee_tier_hint
 from src.web.auth import (
@@ -490,6 +496,24 @@ class ChangePasswordRequest(BaseModel):
     new_password: str = Field(..., min_length=8, max_length=128)
 
 
+class LLMConfigRequest(BaseModel):
+    base_url: str = Field(..., min_length=8, max_length=300)
+    api_key: str = Field(default="", max_length=500)
+    fast_model: str = Field(..., min_length=1, max_length=120)
+    reasoning_model: str = Field(default="", max_length=120)
+
+
+class LLMModelsRequest(BaseModel):
+    base_url: str = Field(default="", max_length=300)
+    api_key: str = Field(default="", max_length=500)
+
+
+class LLMTestRequest(BaseModel):
+    base_url: str = Field(default="", max_length=300)
+    api_key: str = Field(default="", max_length=500)
+    model: str = Field(default="", max_length=120)
+
+
 @router.get("/auth/status")
 def api_auth_status(request: Request):
     sqlite_p, _ = _paths(request)
@@ -638,7 +662,7 @@ def api_system_integration_status(request: Request):
     require_admin(request)
     sqlite_p, _ = _paths(request)
     today = today_shanghai()
-    llm_conf = get_llm_config()
+    llm_conf = get_llm_config(sqlite_path=sqlite_p)
     con = get_sqlite_connection(sqlite_p)
     try:
         report_audit_cnt = int(con.execute("SELECT COUNT(*) AS c FROM llm_report_audits").fetchone()["c"])
@@ -655,16 +679,75 @@ def api_system_integration_status(request: Request):
         "llm_base_url": llm_conf.base_url,
         "llm_fast_model": llm_conf.fast_model,
         "llm_reasoning_model": llm_conf.reasoning_model,
+        "llm_api_key_configured": bool(llm_conf.api_key),
+        "llm_saved": bool(load_saved_llm_config(sqlite_p)),
         "llm_report_audit_count": report_audit_cnt,
         "llm_event_audit_count": event_audit_cnt,
         "webhook_configured": bool(WEBHOOK_URL),
     }
 
 
-@router.post("/system/test-llm")
-def api_system_test_llm(request: Request):
+@router.post("/system/llm-config")
+def api_system_save_llm_config(request: Request, body: LLMConfigRequest):
     require_admin(request)
-    ok, msg = test_llm_connection()
+    sqlite_p, _ = _paths(request)
+    base_url = body.base_url.strip().rstrip("/")
+    if not (base_url.startswith("http://") or base_url.startswith("https://")):
+        raise HTTPException(status_code=400, detail="Base URL 必须以 http:// 或 https:// 开头。")
+    fast_model = body.fast_model.strip()
+    reasoning_model = body.reasoning_model.strip() or fast_model
+    saved = load_saved_llm_config(sqlite_p)
+    payload = {
+        "base_url": base_url,
+        "fast_model": fast_model,
+        "reasoning_model": reasoning_model,
+    }
+    api_key = body.api_key.strip() or saved.get("api_key", "")
+    if api_key:
+        payload["api_key"] = api_key
+    save_llm_config_settings(payload, sqlite_path=sqlite_p)
+    record_system_log(
+        sqlite_p,
+        level="INFO",
+        category="LLM",
+        title="更新 AI 模型配置",
+        detail=f"接口 {base_url} · 快速模型 {fast_model} · 推理模型 {reasoning_model}",
+    )
+    return {
+        "ok": True,
+        "message": "AI 模型配置已保存，立即生效。",
+        "base_url": base_url,
+        "fast_model": fast_model,
+        "reasoning_model": reasoning_model,
+        "api_key_configured": bool(api_key),
+    }
+
+
+@router.post("/system/llm-models")
+def api_system_llm_models(request: Request, body: LLMModelsRequest):
+    require_admin(request)
+    sqlite_p, _ = _paths(request)
+    ok, models, msg = list_llm_models(
+        base_url=body.base_url.strip() or None,
+        api_key=body.api_key.strip() or None,
+        sqlite_path=sqlite_p,
+    )
+    return {"ok": ok, "models": models, "message": msg}
+
+
+@router.post("/system/test-llm")
+def api_system_test_llm(request: Request, body: LLMTestRequest | None = None):
+    require_admin(request)
+    if body and (body.base_url.strip() or body.api_key.strip() or body.model.strip()):
+        sqlite_p, _ = _paths(request)
+        ok, msg = test_llm_connection(
+            api_key=body.api_key.strip() or None,
+            base_url=body.base_url.strip() or None,
+            model=body.model.strip() or None,
+            sqlite_path=sqlite_p,
+        )
+    else:
+        ok, msg = test_llm_connection()
     return {"ok": ok, "message": msg}
 
 

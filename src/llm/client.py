@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import logging
 import os
+from pathlib import Path
 import re
+import sqlite3
 from typing import Any
 
 import requests
@@ -13,6 +16,8 @@ import requests
 from src import config as cfg
 
 logger = logging.getLogger(__name__)
+
+LLM_CONFIG_SETTING_KEY = "llm_config"
 
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
 _VERSION_SUFFIX_RE = re.compile(r"/v\d+[a-z0-9_-]*$", re.I)
@@ -32,6 +37,53 @@ class LLMConfig:
         return bool(self.api_key and self.base_url and self.fast_model)
 
 
+def load_saved_llm_config(sqlite_path: Path | str | None = None) -> dict[str, str]:
+    """Read LLM settings saved from the Control Center (app_settings key 'llm_config')."""
+    path = Path(sqlite_path) if sqlite_path else Path(cfg.SQLITE_PATH)
+    if not path.exists():
+        return {}
+    try:
+        con = sqlite3.connect(str(path), timeout=5.0)
+        try:
+            row = con.execute(
+                "SELECT value FROM app_settings WHERE key = ?", (LLM_CONFIG_SETTING_KEY,)
+            ).fetchone()
+        finally:
+            con.close()
+    except Exception:
+        return {}
+    if not row or not row[0]:
+        return {}
+    try:
+        data = json.loads(row[0])
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: v.strip() for k, v in data.items() if isinstance(v, str) and v.strip()}
+
+
+def save_llm_config_settings(payload: dict[str, str], sqlite_path: Path | str | None = None) -> None:
+    from src.db.sqlite_client import get_sqlite_connection, init_sqlite
+
+    path = Path(sqlite_path) if sqlite_path else Path(cfg.SQLITE_PATH)
+    init_sqlite(path)
+    now = datetime.now(timezone.utc).isoformat()
+    con = get_sqlite_connection(path)
+    try:
+        con.execute(
+            """
+            INSERT INTO app_settings (key, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+            """,
+            (LLM_CONFIG_SETTING_KEY, json.dumps(payload, ensure_ascii=False), now),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
 def get_llm_config(
     *,
     api_key: str | None = None,
@@ -39,13 +91,16 @@ def get_llm_config(
     fast_model: str | None = None,
     reasoning_model: str | None = None,
     timeout_sec: float | None = None,
+    sqlite_path: Path | str | None = None,
 ) -> LLMConfig:
-    """Resolve OpenAI-compatible LLM settings dynamically from env vars with src.config fallback."""
+    """Resolve OpenAI-compatible LLM settings: explicit args > Control Center saved settings > env > src.config."""
+    saved = load_saved_llm_config(sqlite_path)
     resolved_key = (
         api_key
         if api_key is not None
         else (
-            os.getenv("LLM_API_KEY")
+            saved.get("api_key")
+            or os.getenv("LLM_API_KEY")
             or os.getenv("OPENAI_API_KEY")
             or os.getenv("DEEPSEEK_API_KEY")
             or cfg.LLM_API_KEY
@@ -57,7 +112,8 @@ def get_llm_config(
         base_url
         if base_url is not None
         else (
-            os.getenv("LLM_BASE_URL")
+            saved.get("base_url")
+            or os.getenv("LLM_BASE_URL")
             or os.getenv("OPENAI_BASE_URL")
             or cfg.LLM_BASE_URL
             or "https://api.deepseek.com"
@@ -68,7 +124,8 @@ def get_llm_config(
         fast_model
         if fast_model is not None
         else (
-            os.getenv("LLM_FAST_MODEL")
+            saved.get("fast_model")
+            or os.getenv("LLM_FAST_MODEL")
             or os.getenv("LLM_MODEL")
             or os.getenv("OPENAI_MODEL")
             or cfg.LLM_FAST_MODEL
@@ -78,6 +135,8 @@ def get_llm_config(
 
     if reasoning_model is not None:
         resolved_reasoning = reasoning_model.strip()
+    elif saved.get("reasoning_model"):
+        resolved_reasoning = saved["reasoning_model"]
     else:
         env_reason = os.getenv("LLM_REASONING_MODEL") or os.getenv("LLM_MODEL") or os.getenv("OPENAI_MODEL")
         if env_reason:
@@ -115,6 +174,59 @@ def build_chat_completions_url(base_url: str) -> str:
     if _VERSION_SUFFIX_RE.search(url) or url.endswith("/openai"):
         return f"{url}/chat/completions"
     return f"{url}/v1/chat/completions"
+
+
+def build_models_url(base_url: str) -> str:
+    """Normalize any OpenAI-compatible base URL into its /models endpoint."""
+    endpoint = build_chat_completions_url(base_url)
+    return endpoint[: -len("/chat/completions")] + "/models"
+
+
+def _parse_model_ids(payload: Any) -> list[str]:
+    raw = payload
+    if isinstance(payload, dict):
+        raw = payload.get("data")
+        if raw is None:
+            raw = payload.get("models")
+    if not isinstance(raw, list):
+        return []
+    ids: set[str] = set()
+    for item in raw:
+        if isinstance(item, str):
+            val = item
+        elif isinstance(item, dict):
+            val = item.get("id") or item.get("name") or item.get("model")
+        else:
+            val = None
+        if isinstance(val, str) and val.strip():
+            ids.add(val.strip())
+    return sorted(ids, key=lambda s: s.lower())
+
+
+def list_llm_models(
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    sqlite_path: Path | str | None = None,
+) -> tuple[bool, list[str], str]:
+    """Fetch available model IDs from an OpenAI-compatible /models endpoint (timeout <= 10s)."""
+    conf = get_llm_config(base_url=base_url, api_key=api_key, sqlite_path=sqlite_path)
+    resolved_base = (base_url if base_url is not None else conf.base_url).strip()
+    resolved_key = (api_key if api_key is not None else conf.api_key).strip()
+    url = build_models_url(resolved_base)
+    headers = {"User-Agent": "alpha-fund-engine/2.0"}
+    if resolved_key:
+        headers["Authorization"] = f"Bearer {resolved_key}"
+    try:
+        resp = requests.get(url, headers=headers, timeout=min(conf.timeout_sec, 10.0))
+        if not (200 <= resp.status_code < 300):
+            return False, [], f"获取模型列表失败：接口返回 HTTP {resp.status_code}，请检查 Base URL 与 API Key。"
+        models = _parse_model_ids(resp.json())
+    except Exception as exc:
+        return False, [], f"获取模型列表失败：{exc}"
+    if not models:
+        return False, [], "接口未返回可用模型，可手动填写模型名称。"
+    return True, models, f"获取到 {len(models)} 个模型，可在输入框下拉选择。"
 
 
 def strip_think_tags(text: str) -> str:
@@ -277,9 +389,10 @@ def test_llm_connection(
     api_key: str | None = None,
     base_url: str | None = None,
     model: str | None = None,
+    sqlite_path: Path | str | None = None,
 ) -> tuple[bool, str]:
     """Perform a minimal connectivity probe against the configured OpenAI-compatible API."""
-    conf = get_llm_config(api_key=api_key, base_url=base_url)
+    conf = get_llm_config(api_key=api_key, base_url=base_url, sqlite_path=sqlite_path)
     if not conf.api_key:
         return False, "尚未配置 LLM API Key（LLM_API_KEY / OPENAI_API_KEY / DEEPSEEK_API_KEY）。"
     chosen_model = (model or conf.fast_model).strip()

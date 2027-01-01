@@ -349,3 +349,98 @@ def test_end_to_end_with_llm_hooks_briefing_and_system_endpoints(tmp_path, monke
     t_resp = client.post("/api/v1/system/test-llm")
     assert t_resp.status_code == 200 and t_resp.json()["ok"] is True
     assert "OpenAI 兼容 AI" in client.get("/system").text
+
+
+# ---------- 5. Control Center LLM config card: fetch models & persist ----------
+def test_control_center_llm_config_card_fetch_models_and_persist(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALLOW_WEB_SETUP", "1")
+    for k in (
+        "LLM_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "LLM_BASE_URL", "OPENAI_BASE_URL",
+        "LLM_FAST_MODEL", "LLM_REASONING_MODEL", "LLM_MODEL", "OPENAI_MODEL",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    sql_p = tmp_path / "state.sqlite"
+    duck_p = tmp_path / "market.duckdb"
+    init_sqlite(sql_p)
+    client = TestClient(create_app(sqlite_path=sql_p, duckdb_path=duck_p))
+    assert client.post("/api/v1/system/llm-config", json={"base_url": "https://x.example/v1", "fast_model": "m"}).status_code in (401, 403)
+    assert client.post("/api/v1/auth/setup", json={"password": "strong-test-pass"}).status_code == 200
+
+    html = client.get("/system").text
+    assert "AI 模型配置" in html and "获取模型列表" in html and "保存配置" in html
+
+    captured: dict[str, Any] = {}
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"data": [{"id": "gpt-4o-mini"}, {"id": "gpt-4o"}, {"id": "gpt-4o-mini"}]}
+
+    def fake_get(url, headers=None, timeout=None):
+        captured.update(url=url, headers=headers or {}, timeout=timeout)
+        return FakeResp()
+
+    monkeypatch.setattr("src.llm.client.requests.get", fake_get)
+
+    # Fetch model list using typed Base URL + API Key (not yet saved)
+    r = client.post(
+        "/api/v1/system/llm-models",
+        json={"base_url": "https://api.example.com/v1", "api_key": "sk-typed"},
+    )
+    data = r.json()
+    assert r.status_code == 200 and data["ok"] is True
+    assert data["models"] == ["gpt-4o", "gpt-4o-mini"]
+    assert captured["url"] == "https://api.example.com/v1/models"
+    assert captured["headers"]["Authorization"] == "Bearer sk-typed"
+    assert captured["timeout"] <= 10
+
+    # Invalid Base URL rejected
+    assert client.post(
+        "/api/v1/system/llm-config",
+        json={"base_url": "ftp://bad", "fast_model": "m"},
+    ).status_code == 400
+
+    # Save config, then save again with blank key: key must be preserved
+    r = client.post(
+        "/api/v1/system/llm-config",
+        json={
+            "base_url": "https://api.example.com/v1",
+            "api_key": "sk-saved",
+            "fast_model": "gpt-4o-mini",
+            "reasoning_model": "gpt-4o",
+        },
+    )
+    assert r.status_code == 200 and r.json()["ok"] is True
+    r = client.post(
+        "/api/v1/system/llm-config",
+        json={
+            "base_url": "https://api.example.com/v1",
+            "api_key": "",
+            "fast_model": "gpt-4o-mini",
+            "reasoning_model": "",
+        },
+    )
+    assert r.status_code == 200
+
+    conf = llm_client.get_llm_config(sqlite_path=sql_p)
+    assert conf.api_key == "sk-saved"
+    assert conf.base_url == "https://api.example.com/v1"
+    assert conf.fast_model == "gpt-4o-mini"
+    assert conf.reasoning_model == "gpt-4o-mini"
+
+    integ = client.get("/api/v1/system/integration-status").json()
+    assert integ["llm_base_url"] == "https://api.example.com/v1"
+    assert integ["llm_fast_model"] == "gpt-4o-mini"
+    assert integ["llm_api_key_configured"] is True
+    assert integ["llm_saved"] is True
+
+    # Fetching models with blank fields falls back to saved key
+    r = client.post("/api/v1/system/llm-models", json={"base_url": "", "api_key": ""})
+    assert r.json()["ok"] is True
+    assert captured["headers"]["Authorization"] == "Bearer sk-saved"
+
+    # Saved config appears in system logs with LLM category
+    logs = client.get("/api/v1/system/logs").json()
+    assert any(x["category"] == "LLM" for x in logs)
