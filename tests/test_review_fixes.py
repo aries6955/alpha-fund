@@ -140,6 +140,23 @@ def test_login_rate_limit(tmp_path, monkeypatch):
     auth_mod.login_limiter.reset()
 
 
+def test_change_password_overrides_env_password(tmp_path, monkeypatch):
+    monkeypatch.setattr(auth_mod, "ADMIN_PASSWORD", "a-real-strong-password")
+    monkeypatch.setattr(auth_mod, "ADMIN_SESSION_SECRET", "")
+    auth_mod.login_limiter.reset()
+    client = _client(tmp_path)
+    assert client.post("/api/v1/auth/change-password", json={"current_password": "a-real-strong-password", "new_password": "brand-new-strong-pass"}).status_code == 401
+    assert client.post("/api/v1/auth/login", json={"password": "a-real-strong-password"}).status_code == 200
+    assert client.post("/api/v1/auth/change-password", json={"current_password": "wrong", "new_password": "brand-new-strong-pass"}).status_code == 401
+    assert client.post("/api/v1/auth/change-password", json={"current_password": "a-real-strong-password", "new_password": "brand-new-strong-pass"}).status_code == 200
+    assert auth_mod.get_auth_source(tmp_path / "s.sqlite") == "db"
+    # session cookie is reissued so the current device stays logged in
+    assert client.get("/api/v1/system/integration-status").status_code == 200
+    client.cookies.clear()
+    assert client.post("/api/v1/auth/login", json={"password": "a-real-strong-password"}).status_code == 401
+    assert client.post("/api/v1/auth/login", json={"password": "brand-new-strong-pass"}).status_code == 200
+
+
 # ---------- job queue ----------
 def test_job_queue_single_flight_and_execution(tmp_path, monkeypatch):
     sql = tmp_path / "s.sqlite"

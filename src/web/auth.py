@@ -96,11 +96,11 @@ login_limiter = LoginRateLimiter()
 def _get_signing_key(sqlite_path: Path) -> bytes:
     if ADMIN_SESSION_SECRET:
         return ADMIN_SESSION_SECRET.encode("utf-8")
-    if _env_password():
-        return hashlib.sha256(f"alpha-fund::{_env_password()}".encode("utf-8")).digest()
     db_hash = _get_db_password_hash(sqlite_path)
     if db_hash:
         return hashlib.sha256(f"alpha-fund::{db_hash}".encode("utf-8")).digest()
+    if _env_password():
+        return hashlib.sha256(f"alpha-fund::{_env_password()}".encode("utf-8")).digest()
     return _RUNTIME_SECRET.encode("utf-8")
 
 
@@ -137,11 +137,11 @@ def _verify_hash(password: str, stored: str) -> bool:
 
 
 def get_auth_source(sqlite_path: Path) -> str:
-    """Return 'env' | 'db' | 'none'."""
-    if _env_password():
-        return "env"
+    """Return 'env' | 'db' | 'none'. A password changed from the web (stored in DB) overrides ADMIN_PASSWORD."""
     if _get_db_password_hash(sqlite_path):
         return "db"
+    if _env_password():
+        return "env"
     return "none"
 
 
@@ -168,11 +168,11 @@ def set_db_admin_password(password: str, sqlite_path: Path) -> None:
 
 
 def verify_admin_password(password: str, sqlite_path: Path) -> bool:
-    if _env_password():
-        return hmac.compare_digest(password.encode("utf-8"), _env_password().encode("utf-8"))
     db_hash = _get_db_password_hash(sqlite_path)
     if db_hash:
         return _verify_hash(password, db_hash)
+    if _env_password():
+        return hmac.compare_digest(password.encode("utf-8"), _env_password().encode("utf-8"))
     return False
 
 

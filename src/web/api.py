@@ -35,6 +35,7 @@ from src.llm.client import get_llm_config, test_llm_connection
 from src.notify.webhook import send_webhook_card
 from src.quant.veto_and_alerts import csrc_2026_fee_tier_hint
 from src.web.auth import (
+    PLACEHOLDER_PASSWORDS,
     clear_admin_cookie,
     get_auth_source,
     is_admin_authenticated,
@@ -482,6 +483,11 @@ class AdminPasswordRequest(BaseModel):
     password: str = Field(..., min_length=4, max_length=128)
 
 
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(..., min_length=1, max_length=128)
+    new_password: str = Field(..., min_length=8, max_length=128)
+
+
 @router.get("/auth/status")
 def api_auth_status(request: Request):
     sqlite_p, _ = _paths(request)
@@ -532,6 +538,22 @@ def api_auth_login(request: Request, response: Response, body: AdminPasswordRequ
 def api_auth_logout(response: Response):
     clear_admin_cookie(response)
     return {"ok": True}
+
+
+@router.post("/auth/change-password")
+def api_auth_change_password(request: Request, response: Response, body: ChangePasswordRequest):
+    require_admin(request)
+    sqlite_p, _ = _paths(request)
+    if not verify_admin_password(body.current_password, sqlite_p):
+        raise HTTPException(status_code=401, detail="当前密码不正确。")
+    new_pw = body.new_password.strip()
+    if len(new_pw) < 8 or new_pw.lower() in PLACEHOLDER_PASSWORDS:
+        raise HTTPException(status_code=400, detail="新密码至少 8 位，且不能是常见弱口令。")
+    if new_pw == body.current_password:
+        raise HTTPException(status_code=400, detail="新密码不能与当前密码相同。")
+    set_db_admin_password(new_pw, sqlite_p)
+    issue_admin_cookie(response, sqlite_p)
+    return {"ok": True, "message": "密码已修改，下次登录请使用新密码。"}
 
 
 @router.get("/market/sectors")
