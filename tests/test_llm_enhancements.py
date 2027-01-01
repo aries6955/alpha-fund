@@ -369,6 +369,8 @@ def test_control_center_llm_config_card_fetch_models_and_persist(tmp_path, monke
 
     html = client.get("/system").text
     assert "AI 模型配置" in html and "获取模型列表" in html and "保存配置" in html
+    assert 'id="llm-fast-model-select"' in html and 'id="llm-reasoning-model-select"' in html
+    assert "datalist" not in html
 
     captured: dict[str, Any] = {}
 
