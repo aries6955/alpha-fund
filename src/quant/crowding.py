@@ -2,11 +2,19 @@ import numpy as np
 import pandas as pd
 
 
+def _empirical_pctile(x: np.ndarray) -> float:
+    last = x[-1]
+    if not np.isfinite(last):
+        return float("nan")
+    valid = x[np.isfinite(x)]
+    if len(valid) == 0:
+        return float("nan")
+    return float(np.mean(valid <= last))
+
+
 def rolling_percentile(series: pd.Series, window: int = 485, min_periods: int = 120) -> pd.Series:
-    """Compute strictly backward-looking empirical percentile rank of the latest value."""
-    return series.rolling(window=window, min_periods=min_periods).apply(
-        lambda x: float(np.mean(x <= x[-1])), raw=True
-    )
+    """Compute strictly backward-looking empirical percentile rank of the latest value (NaN-safe)."""
+    return series.rolling(window=window, min_periods=min_periods).apply(_empirical_pctile, raw=True)
 
 
 def evaluate_crowding_flags(

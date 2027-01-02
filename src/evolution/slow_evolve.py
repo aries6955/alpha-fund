@@ -134,8 +134,12 @@ def register_evolution_candidate(
     notes: str = "",
     activate: bool = False,
     db_path: Path | str = SQLITE_PATH,
+    allow_overwrite: bool = True,
 ) -> dict:
     """Save a candidate evolution version into SQLite (defaults to is_active=0 pending human approval)."""
+    vid = version_id.strip()
+    if vid == BASELINE_VERSION_ID:
+        raise ValueError(f"默认等权基准方案 {BASELINE_VERSION_ID} 不允许覆盖修改。")
     vals = tuple(float(x) for x in weights)
     if (
         len(vals) != 3
@@ -146,6 +150,12 @@ def register_evolution_candidate(
     now = datetime.now(timezone.utc).isoformat()
     con = get_sqlite_connection(db_path)
     try:
+        if not allow_overwrite:
+            existing = con.execute(
+                "SELECT version_id FROM evolution_versions WHERE version_id = ?", (vid,)
+            ).fetchone()
+            if existing is not None:
+                raise FileExistsError(f"权重方案 {vid} 已存在，请更换方案名称。")
         if activate:
             con.execute("UPDATE evolution_versions SET is_active = 0")
         con.execute(
@@ -164,7 +174,7 @@ def register_evolution_candidate(
                 notes=excluded.notes
             """,
             (
-                version_id,
+                vid,
                 float(weights[0]),
                 float(weights[1]),
                 float(weights[2]),
@@ -176,7 +186,7 @@ def register_evolution_candidate(
             ),
         )
         con.commit()
-        row = con.execute("SELECT * FROM evolution_versions WHERE version_id = ?", (version_id,)).fetchone()
+        row = con.execute("SELECT * FROM evolution_versions WHERE version_id = ?", (vid,)).fetchone()
         return dict(row)
     finally:
         con.close()
@@ -253,16 +263,41 @@ def preview_weight_scheme(
             """,
             [latest_dt],
         ).df()
+        ma_df = dcon.execute(
+            """
+            WITH recent AS (
+                SELECT fund_code, trade_date, adj_nav,
+                       ROW_NUMBER() OVER (PARTITION BY fund_code ORDER BY trade_date DESC) AS rn
+                FROM fund_nav_daily
+                WHERE trade_date <= ?
+            )
+            SELECT fund_code,
+                   MAX(CASE WHEN rn = 1 THEN adj_nav END) AS last_nav,
+                   AVG(adj_nav) AS ma120
+            FROM recent
+            WHERE rn <= 120
+            GROUP BY fund_code
+            """,
+            [latest_dt],
+        ).df()
     finally:
         dcon.close()
 
     if sc_df.empty:
         return base_out
 
+    above_ma120_map: dict[str, bool] = {}
+    if not ma_df.empty:
+        for _, mr in ma_df.iterrows():
+            lnav = mr["last_nav"]
+            m120 = mr["ma120"]
+            if pd.notna(lnav) and pd.notna(m120) and float(m120) > 1e-12:
+                above_ma120_map[str(mr["fund_code"])] = float(lnav) >= float(m120)
+
     latest_dt_str = str(pd.to_datetime(latest_dt).date())
     con = get_sqlite_connection(sqlite_path)
     try:
-        meta_rows = con.execute("SELECT fund_code, fund_name FROM fund_meta").fetchall()
+        meta_rows = con.execute("SELECT fund_code, fund_name, latest_aum_cny FROM fund_meta").fetchall()
         cur_rec_rows = con.execute(
             """
             SELECT rank, role, fund_code, fund_name, comp3_score, primary_sector
@@ -276,12 +311,36 @@ def preview_weight_scheme(
             "SELECT fund_code, veto_reason FROM veto_audit_log WHERE trade_date = ?",
             (latest_dt_str,),
         ).fetchall()
+        therm_row = con.execute(
+            "SELECT overheated_sectors_json FROM market_thermometer WHERE trade_date = ?",
+            (latest_dt_str,),
+        ).fetchone()
     finally:
         con.close()
 
+    import json
+    from src.config import MIN_FUND_AUM_CNY
+
+    overheated_sectors: set[str] = set()
+    if therm_row and therm_row["overheated_sectors_json"]:
+        try:
+            overheated_sectors = set(json.loads(therm_row["overheated_sectors_json"]))
+        except Exception:
+            overheated_sectors = set()
+
     fund_names = {str(r["fund_code"]): str(r["fund_name"] or r["fund_code"]) for r in meta_rows}
+    mini_funds: set[str] = set()
+    if MIN_FUND_AUM_CNY > 0:
+        for r in meta_rows:
+            av = r["latest_aum_cny"]
+            if av is not None:
+                try:
+                    if float(av) > 0 and float(av) < MIN_FUND_AUM_CNY:
+                        mini_funds.add(str(r["fund_code"]))
+                except Exception:
+                    pass
     # Preserve non-Top5 hard vetos recorded on that date (Top-5% membership itself re-evaluates under new weights)
-    hard_vetoed = {str(r["fund_code"]) for r in veto_rows if str(r["veto_reason"]) != "SKIP_TOP5_PCT"}
+    hard_vetoed = {str(r["fund_code"]) for r in veto_rows if str(r["veto_reason"]) != "SKIP_TOP5_PCT"} | mini_funds
 
     sc_df = sc_df.copy()
     sc_df["sim_score"] = (
@@ -292,19 +351,23 @@ def preview_weight_scheme(
     sc_df = sc_df.sort_values("sim_score", ascending=False).reset_index(drop=True)
     n_total = len(sc_df)
     skip_n = max(1, int(0.05 * n_total)) if n_total >= 10 else 0
+    zone_limit = min(n_total, max(skip_n + max(top_k * 5, 15), int(0.20 * n_total)))
 
     sim_recs: list[dict[str, Any]] = []
     deferred_same_sec: list[dict[str, Any]] = []
+    deferred_headwind: list[dict[str, Any]] = []
     deferred_weak_dd: list[dict[str, Any]] = []
+    beyond_zone: list[dict[str, Any]] = []
     sec_counts: dict[str, int] = {}
 
     for idx, row in sc_df.iterrows():
         if idx < skip_n:
             continue
         fc = str(row["fund_code"])
-        if fc in hard_vetoed:
-            continue
         psec = str(row["primary_sector"] or "UNKNOWN")
+        if fc in hard_vetoed or psec in overheated_sectors:
+            continue
+        is_stabilized = above_ma120_map.get(fc, True)
         item = {
             "fund_code": fc,
             "fund_name": fund_names.get(fc, fc),
@@ -314,21 +377,30 @@ def preview_weight_scheme(
             "z_peer_resid": round(float(row["z_peer_resid"]), 2),
             "z_inv_dda": round(float(row["z_inv_dda"]), 2),
             "primary_sector": psec,
+            "trend_status": "STABILIZED" if is_stabilized else "HEADWIND",
             "rank_in_pool": int(idx) + 1,
         }
-        if float(row["z_inv_dda"]) < 0.0:
-            deferred_weak_dd.append(item)
-        elif psec != "UNKNOWN" and sec_counts.get(psec, 0) >= 1:
-            deferred_same_sec.append(item)
-        else:
-            sim_recs.append(item)
-            if psec != "UNKNOWN":
-                sec_counts[psec] = sec_counts.get(psec, 0) + 1
+        in_zone = int(idx) < zone_limit
+        if in_zone:
+            if float(row["z_inv_dda"]) < 0.0:
+                deferred_weak_dd.append(item)
+            elif not is_stabilized:
+                deferred_headwind.append(item)
+            elif psec != "UNKNOWN" and sec_counts.get(psec, 0) >= 1:
+                deferred_same_sec.append(item)
+            else:
+                sim_recs.append(item)
+                if psec != "UNKNOWN":
+                    sec_counts[psec] = sec_counts.get(psec, 0) + 1
+        elif len(sim_recs) + len(deferred_same_sec) + len(deferred_headwind) + len(deferred_weak_dd) + len(beyond_zone) < top_k:
+            beyond_zone.append(item)
         if len(sim_recs) >= top_k:
+            break
+        if not in_zone and (len(sim_recs) + len(deferred_same_sec) + len(deferred_headwind) + len(deferred_weak_dd)) >= top_k:
             break
 
     if len(sim_recs) < top_k:
-        for pool in (deferred_same_sec, deferred_weak_dd):
+        for pool in (deferred_same_sec, deferred_headwind, deferred_weak_dd, beyond_zone):
             for it in pool:
                 if len(sim_recs) >= top_k:
                     break
@@ -484,33 +556,55 @@ def run_offline_slow_evolution(
             "horizon_td": horizon_td,
         }
 
-    # Compute causal expanding-window Rank ICIR across non-overlapping periods
+    # Compute per-period Rank ICs and build STRICTLY CAUSAL walk-forward expanding-window OOS weights
+    # (period t is evaluated ONLY using weights learned from strictly prior periods 0..t-1; zero look-ahead).
     keys = ["z_fit_etf", "z_peer_resid", "z_inv_dda"]
-    ic_lists: dict[str, list[float]] = {k: [] for k in keys}
+    ic_by_period: dict[str, list[float | None]] = {k: [] for k in keys}
     for grp in period_dfs:
         for k in keys:
             ok = grp[[k, "fwd_ret"]].dropna()
             if len(ok) >= 15:
                 ic, _ = spearmanr(ok[k], ok["fwd_ret"])
-                if np.isfinite(ic):
-                    ic_lists[k].append(float(ic))
+                ic_by_period[k].append(float(ic) if np.isfinite(ic) else None)
+            else:
+                ic_by_period[k].append(None)
 
-    icir_scores: list[float] = []
+    def _icir_weights_from_prefix(end_excl: int) -> tuple[float, float, float]:
+        sc: list[float] = []
+        for k in keys:
+            vals = [v for v in ic_by_period[k][:end_excl] if v is not None]
+            if len(vals) >= 3:
+                arr = np.array(vals, dtype=float)
+                icir = float(np.mean(arr) / (np.std(arr, ddof=1) + 1e-6))
+            elif len(vals) >= 1:
+                icir = float(np.mean(vals))
+            else:
+                icir = 0.0
+            sc.append(max(icir, 0.05))
+        return project_bounded_weights(tuple(sc), lower=0.20, upper=0.50)
+
     ic_summary: dict[str, dict[str, float]] = {}
     for k in keys:
-        arr = np.array(ic_lists[k], dtype=float)
+        arr = np.array([v for v in ic_by_period[k] if v is not None], dtype=float)
         mean_ic = float(np.mean(arr)) if len(arr) else 0.0
         icir = float(mean_ic / (np.std(arr, ddof=1) + 1e-6)) if len(arr) >= 3 else 0.0
-        icir_scores.append(max(icir, 0.05))
         ic_summary[k] = {"n": int(len(arr)), "mean_ic": round(mean_ic, 4), "icir": round(icir, 3)}
 
-    cand_weights = project_bounded_weights(tuple(icir_scores), lower=0.20, upper=0.50)
+    # Final candidate weights for future deployment (learned from all completed historical periods)
+    cand_weights = _icir_weights_from_prefix(len(period_dfs))
 
-    # Structured candidate grid for CSCV PBO & SPA comparison against equal weight
+    # Strictly causal walk-forward weights per period (t=0..1 use equal-weight warmup; t>=2 use 0..t-1 ICIR)
     eq_w = (0.3333, 0.3333, 0.3334)
-    trial_grid: list[tuple[float, float, float]] = [
+    wf_weights_per_period = [
+        eq_w if t_idx < 2 else _icir_weights_from_prefix(t_idx)
+        for t_idx in range(len(period_dfs))
+    ]
+
+    # Structured benchmark grid for CSCV PBO & SPA comparison against equal weight:
+    # Column 0 = equal weight baseline; Column 1 = strictly causal walk-forward OOS ICIR strategy;
+    # Columns 2..7 = fixed static simplex benchmarks.
+    static_grid: list[tuple[float, float, float]] = [
         eq_w,
-        cand_weights,
         (0.50, 0.25, 0.25),
         (0.25, 0.50, 0.25),
         (0.25, 0.25, 0.50),
@@ -518,10 +612,12 @@ def run_offline_slow_evolution(
         (0.20, 0.40, 0.40),
         (0.40, 0.20, 0.40),
     ]
-    mat = np.zeros((len(period_dfs), len(trial_grid)), dtype=np.float64)
+    mat = np.zeros((len(period_dfs), len(static_grid) + 1), dtype=np.float64)
     for t_idx, grp in enumerate(period_dfs):
-        for m_idx, w in enumerate(trial_grid):
-            mat[t_idx, m_idx] = _eval_weights_on_cross_section(grp, w)
+        mat[t_idx, 0] = _eval_weights_on_cross_section(grp, eq_w)
+        mat[t_idx, 1] = _eval_weights_on_cross_section(grp, wf_weights_per_period[t_idx])
+        for s_idx, w in enumerate(static_grid[1:], start=2):
+            mat[t_idx, s_idx] = _eval_weights_on_cross_section(grp, w)
 
     base_rets = mat[:, 0]
     cand_rets = mat[:, 1]
@@ -532,7 +628,7 @@ def run_offline_slow_evolution(
     if register:
         gate_tag = "门控通过" if gates["passed"] else f"未过门控({'; '.join(gates['reasons'])})"
         note = (
-            f"离线 {horizon_td}日非重叠ICIR({len(period_dfs)}期) · "
+            f"离线 {horizon_td}日因果样本外ICIR({len(period_dfs)}期) · "
             f"DSR={gates['dsr']:.2f} | {gate_tag} | 待人工审批"
         )[:200]
         registered_row = register_evolution_candidate(
@@ -550,6 +646,7 @@ def run_offline_slow_evolution(
         "version_id": vid,
         "horizon_td": horizon_td,
         "n_periods": len(period_dfs),
+        "evaluation_mode": "causal_walk_forward_oos",
         "candidate_weights": {
             "w_fit_etf": cand_weights[0],
             "w_peer_resid": cand_weights[1],

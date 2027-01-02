@@ -342,3 +342,105 @@ def test_p2_gates_and_offline_slow_evolution_and_whatif_preview(tmp_path, monkey
     assert "各权重方案表现归因" in html
     assert "红灯·限购反转" in html  # Chinese alert code label instead of broken RED/YELLOW lookup
     assert "loadReviewDetail" in html
+
+
+def test_clear_recommendation_history_endpoint_and_ui(tmp_path, monkeypatch):
+    from src.web.jobs import request_sync_job, request_stop_job
+
+    monkeypatch.setenv("ALLOW_WEB_SETUP", "1")
+    duck_p, sql_p, dates, _codes = _seed_review_and_evolution_db(tmp_path, n_days=40)
+    dt_str = str(dates[-1])
+
+    scon = get_sqlite_connection(sql_p)
+    try:
+        scon.execute(
+            """
+            INSERT INTO daily_recommendations (
+                trade_date, rank, role, fund_code, fund_name, comp3_score,
+                z_fit_etf, z_peer_resid, z_inv_dda, consecutive_days,
+                primary_sector, evolution_version, created_at
+            ) VALUES (?, 1, 'PRIMARY', '100001', '测试主动基01', 1.2, 1.0, 1.0, 1.0, 1, 'MILITARY', 'v2.0.0-equal', '2026-06-01T00:00:00Z')
+            """,
+            (dt_str,),
+        )
+        scon.execute(
+            """
+            INSERT INTO tracked_funds (
+                fund_code, fund_name, first_rec_date, last_rec_date, rec_count,
+                first_rec_nav, latest_nav, cum_return_since_rec, excess_vs_csi300,
+                latest_rank_pct, alert_level, status, updated_at
+            ) VALUES ('100001', '测试主动基01', ?, ?, 1, 1.0, 1.05, 0.05, 0.03, 0.1, 'GREEN', 'ACTIVE', '2026-06-01T00:00:00Z')
+            """,
+            (dt_str, dt_str),
+        )
+        scon.execute(
+            """
+            INSERT INTO turning_point_alerts (
+                trade_date, fund_code, fund_name, alert_code, severity,
+                title, detail, days_since_first_rec, fee_tier_hint, created_at
+            ) VALUES (?, '100001', '测试主动基01', 'ALERT_CAP_LIMIT', 'RED', '红灯', '限购', 5, '<7天', '2026-06-01T00:00:00Z')
+            """,
+            (dt_str,),
+        )
+        scon.execute(
+            """
+            INSERT INTO veto_audit_log (trade_date, fund_code, fund_name, comp3_score, veto_reason, detail, created_at)
+            VALUES (?, '100002', '测试主动基02', 1.5, 'CAP_LIMIT', '限购', '2026-06-01T00:00:00Z')
+            """,
+            (dt_str,),
+        )
+        scon.execute(
+            """
+            INSERT INTO daily_briefings (trade_date, headline, summary_md, used_llm, model_name, created_at)
+            VALUES (?, '测试简报', '简报内容', 0, 'rules', '2026-06-01T00:00:00Z')
+            """,
+            (dt_str,),
+        )
+        scon.execute(
+            """
+            INSERT INTO llm_report_audits (fund_code, report_period, style_drift_risk, summary_zh, evidence_quotes_json, audited_at)
+            VALUES ('100001', '2026Q1', 'LOW', '平稳', '["原文"]', '2026-06-01T00:00:00Z')
+            """
+        )
+        scon.commit()
+    finally:
+        scon.close()
+
+    client = TestClient(create_app(sqlite_path=sql_p, duckdb_path=duck_p))
+    # Unauthenticated blocked
+    assert client.post("/api/v1/system/clear-recommendations").status_code == 403
+
+    assert client.post("/api/v1/auth/setup", json={"password": "strong-test-pass"}).status_code == 200
+    assert "清除推荐历史" in client.get("/system").text
+
+    # Blocked while a sync job is running
+    request_sync_job(sql_p, mode="full", force=True)
+    assert client.post("/api/v1/system/clear-recommendations").status_code == 409
+    request_stop_job(sql_p)
+
+    # Clear succeeds and removes only recommendation/tracking/alert/veto/briefing tables
+    resp = client.post("/api/v1/system/clear-recommendations")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["ok"] is True
+    assert data["total_deleted"] == 5
+    assert data["deleted"]["daily_recommendations"] == 1
+    assert data["deleted"]["tracked_funds"] == 1
+    assert data["deleted"]["turning_point_alerts"] == 1
+    assert data["deleted"]["veto_audit_log"] == 1
+    assert data["deleted"]["daily_briefings"] == 1
+
+    # Preserved tables still intact
+    scon = get_sqlite_connection(sql_p)
+    try:
+        assert scon.execute("SELECT COUNT(*) FROM fund_meta").fetchone()[0] == 24
+        assert scon.execute("SELECT COUNT(*) FROM llm_report_audits").fetchone()[0] == 1
+        assert scon.execute("SELECT COUNT(*) FROM evolution_versions").fetchone()[0] >= 1
+    finally:
+        scon.close()
+    assert any("清除了推荐历史" in l["title"] for l in list_system_logs(sql_p, category="PIPELINE"))
+
+    # All pages still render cleanly with 200 OK after clearing
+    for url in ("/", "/tracking", "/vetos", "/system"):
+        assert client.get(url).status_code == 200
+

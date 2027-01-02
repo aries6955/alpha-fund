@@ -37,16 +37,16 @@
         </p>
       {% elif mode == 'setup' %}
         <p class="subtle" style="margin:0; line-height:1.6;">
-          请先设置管理密码（至少 6 位），进入<strong>控制中心</strong>、手动更新数据、修改权重或归档关注基金均需验证此密码。
+          请先设置管理密码（至少 8 位，不能使用常见弱口令），进入<strong>控制中心</strong>、手动更新数据、修改权重或归档关注基金均需验证此密码。
         </p>
         <form onsubmit="submitAuth(event, '/api/v1/auth/setup')" style="display:flex; flex-direction:column; gap:14px;">
           <label style="display:flex; flex-direction:column; gap:6px; font-size:12.5px; font-weight:600;">
             <span>设置管理密码</span>
-            <input type="password" id="pw" minlength="6" required placeholder="至少 6 位字符" style="width:100%; padding:10px 12px;" />
+            <input type="password" id="pw" minlength="8" required placeholder="至少 8 位字符" style="width:100%; padding:10px 12px;" />
           </label>
           <label style="display:flex; flex-direction:column; gap:6px; font-size:12.5px; font-weight:600;">
             <span>再次确认密码</span>
-            <input type="password" id="pw2" minlength="6" required placeholder="再输入一次" style="width:100%; padding:10px 12px;" />
+            <input type="password" id="pw2" minlength="8" required placeholder="再输入一次" style="width:100%; padding:10px 12px;" />
           </label>
           <div id="err-msg" style="color:var(--gain); font-size:12.5px; display:none;"></div>
           <button class="btn btn-primary" type="submit" style="width:100%; padding:11px 0; font-size:14px;">保存密码并进入控制中心</button>

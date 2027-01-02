@@ -15,12 +15,7 @@
     'EVENT_UNVERIFIED': '公告未能核验（保守回避）'
   } %}
   {% set alert_code_names = ALERT_CODE_LABELS %}
-  {% set sector_names = {
-    'SEMI_ELEC': '半导体电子', 'AI_COMP': '计算机AI', 'COMM': '通信', 'MEDIA': '传媒',
-    'PHARMA': '医药', 'CONSUMER': '消费', 'LIQUOR': '食品饮料', 'NEW_ENERGY': '新能源车',
-    'PV_POWER': '光伏电力', 'DEFENSE': '军工', 'BANK': '银行', 'SECURITIES': '证券',
-    'INSURANCE': '保险', 'REAL_ESTATE': '地产', 'INFRA': '基建', 'COAL': '煤炭', 'STEEL': '钢铁', 'UNKNOWN': '均衡配置'
-  } %}
+  {% set sector_names = SECTOR_LABELS %}
   <style>
     .system-page { display: flex; flex-direction: column; gap: 18px; }
     .sys-panel { margin-bottom: 0; }
@@ -338,7 +333,8 @@
       <div class="sync-actions">
         <button class="btn btn-primary" id="btn-run-now" type="button" onclick="triggerSync()">现在运行</button>
         <button class="btn btn-stop" id="btn-stop-job" type="button" onclick="stopSyncJob()" {% if job.status != 'running' %}disabled{% endif %}>强制停止</button>
-        <span class="sync-action-hint">点击「现在运行」启动推荐流程，运行中可随时强制停止。</span>
+        <button class="btn btn-stop" id="btn-clear-recs" type="button" onclick="clearRecHistory()" {% if job.status == 'running' %}disabled{% endif %}>清除推荐历史</button>
+        <span class="sync-action-hint">点击「现在运行」启动推荐流程；清除历史仅清理推荐/跟踪/预警/避雷/简报，不删除行情与 AI 缓存。</span>
       </div>
 
       <div class="sync-flow">
@@ -381,9 +377,15 @@
         <label class="llm-field">
           <span class="llm-label">API Key <em>{% if integration.llm_api_key_configured %}已配置，留空保持不变{% else %}尚未配置{% endif %}</em></span>
           <input id="llm-api-key" type="password" autocomplete="off" placeholder="{% if integration.llm_api_key_configured %}••••••••（留空保持不变）{% else %}sk-...{% endif %}">
+          {% if integration.llm_saved %}
+            <span style="display:inline-flex; align-items:center; gap:5px; font-size:11.5px; color:var(--muted); margin-top:2px;">
+              <input type="checkbox" id="llm-clear-key" />
+              <label for="llm-clear-key" style="cursor:pointer;">清除网页端保存的 API Key</label>
+            </span>
+          {% endif %}
         </label>
         <div class="llm-field">
-          <span class="llm-label">快速模型 <em>每日简报 / 公告排雷</em></span>
+          <span class="llm-label">快速模型 <em>每日简报 / 公告二审 / 季报排雷</em></span>
           <div class="model-picker" id="llm-fast-picker">
             <button type="button" class="model-picker-trigger" id="llm-fast-trigger" onclick="toggleModelPicker('fast')" aria-haspopup="listbox" aria-expanded="false">
               <span class="model-picker-value{% if not integration.llm_fast_model %} placeholder{% endif %}" id="llm-fast-value">{{ integration.llm_fast_model or '选择模型…' }}</span>
@@ -399,7 +401,7 @@
           </div>
         </div>
         <div class="llm-field">
-          <span class="llm-label">推理模型 <em>季报排雷 / AI 复盘</em></span>
+          <span class="llm-label">推理模型 <em>AI 复盘与逻辑体检</em></span>
           <div class="model-picker" id="llm-reasoning-picker">
             <button type="button" class="model-picker-trigger" id="llm-reasoning-trigger" onclick="toggleModelPicker('reasoning')" aria-haspopup="listbox" aria-expanded="false">
               <span class="model-picker-value{% if not integration.llm_reasoning_model %} placeholder{% endif %}" id="llm-reasoning-value">{{ integration.llm_reasoning_model or '选择模型…' }}</span>
@@ -1176,6 +1178,8 @@
     function setJobButtons(running) {
       document.getElementById("btn-run-now").disabled = running;
       document.getElementById("btn-stop-job").disabled = !running;
+      const clearBtn = document.getElementById("btn-clear-recs");
+      if (clearBtn) clearBtn.disabled = running;
     }
 
     function renderJobState(s) {
@@ -1263,6 +1267,31 @@
       btn.disabled = true;
       showToast("已发送强制停止请求，等待任务停止…");
       if (!pollTimer) pollTimer = setTimeout(pollJob, 1000);
+    }
+
+    async function clearRecHistory() {
+      const ok = confirm(
+        "确定要清除全部推荐历史吗？\n\n" +
+        "将会清空：每日推荐记录、跟踪观察池、反转预警、避雷拦截日志与每日简报。\n" +
+        "将会保留：已下载的基金净值与指数行情、AI 季报/公告审计缓存、权重方案与系统配置。"
+      );
+      if (!ok) return;
+      const btn = document.getElementById("btn-clear-recs");
+      btn.disabled = true;
+      btn.textContent = "清除中…";
+      try {
+        const resp = await fetch("/api/v1/system/clear-recommendations", { method: "POST" });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          showToast(data.detail || "清除失败", "err");
+          return;
+        }
+        showToast(data.message || "推荐历史已清除");
+        setTimeout(() => location.reload(), 450);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "清除推荐历史";
+      }
     }
 
     /* ---------- Logs with search ---------- */
@@ -1388,7 +1417,7 @@
 
     function openPwModal() {
       document.getElementById("pw-modal").hidden = false;
-      document.getElementById("pw-new").focus();
+      document.getElementById("pw-current").focus();
     }
     function closePwModal() {
       document.getElementById("pw-modal").hidden = true;
@@ -1461,9 +1490,12 @@
     }
 
     async function saveLlmConfig() {
+      const clearKeyEl = document.getElementById("llm-clear-key");
+      const clearKey = Boolean(clearKeyEl && clearKeyEl.checked);
       const body = {
         base_url: document.getElementById("llm-base-url").value.trim(),
-        api_key: document.getElementById("llm-api-key").value.trim(),
+        api_key: clearKey ? "" : document.getElementById("llm-api-key").value.trim(),
+        clear_api_key: clearKey,
         fast_model: getLlmModel("fast"),
         reasoning_model: getLlmModel("reasoning")
       };
@@ -1752,6 +1784,17 @@
         </div>`;
       }).join("")}</div>` : "";
 
+      const gaps = [];
+      if ((rev.sample_days || 0) < 20) gaps.push(`推荐样本只有 ${rev.sample_days || 0} 个交易日，少于 20 日门槛，当前收益和胜率还不具有统计意义。`);
+      if (!((icMulti["20d"] || {}).evaluated_dates)) gaps.push("还没有足够多的因子截面数据来计算 Rank IC，无法判断各因子近期是否有效。");
+      if (!(vetoCf.evaluated_count)) gaps.push("还没有可评估的独立否决拦截样本（或拦截后未满对应验证周期），无法验证硬否决近期是否误杀。");
+      if (!(alertCf.evaluated_count)) gaps.push("还没有可评估的独立预警样本，反转预警的避跌胜率尚无法统计。");
+      if (!(snap.llm_audit_count)) gaps.push("尚无季报 AI 审计记录；公告与季报语义排雷的效果暂时无法评估。");
+      if (!(snap.eligible_fund_count)) gaps.push("数据库中还没有合格基金池数据，需要先在控制中心运行一次推荐流程。");
+      if (!gaps.length) gaps.push("当前样本较完整，但复盘只基于历史数据，不能保证未来收益；任何调参都需要离线验证与人工审批。");
+      gaps.push("以上数字全部来自系统真实数据库快照；如需核对，可复制下方完整报告交给 AI，对照代码逐项验证。");
+      const gapsHtml = `<div class="rev-lists" style="grid-template-columns:1fr;"><div class="rev-list-card is-gap"><div class="rev-list-title" style="color:var(--text-secondary);">证据缺口与限制（先看清楚哪些结论还不能下）</div><ul class="rev-list">${gaps.map(g => `<li>${escapeHtml(g)}</li>`).join("")}</ul></div></div>`;
+
       const fhVal = fh60.evaluated_count ? `60日 ${_fmtSignedPct(fh60.avg_excess_pct)}` : (fh20.evaluated_count ? `20日 ${_fmtSignedPct(fh20.avg_excess_pct)}` : "待走满周期");
 
       box.innerHTML = `
@@ -1817,6 +1860,7 @@
 
         ${listsHtml}
         ${sugHtml}
+        ${gapsHtml}
 
         <div class="rev-actions">
           <div class="rev-copy-row">
@@ -1884,28 +1928,10 @@
       if (!el) return;
       const text = el.value || el.textContent || "";
       if (!text.trim()) { showToast("暂无可复制的报告内容", "err"); return; }
-      const done = () => showToast("已复制完整报告与 AI 审查提示词");
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopyText(text, done));
-      } else {
-        fallbackCopyText(text, done);
-      }
-    }
-
-    function fallbackCopyText(text, done) {
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      try {
-        document.execCommand("copy");
-        done();
-      } catch (e) {
-        showToast("复制失败，请手动选择报告文本", "err");
-      }
-      document.body.removeChild(ta);
+      copyText(text).then((ok) => showToast(
+        ok ? "已复制完整报告与 AI 审查提示词" : "复制失败，请手动选择报告文本",
+        ok ? "ok" : "err"
+      ));
     }
 
     async function decideReview(reviewId, decision) {

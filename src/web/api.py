@@ -19,6 +19,7 @@ from src.data.calendar import is_a_share_trading_day, today_shanghai
 from src.db.duckdb_client import get_duckdb_connection
 from src.db.sqlite_client import (
     activate_evolution_version,
+    clear_recommendation_history,
     get_active_evolution_version,
     get_sqlite_connection,
     get_sync_health,
@@ -84,6 +85,13 @@ _REVIEW_LOCK = threading.Lock()
 
 
 def _client_key(request: Request) -> str:
+    if os.getenv("TRUST_PROXY_HEADERS", "0") == "1":
+        xff = (request.headers.get("x-forwarded-for") or "").strip()
+        if xff:
+            return xff.split(",")[0].strip()
+        xri = (request.headers.get("x-real-ip") or "").strip()
+        if xri:
+            return xri
     return request.client.host if request.client else "unknown"
 
 
@@ -193,13 +201,19 @@ def api_dashboard(request: Request, trade_date: str | None = Query(default=None)
             "SELECT * FROM daily_recommendations WHERE trade_date = ? ORDER BY rank ASC", (dt,)
         ).fetchall()
 
-        # Attach latest LLM evidence quotes if available
+        # Attach latest LLM evidence quotes (ordered by newest report_period first)
         quote_map: dict[str, list[str]] = {}
         for lr in con.execute(
             """
-            SELECT a.fund_code, a.evidence_quotes_json FROM llm_report_audits a
-            INNER JOIN (SELECT fund_code, MAX(audited_at) AS ma FROM llm_report_audits GROUP BY fund_code) b
-            ON a.fund_code = b.fund_code AND a.audited_at = b.ma
+            SELECT fund_code, evidence_quotes_json FROM (
+                SELECT fund_code, evidence_quotes_json,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY fund_code
+                           ORDER BY report_period DESC, audited_at DESC
+                       ) AS rn
+                FROM llm_report_audits
+            ) ranked
+            WHERE rn = 1
             """
         ).fetchall():
             try:
@@ -410,6 +424,8 @@ def api_vetos(
     request: Request,
     trade_date: str | None = Query(default=None),
     reason: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    limit: int = Query(default=200, ge=1, le=1000),
 ):
     sqlite_p, _ = _paths(request)
     con = get_sqlite_connection(sqlite_p)
@@ -422,7 +438,16 @@ def api_vetos(
         if reason and reason != "ALL":
             sql += " AND veto_reason = ?"
             params.append(reason)
-        sql += " ORDER BY comp3_score DESC LIMIT 100"
+        kw = (q or "").strip()
+        if kw:
+            like_pat = f"%{kw}%"
+            sql += " AND (LOWER(fund_code) LIKE LOWER(?) OR LOWER(fund_name) LIKE LOWER(?))"
+            params.extend([like_pat, like_pat])
+        sql += (
+            " ORDER BY CASE WHEN veto_reason = 'SKIP_TOP5_PCT' THEN 1 ELSE 0 END ASC, "
+            "comp3_score DESC LIMIT ?"
+        )
+        params.append(int(limit))
         rows = con.execute(sql, params).fetchall()
     finally:
         con.close()
@@ -509,6 +534,7 @@ class ChangePasswordRequest(BaseModel):
 class LLMConfigRequest(BaseModel):
     base_url: str = Field(..., min_length=8, max_length=300)
     api_key: str = Field(default="", max_length=500)
+    clear_api_key: bool = False
     fast_model: str = Field(..., min_length=1, max_length=120)
     reasoning_model: str = Field(default="", max_length=120)
 
@@ -546,8 +572,8 @@ def api_auth_setup(request: Request, response: Response, body: AdminPasswordRequ
             detail="网页首次设置已禁用：请在服务器 .env 中设置强密码 ADMIN_PASSWORD 后重启（或临时设置 ALLOW_WEB_SETUP=1）。",
         )
     pw = body.password.strip()
-    if len(pw) < 6:
-        raise HTTPException(status_code=400, detail="为了公网安全，密码至少需要 6 位字符。")
+    if len(pw) < 8 or pw.lower() in PLACEHOLDER_PASSWORDS:
+        raise HTTPException(status_code=400, detail="为了公网安全，密码至少需要 8 位字符，且不能使用常见弱口令。")
     set_db_admin_password(pw, sqlite_p)
     issue_admin_cookie(response, sqlite_p)
     return {"ok": True, "message": "管理密码设置成功，已自动登录。"}
@@ -593,20 +619,48 @@ def api_auth_change_password(request: Request, response: Response, body: ChangeP
 
 
 @router.get("/market/sectors")
-def api_market_sectors(request: Request):
-    """Return latest 17 equity sector ETF positions vs 60-day moving average (for visual bar chart)."""
+def api_market_sectors(request: Request, trade_date: str | None = Query(default=None)):
+    """Return 17 equity sector ETF positions vs 60-day moving average as of `trade_date` (or latest)."""
     _, duckdb_p = _paths(request)
     if not duckdb_p.exists():
         return []
     eq_sectors = [sc for sc in SECTOR_CODES if sc != BOND_PROXY_CODE]
+    placeholders = ",".join(["?"] * len(eq_sectors))
     try:
         dcon = get_duckdb_connection(duckdb_p, read_only=True)
         try:
-            df = dcon.execute(
-                "SELECT index_code, trade_date, close, pct_change FROM index_daily "
-                "WHERE index_code != ? ORDER BY index_code, trade_date",
-                [BENCHMARK_CODE],
-            ).df()
+            if trade_date:
+                df = dcon.execute(
+                    f"""
+                    WITH ranked AS (
+                        SELECT index_code, trade_date, close, pct_change,
+                               ROW_NUMBER() OVER (PARTITION BY index_code ORDER BY trade_date DESC) AS rn
+                        FROM index_daily
+                        WHERE index_code IN ({placeholders}) AND trade_date <= ?
+                    )
+                    SELECT index_code, trade_date, close, pct_change
+                    FROM ranked
+                    WHERE rn <= 60
+                    ORDER BY index_code, trade_date
+                    """,
+                    [*eq_sectors, trade_date],
+                ).df()
+            else:
+                df = dcon.execute(
+                    f"""
+                    WITH ranked AS (
+                        SELECT index_code, trade_date, close, pct_change,
+                               ROW_NUMBER() OVER (PARTITION BY index_code ORDER BY trade_date DESC) AS rn
+                        FROM index_daily
+                        WHERE index_code IN ({placeholders})
+                    )
+                    SELECT index_code, trade_date, close, pct_change
+                    FROM ranked
+                    WHERE rn <= 60
+                    ORDER BY index_code, trade_date
+                    """,
+                    eq_sectors,
+                ).df()
         finally:
             dcon.close()
     except duckdb.Error as exc:  # daily sync may hold the write lock; degrade gracefully
@@ -655,6 +709,33 @@ def api_system_job_stop(request: Request):
     if not stopped:
         raise HTTPException(status_code=409, detail="当前没有可停止的运行任务。")
     return state
+
+
+@router.post("/system/clear-recommendations")
+def api_system_clear_recommendations(request: Request):
+    require_admin(request)
+    sqlite_p, _ = _paths(request)
+    if get_job_status(sqlite_p).get("status") == "running":
+        raise HTTPException(
+            status_code=409,
+            detail="当前有更新/推荐任务正在运行，请先等待完成或强制停止后再清除推荐历史。",
+        )
+    deleted = clear_recommendation_history(sqlite_p)
+    total = sum(deleted.values())
+    detail = (
+        f"推荐记录 {deleted['daily_recommendations']} 条 · 跟踪基金 {deleted['tracked_funds']} 只 · "
+        f"反转预警 {deleted['turning_point_alerts']} 条 · 避雷日志 {deleted['veto_audit_log']} 条 · "
+        f"每日简报 {deleted['daily_briefings']} 条（已保留净值/指数行情、AI 审计缓存、权重方案与系统配置）"
+    )
+    record_system_log(
+        sqlite_p,
+        level="WARN",
+        category="PIPELINE",
+        title="管理员清除了推荐历史",
+        detail=detail,
+    )
+    msg = f"已清除推荐历史（共 {total} 条记录），可点击「现在运行」重新生成推荐。" if total > 0 else "当前没有可清除的推荐历史记录。"
+    return {"ok": True, "deleted": deleted, "total_deleted": total, "message": msg}
 
 
 @router.get("/system/job-status")
@@ -722,7 +803,10 @@ def api_system_save_llm_config(request: Request, body: LLMConfigRequest):
         "fast_model": fast_model,
         "reasoning_model": reasoning_model,
     }
-    api_key = body.api_key.strip() or saved.get("api_key", "")
+    if body.clear_api_key:
+        api_key = ""
+    else:
+        api_key = body.api_key.strip() or saved.get("api_key", "")
     if api_key:
         payload["api_key"] = api_key
     save_llm_config_settings(payload, sqlite_path=sqlite_p)
@@ -730,25 +814,29 @@ def api_system_save_llm_config(request: Request, body: LLMConfigRequest):
         sqlite_p,
         level="INFO",
         category="LLM",
-        title="更新 AI 模型配置",
+        title="更新 AI 模型配置" + ("（已清除已保存 API Key）" if body.clear_api_key else ""),
         detail=f"接口 {base_url} · 快速模型 {fast_model} · 推理模型 {reasoning_model}",
     )
+    resolved_after = get_llm_config(sqlite_path=sqlite_p)
     return {
         "ok": True,
-        "message": "AI 模型配置已保存，立即生效。",
+        "message": "已清除网页端保存的 API Key。" if body.clear_api_key else "AI 模型配置已保存，立即生效。",
         "base_url": base_url,
         "fast_model": fast_model,
         "reasoning_model": reasoning_model,
-        "api_key_configured": bool(api_key),
+        "api_key_configured": bool(resolved_after.api_key),
     }
 
 
 @router.post("/system/llm-models")
 def api_system_llm_models(request: Request, body: LLMModelsRequest):
     require_admin(request)
+    base_url = body.base_url.strip()
+    if base_url and not (base_url.startswith("http://") or base_url.startswith("https://")):
+        raise HTTPException(status_code=400, detail="Base URL 必须以 http:// 或 https:// 开头。")
     sqlite_p, _ = _paths(request)
     ok, models, msg = list_llm_models(
-        base_url=body.base_url.strip() or None,
+        base_url=base_url or None,
         api_key=body.api_key.strip() or None,
         sqlite_path=sqlite_p,
     )
@@ -758,16 +846,18 @@ def api_system_llm_models(request: Request, body: LLMModelsRequest):
 @router.post("/system/test-llm")
 def api_system_test_llm(request: Request, body: LLMTestRequest | None = None):
     require_admin(request)
+    sqlite_p, _ = _paths(request)
     if body and (body.base_url.strip() or body.api_key.strip() or body.model.strip()):
-        sqlite_p, _ = _paths(request)
+        base_url = body.base_url.strip()
+        if base_url and not (base_url.startswith("http://") or base_url.startswith("https://")):
+            raise HTTPException(status_code=400, detail="Base URL 必须以 http:// 或 https:// 开头。")
         ok, msg = test_llm_connection(
             api_key=body.api_key.strip() or None,
-            base_url=body.base_url.strip() or None,
+            base_url=base_url or None,
             model=body.model.strip() or None,
             sqlite_path=sqlite_p,
         )
     else:
-        sqlite_p, _ = _paths(request)
         ok, msg = test_llm_connection(sqlite_path=sqlite_p)
     return {"ok": ok, "message": msg}
 
@@ -820,7 +910,10 @@ def api_evolution_create(request: Request, body: CreateEvolutionRequest):
             notes=body.notes.strip(),
             activate=body.activate,
             db_path=sqlite_p,
+            allow_overwrite=False,
         )
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     record_system_log(

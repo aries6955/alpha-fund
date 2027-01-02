@@ -365,4 +365,183 @@ def test_daily_run_backfills_top3_when_pass1_hits_max_new_audits_cap(tmp_path):
     assert all(r["llm_summary"] for r in dash["recommendations"])
 
 
+def test_select_top3_substantive_vetos_override_top5_and_scan_deeper():
+    # 100 funds -> skip_n = 5 (F000..F004).
+    # F001 (in Top 5%) has CAP_LIMIT, F003 (in Top 5%) has MINI_FUND_AUM -> must log substantive reason, not SKIP_TOP5_PCT.
+    # F035 (well beyond old skip_n + 10 = 15) has CAP_LIMIT -> must be captured within default scan_limit (skip_n + 60 = 65).
+    rows = []
+    sectors = ["AI_COMP", "PHARMA", "CHEM", "BANK", "CONSUMER", "LIQUOR", "COAL", "MEDIA", "MILITARY", "COMM"]
+    for i in range(100):
+        rows.append(
+            {
+                "fund_code": f"F{i:03d}",
+                "comp3_score": 2.0 - 0.02 * i,
+                "z_fit_etf": 1.0,
+                "z_peer_resid": 1.0,
+                "z_inv_dda": 0.8,
+                "primary_sector": sectors[i % len(sectors)],
+                "above_ma120": True,
+                "nav_vs_ma120": 0.05,
+            }
+        )
+    c3 = pd.DataFrame(rows).set_index("fund_code")
+    names = {c: c for c in c3.index}
+
+    recs, vetos = select_top3_with_vetos(
+        c3,
+        names,
+        cap_limit_map={"F001": "2026-12-20 暂停大额申购", "F035": "2026-12-22 限制大额申购"},
+        self_buy_map={"F040": "2026-12-15 运用固有资金自购"},
+        overheated_sectors=set(),
+        mini_fund_map={"F003": "最新规模 0.42 亿元 (< 1.00 亿元)"},
+        top_k=3,
+    )
+    assert [r["fund_code"] for r in recs] == ["F005", "F006", "F007"]
+    vmap = {v["fund_code"]: v for v in vetos}
+    assert vmap["F000"]["veto_reason"] == "SKIP_TOP5_PCT"
+    assert vmap["F001"]["veto_reason"] == "CAP_LIMIT" and "前5%过热区" in vmap["F001"]["detail"]
+    assert vmap["F003"]["veto_reason"] == "MINI_FUND_AUM" and "前5%过热区" in vmap["F003"]["detail"]
+    assert vmap["F035"]["veto_reason"] == "CAP_LIMIT"
+    assert vmap["F040"]["veto_reason"] == "SELF_BUY"
+
+
+def test_vetos_api_and_page_never_truncated_by_100_skip_top5(tmp_path):
+    sql_p = tmp_path / "s.sqlite"
+    duck_p = tmp_path / "m.duckdb"
+    init_sqlite(sql_p)
+    scon = get_sqlite_connection(sql_p)
+    try:
+        # Insert 130 SKIP_TOP5_PCT records with the highest scores + 3 substantive vetos with lower scores
+        rows = [
+            ("2026-12-31", f"9{i:05d}", f"冲顶基金{i}", 2.0 - 0.005 * i, "SKIP_TOP5_PCT", "位于得分前5%过热区", "2026-12-31T00:00:00Z")
+            for i in range(130)
+        ]
+        rows.extend(
+            [
+                ("2026-12-31", "005844", "东方人工智能主题混合A", 1.08, "CAP_LIMIT", "近40日限购否决: 2026-12-20 暂停大额申购", "2026-12-31T00:00:00Z"),
+                ("2026-12-31", "009999", "某迷你主动混合A", 1.05, "MINI_FUND_AUM", "最新规模 0.45 亿元 (< 1.00 亿元)", "2026-12-31T00:00:00Z"),
+                ("2026-12-31", "008888", "某漂移混合A", 1.02, "LLM_REPORT_VETO", "季报LLM排雷拦截: 风格漂移", "2026-12-31T00:00:00Z"),
+            ]
+        )
+        scon.executemany(
+            """
+            INSERT INTO veto_audit_log
+            (trade_date, fund_code, fund_name, comp3_score, veto_reason, detail, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        scon.commit()
+    finally:
+        scon.close()
+
+    client = TestClient(create_app(sqlite_path=sql_p, duckdb_path=duck_p))
+
+    # 1. API default ordering places substantive risk vetos ahead of SKIP_TOP5_PCT
+    all_api = client.get("/api/v1/vetos?trade_date=2026-12-31").json()
+    assert len(all_api) == 133
+    assert [x["veto_reason"] for x in all_api[:3]] == ["CAP_LIMIT", "MINI_FUND_AUM", "LLM_REPORT_VETO"]
+
+    # 2. Reason filter and search query push down to SQL (never starves behind 130 SKIP_TOP5_PCT)
+    cap_api = client.get("/api/v1/vetos?trade_date=2026-12-31&reason=CAP_LIMIT").json()
+    assert [x["fund_code"] for x in cap_api] == ["005844"]
+    q_api = client.get("/api/v1/vetos?trade_date=2026-12-31&q=005844").json()
+    assert [x["fund_code"] for x in q_api] == ["005844"]
+
+    # 3. /vetos HTML shows full total (133), accurate distribution, and working reason tab
+    html_all = client.get("/vetos?trade_date=2026-12-31").text
+    assert "已避雷 133 只" in html_all
+    assert "共 133 只" in html_all
+    assert "限制大额申购（防过热）" in html_all
+    assert "规模过小（防清盘）" in html_all
+    assert "005844" in html_all
+
+    html_cap = client.get("/vetos?trade_date=2026-12-31&reason=CAP_LIMIT").text
+    assert "命中 1 只 / 共 133 只" in html_cap
+    assert "005844" in html_cap
+    assert "冲顶基金0" not in html_cap
+
+
+def test_incremental_sync_backfills_missing_aum_then_skips(tmp_path, monkeypatch):
+    from src.db.duckdb_client import get_duckdb_connection, init_duckdb
+
+    duck_p = tmp_path / "m.duckdb"
+    sql_p = tmp_path / "s.sqlite"
+    init_duckdb(duck_p)
+    init_sqlite(sql_p)
+
+    hist_dates = pd.bdate_range("2025-03-01", periods=250).date
+    max_dt = hist_dates[-1]
+    seed_rows = [(fc, d, 1.0 + 0.001 * i, 1.0 + 0.001 * i, 0.0, 1.0, 1.0 + 0.001 * i, 0.001)
+                 for fc in ("000001", "000002") for i, d in enumerate(hist_dates)]
+    dcon = get_duckdb_connection(duck_p, read_only=False)
+    try:
+        dcon.executemany("INSERT INTO fund_nav_daily VALUES (?, ?, ?, ?, ?, ?, ?, ?)", seed_rows)
+    finally:
+        dcon.close()
+
+    # 000001 already has latest_aum_cny; 000002 has NULL latest_aum_cny (legacy row before AUM column)
+    scon = get_sqlite_connection(sql_p)
+    try:
+        scon.execute(
+            "INSERT INTO fund_meta (fund_code, fund_name, fund_type, latest_aum_cny, updated_at) VALUES (?, ?, ?, ?, ?)",
+            ("000001", "甲基金", "股票型", 5e8, "2026-01-01T00:00:00Z"),
+        )
+        scon.execute(
+            "INSERT INTO fund_meta (fund_code, fund_name, fund_type, latest_aum_cny, updated_at) VALUES (?, ?, ?, ?, ?)",
+            ("000002", "乙基金", "股票型", None, "2026-01-01T00:00:00Z"),
+        )
+        scon.commit()
+    finally:
+        scon.close()
+
+    monkeypatch.setattr(df_mod, "sync_indices_to_duckdb", lambda **k: (100, max_dt))
+    monkeypatch.setattr(df_mod, "_check_index_alignment", lambda *a, **k: (max_dt, []))
+    monkeypatch.setattr(df_mod, "expected_nav_trade_date", lambda *a, **k: max_dt)
+    monkeypatch.setattr(
+        df_mod,
+        "select_candidate_funds",
+        lambda **k: pd.DataFrame(
+            [
+                {"fund_code": "000001", "fund_name": "甲基金", "fund_type": "股票型", "purchase_status": "开放申购", "daily_limit_cny": np.nan},
+                {"fund_code": "000002", "fund_name": "乙基金", "fund_type": "股票型", "purchase_status": "开放申购", "daily_limit_cny": np.nan},
+            ]
+        ),
+    )
+
+    fetched: list[str] = []
+
+    def fake_fetch(fc, min_date=None, retries=3, status=None, sleep_fn=None):
+        fetched.append(fc)
+        navs = [1.0 + 0.001 * i for i in range(len(hist_dates))]
+        df = pd.DataFrame({"fund_code": fc, "trade_date": list(hist_dates), "adj_nav": navs})
+        df["adj_return"] = df["adj_nav"].pct_change().fillna(0.0)
+        df.attrs["latest_aum_cny"] = 0.65e8
+        if status is not None:
+            status["failed"] = False
+        return df
+
+    monkeypatch.setattr(df_mod, "fetch_pingzhongdata_nav", fake_fetch)
+
+    # First run: 000001 skipped (fresh + has AUM), 000002 fetched to backfill missing AUM
+    res1 = df_mod.sync_real_market_data(duckdb_path=duck_p, sqlite_path=sql_p, incremental=True, sleep_fn=lambda _: None)
+    assert fetched == ["000002"]
+    assert res1["skipped_fresh"] == 1
+    assert res1["aum_backfill_count"] == 1
+
+    scon = get_sqlite_connection(sql_p)
+    try:
+        aum_02 = scon.execute("SELECT latest_aum_cny FROM fund_meta WHERE fund_code = '000002'").fetchone()["latest_aum_cny"]
+    finally:
+        scon.close()
+    assert aum_02 == 0.65e8
+
+    # Second run: both have fresh NAV + valid AUM -> both skipped
+    fetched.clear()
+    res2 = df_mod.sync_real_market_data(duckdb_path=duck_p, sqlite_path=sql_p, incremental=True, sleep_fn=lambda _: None)
+    assert fetched == []
+    assert res2["skipped_fresh"] == 2
+    assert res2["aum_backfill_count"] == 0
+
+
 

@@ -35,6 +35,8 @@ def build_active_event_maps(
     """
     cap_map: dict[str, str] = {}
     self_map: dict[str, str] = {}
+    cap_dates: dict[str, date] = {}
+    self_dates: dict[str, date] = {}
     if events_df is None or events_df.empty:
         return cap_map, self_map
 
@@ -47,9 +49,13 @@ def build_active_event_maps(
         etype = str(row["event"])
         desc = f"{ev_dt} {row.get('title', etype)}"
         if etype == "CAP_LIMIT" and age <= 40:
-            cap_map[fc] = desc
+            if fc not in cap_dates or ev_dt >= cap_dates[fc]:
+                cap_dates[fc] = ev_dt
+                cap_map[fc] = desc
         elif etype == "SELF_BUY" and age <= 60:
-            self_map[fc] = desc
+            if fc not in self_dates or ev_dt >= self_dates[fc]:
+                self_dates[fc] = ev_dt
+                self_map[fc] = desc
     return cap_map, self_map
 
 
@@ -62,6 +68,7 @@ def build_active_risk_event_map(
 ) -> dict[str, str]:
     """Build active FUND_RISK event map (manager departure, liquidation warning, massive redemption)."""
     risk_map: dict[str, str] = {}
+    risk_dates: dict[str, date] = {}
     if events_df is None or events_df.empty:
         return risk_map
 
@@ -75,7 +82,9 @@ def build_active_risk_event_map(
         age = (trade_date - ev_dt).days
         if age <= window_days:
             desc = f"{ev_dt} {row.get('title', 'FUND_RISK')}"
-            risk_map[fc] = desc
+            if fc not in risk_dates or ev_dt >= risk_dates[fc]:
+                risk_dates[fc] = ev_dt
+                risk_map[fc] = desc
     return risk_map
 
 
@@ -93,13 +102,19 @@ def select_top3_with_vetos(
     max_per_sector: int = 1,
     prefer_positive_dd_z: bool = True,
     prefer_trend_stabilized: bool = True,
+    audit_scan_limit: int | None = None,
+    candidate_zone_pct: float = 0.20,
+    verified_codes: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """
     Apply empirically verified hard vetos + mini-fund AUM floor + LLM quarterly/event risk vetos and select Top-K.
-    Within the surviving 5%-20% candidate zone, prefers right-side stabilized funds (`above_ma120 == True`,
-    low-frequency 120d half-year trend health check), drawdown-resilient funds (`z_inv_dda >= 0`), and
-    sector diversification (`max_per_sector` per primary sector), with guaranteed fallback so daily
-    recommendations are never silenced (0-day silence).
+    Within the surviving 5%-20% candidate zone (`candidate_zone_pct`, with small-pool floor), prefers right-side
+    stabilized funds (`above_ma120 == True`, low-frequency 120d half-year trend health check), drawdown-resilient
+    funds (`z_inv_dda >= 0`), and sector diversification (`max_per_sector` per primary sector), with guaranteed
+    fallback inside the 5%-20% zone before ever looking beyond it so weak-market low-ranked funds cannot displace
+    top-quintile candidates and recommendations are never silenced (0-day silence).
+    When `verified_codes` is provided, any candidate outside `verified_codes` is treated as `EVENT_UNVERIFIED`
+    (fail-closed: funds whose announcements were not fetched can never bypass CAP_LIMIT/SELF_BUY/risk vetos).
     Returns (recommendations, veto_logs).
     """
     if comp3_df.empty:
@@ -112,11 +127,16 @@ def select_top3_with_vetos(
     ranked = comp3_df.sort_values("comp3_score", ascending=False)
     n_total = len(ranked)
     skip_n = max(1, int(0.05 * n_total)) if n_total >= 10 else 0
+    scan_limit = audit_scan_limit if audit_scan_limit is not None else max(60, skip_n + 60)
+    # Candidate zone boundary: 5%-20% for full pools, with a floor for small test universes
+    zone_limit = min(n_total, max(skip_n + max(top_k * 5, 15), int(candidate_zone_pct * n_total)))
 
     recs: list[dict[str, Any]] = []
     deferred_same_sector: list[dict[str, Any]] = []
     deferred_headwind: list[dict[str, Any]] = []
     deferred_weak_dd: list[dict[str, Any]] = []
+    # Fallback pools beyond 20% only used if the entire 5%-20% zone yields fewer than top_k surviving funds
+    beyond_zone_pool: list[dict[str, Any]] = []
     sector_counts: dict[str, int] = {}
     veto_logs: list[dict[str, Any]] = []
 
@@ -137,129 +157,105 @@ def select_top3_with_vetos(
             "nav_vs_ma120": vs_ma_val,
         }
 
+    def _zone_total_candidates() -> int:
+        return len(recs) + len(deferred_same_sector) + len(deferred_headwind) + len(deferred_weak_dd)
+
     for idx, (fc, row) in enumerate(ranked.iterrows()):
         fname = fund_names.get(fc, fc)
         score = float(row["comp3_score"])
         psec = str(row.get("primary_sector", "UNKNOWN"))
+        in_top5 = idx < skip_n
+        in_zone = idx < zone_limit
+        top5_suffix = f"（同时位于得分前5%过热区，排名 #{idx+1}/{n_total}）" if in_top5 else ""
+        is_unverified = (fc in unverified_codes) or (verified_codes is not None and fc not in verified_codes)
 
-        if idx < skip_n:
-            veto_logs.append(
-                {
-                    "fund_code": fc,
-                    "fund_name": fname,
-                    "comp3_score": round(score, 4),
-                    "veto_reason": "SKIP_TOP5_PCT",
-                    "detail": f"位于得分前5%过热区 (排名 #{idx+1}/{n_total})，触发冠军魔咒截断",
-                }
-            )
-            continue
-
+        veto_reason: str | None = None
+        veto_detail = ""
         if fc in cap_limit_map:
-            veto_logs.append(
-                {
-                    "fund_code": fc,
-                    "fund_name": fname,
-                    "comp3_score": round(score, 4),
-                    "veto_reason": "CAP_LIMIT",
-                    "detail": f"近40日限购否决: {cap_limit_map[fc]}",
-                }
-            )
-            continue
+            veto_reason = "CAP_LIMIT"
+            veto_detail = f"近40日限购否决: {cap_limit_map[fc]}{top5_suffix}"
+        elif fc in self_buy_map:
+            veto_reason = "SELF_BUY"
+            veto_detail = f"近60日自购否决: {self_buy_map[fc]}{top5_suffix}"
+        elif is_unverified:
+            veto_reason = "EVENT_UNVERIFIED"
+            veto_detail = f"公告接口未核验（抓取失败或超出核验范围），保守起见暂不推荐{top5_suffix}"
+        elif psec in overheated_sectors:
+            veto_reason = "GUOXIN_CROWD"
+            veto_detail = f"主风格板块 [{psec}] 触发国信4指标拥挤度极值{top5_suffix}"
+        elif fc in mini_fund_map:
+            veto_reason = "MINI_FUND_AUM"
+            veto_detail = f"{mini_fund_map[fc]}{top5_suffix}"
+        elif fc in llm_veto_map:
+            veto_reason = "LLM_REPORT_VETO"
+            veto_detail = f"季报LLM排雷拦截: {llm_veto_map[fc]}{top5_suffix}"
+        elif fc in fund_risk_map:
+            veto_reason = "EVENT_LLM_RISK"
+            veto_detail = f"公告语义排雷拦截: {fund_risk_map[fc]}{top5_suffix}"
+        elif in_top5:
+            veto_reason = "SKIP_TOP5_PCT"
+            veto_detail = f"位于得分前5%过热区 (排名 #{idx+1}/{n_total})，触发冠军魔咒截断"
 
-        if fc in self_buy_map:
-            veto_logs.append(
-                {
-                    "fund_code": fc,
-                    "fund_name": fname,
-                    "comp3_score": round(score, 4),
-                    "veto_reason": "SELF_BUY",
-                    "detail": f"近60日自购否决: {self_buy_map[fc]}",
-                }
-            )
-            continue
-
-        if fc in unverified_codes:
-            veto_logs.append(
-                {
-                    "fund_code": fc,
-                    "fund_name": fname,
-                    "comp3_score": round(score, 4),
-                    "veto_reason": "EVENT_UNVERIFIED",
-                    "detail": "公告接口抓取失败，无法核验限购/自购事件，保守起见暂不推荐",
-                }
-            )
-            continue
-
-        if psec in overheated_sectors:
-            veto_logs.append(
-                {
-                    "fund_code": fc,
-                    "fund_name": fname,
-                    "comp3_score": round(score, 4),
-                    "veto_reason": "GUOXIN_CROWD",
-                    "detail": f"主风格板块 [{psec}] 触发国信4指标拥挤度极值",
-                }
-            )
-            continue
-
-        if fc in mini_fund_map:
-            veto_logs.append(
-                {
-                    "fund_code": fc,
-                    "fund_name": fname,
-                    "comp3_score": round(score, 4),
-                    "veto_reason": "MINI_FUND_AUM",
-                    "detail": mini_fund_map[fc],
-                }
-            )
-            continue
-
-        if fc in llm_veto_map:
-            veto_logs.append(
-                {
-                    "fund_code": fc,
-                    "fund_name": fname,
-                    "comp3_score": round(score, 4),
-                    "veto_reason": "LLM_REPORT_VETO",
-                    "detail": f"季报LLM排雷拦截: {llm_veto_map[fc]}",
-                }
-            )
-            continue
-
-        if fc in fund_risk_map:
-            veto_logs.append(
-                {
-                    "fund_code": fc,
-                    "fund_name": fname,
-                    "comp3_score": round(score, 4),
-                    "veto_reason": "EVENT_LLM_RISK",
-                    "detail": f"公告语义排雷拦截: {fund_risk_map[fc]}",
-                }
-            )
+        if veto_reason is not None:
+            if idx < scan_limit or _zone_total_candidates() < top_k:
+                veto_logs.append(
+                    {
+                        "fund_code": fc,
+                        "fund_name": fname,
+                        "comp3_score": round(score, 4),
+                        "veto_reason": veto_reason,
+                        "detail": veto_detail,
+                    }
+                )
+            if (len(recs) >= top_k or (not in_zone and _zone_total_candidates() >= top_k)) and idx + 1 >= scan_limit:
+                break
             continue
 
         if len(recs) < top_k:
             has_ma_col = "above_ma120" in row.index and pd.notna(row["above_ma120"])
             is_stabilized = bool(row["above_ma120"]) if has_ma_col else True
             item = _make_item(fc, fname, row, score, psec, is_stabilized)
-            if prefer_positive_dd_z and float(row["z_inv_dda"]) < 0.0:
-                deferred_weak_dd.append(item)
-            elif prefer_trend_stabilized and not is_stabilized:
-                deferred_headwind.append(item)
-            elif max_per_sector > 0 and psec != "UNKNOWN" and sector_counts.get(psec, 0) >= max_per_sector:
-                deferred_same_sector.append(item)
-            else:
-                recs.append(item)
-                if psec != "UNKNOWN":
-                    sector_counts[psec] = sector_counts.get(psec, 0) + 1
-        # Keep scanning top 20 candidates to populate transparent veto audit log
-        if len(recs) >= top_k and idx >= max(20, skip_n + 10):
+            if in_zone:
+                if prefer_positive_dd_z and float(row["z_inv_dda"]) < 0.0:
+                    deferred_weak_dd.append(item)
+                elif prefer_trend_stabilized and not is_stabilized:
+                    deferred_headwind.append(item)
+                elif max_per_sector > 0 and psec != "UNKNOWN" and sector_counts.get(psec, 0) >= max_per_sector:
+                    deferred_same_sector.append(item)
+                else:
+                    recs.append(item)
+                    if psec != "UNKNOWN":
+                        sector_counts[psec] = sector_counts.get(psec, 0) + 1
+            elif _zone_total_candidates() + len(beyond_zone_pool) < top_k:
+                beyond_zone_pool.append(item)
+
+        # Keep scanning top post-skip candidates to populate a transparent veto audit log
+        if (len(recs) >= top_k or (not in_zone and _zone_total_candidates() >= top_k)) and idx + 1 >= scan_limit:
             break
 
-    # Guaranteed fallback (0-day silence):
-    # 1) same-sector stabilized resilient -> 2) headwind resilient (diverse sector preferred) -> 3) drawdown-weak
+    # Guaranteed fallback (0-day silence) prioritizing the 5%-20% zone first:
+    # 1) same-sector stabilized resilient -> 2) headwind resilient (diverse sector first, then same sector)
+    # -> 3) drawdown-weak in zone -> 4) beyond-zone verified fallback (only if entire 5%-20% zone was wiped out)
     if len(recs) < top_k:
-        for pool in (deferred_same_sector, deferred_headwind, deferred_weak_dd):
+        used_sectors = {str(r["primary_sector"]) for r in recs if r.get("primary_sector") and r["primary_sector"] != "UNKNOWN"}
+        hw_diverse = [it for it in deferred_headwind if it["primary_sector"] == "UNKNOWN" or it["primary_sector"] not in used_sectors]
+        hw_same = [it for it in deferred_headwind if it not in hw_diverse]
+        # Order diverse headwind picks greedily by sector uniqueness
+        hw_ordered: list[dict[str, Any]] = []
+        hw_rem: list[dict[str, Any]] = []
+        seen_hw_sec = set(used_sectors)
+        for it in hw_diverse:
+            ps = str(it.get("primary_sector") or "UNKNOWN")
+            if max_per_sector > 0 and ps != "UNKNOWN" and ps in seen_hw_sec:
+                hw_rem.append(it)
+            else:
+                hw_ordered.append(it)
+                if ps != "UNKNOWN":
+                    seen_hw_sec.add(ps)
+        hw_ordered.extend(hw_rem)
+        hw_ordered.extend(hw_same)
+
+        for pool in (deferred_same_sector, hw_ordered, deferred_weak_dd, beyond_zone_pool):
             for item in pool:
                 if len(recs) >= top_k:
                     break

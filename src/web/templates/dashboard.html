@@ -2,6 +2,11 @@
 {% block title %}今日推荐工作台 - 基金推荐与预警助手{% endblock %}
 
 {% block topbar_right %}
+  {% if sidebar and sidebar.sync_health and sidebar.sync_health.status == 'error' %}
+    <a href="/system#important-logs" class="badge badge-red" style="text-decoration:none;" title="点击前往控制中心查看数据下载失败日志">
+      <span class="dot dot-red"></span>数据下载失败
+    </a>
+  {% endif %}
   {% if available_dates | length > 1 %}
     <div class="date-picker-wrap" style="display:flex; align-items:center; gap:6px;">
       <span class="muted date-picker-label" style="font-weight:600;">数据日期</span>

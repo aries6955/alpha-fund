@@ -10,7 +10,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from src.data.calendar import is_a_share_trading_day
-from src.config import DUCKDB_PATH, SQLITE_PATH
+from src.config import DUCKDB_PATH, SQLITE_PATH, PipelineCancelled
 from src.data.direct_fetcher import run_sync_and_daily
 from src.db.sqlite_client import record_system_log, set_sync_health
 from src.notify.dispatch import notify_failure
@@ -20,6 +20,7 @@ POLL_SECONDS = 15
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 _STOP = False
+_IN_WEB_JOB = False
 
 
 def _handle_stop(signum, frame) -> None:
@@ -38,23 +39,54 @@ def next_run_datetime(hour: int, minute: int, now: datetime | None = None) -> da
 
 def _poll_web_jobs() -> None:
     """Execute a sync request queued from the web control center (web never runs heavy jobs itself)."""
+    global _IN_WEB_JOB
+    if _IN_WEB_JOB or _STOP:
+        return
+    _IN_WEB_JOB = True
     try:
         if run_pending_job(DUCKDB_PATH, SQLITE_PATH):
             print("[SCHEDULER] Finished a web-triggered job.", flush=True)
     except Exception as exc:
         print(f"[SCHEDULER][ERROR] Web-triggered job crashed: {exc}", flush=True)
+    finally:
+        _IN_WEB_JOB = False
+
+
+def _stop_check() -> None:
+    if _STOP:
+        raise PipelineCancelled("scheduler received shutdown signal")
+
+
+def _retry_aware_sleep(seconds: float) -> None:
+    """Sleep during scheduled retry backoffs while staying responsive to SIGTERM and web-triggered jobs."""
+    remaining = max(0.0, float(seconds))
+    poll_elapsed = 0.0
+    while remaining > 0 and not _STOP:
+        step = min(1.0, remaining)
+        time.sleep(step)
+        remaining -= step
+        poll_elapsed += step
+        if poll_elapsed >= POLL_SECONDS and remaining > 0 and not _STOP:
+            poll_elapsed = 0.0
+            _poll_web_jobs()
+    _stop_check()
 
 
 def _scheduled_run(limit, lookback_days, max_workers) -> None:
-    run_sync_and_daily(
-        limit=limit,
-        lookback_days=lookback_days,
-        max_workers=max_workers,
-        respect_calendar=True,
-        skip_if_already_generated=True,
-        require_fresh=True,
-        source="scheduler",
-    )
+    try:
+        run_sync_and_daily(
+            limit=limit,
+            lookback_days=lookback_days,
+            max_workers=max_workers,
+            respect_calendar=True,
+            skip_if_already_generated=True,
+            require_fresh=True,
+            sleep_fn=_retry_aware_sleep,
+            cancel_check=_stop_check,
+            source="scheduler",
+        )
+    except PipelineCancelled:
+        print("[SCHEDULER] Scheduled run interrupted cleanly by shutdown signal.", flush=True)
 
 
 def run_scheduler_loop(

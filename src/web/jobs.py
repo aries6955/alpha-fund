@@ -6,11 +6,12 @@ State is shared through the `app_settings` table (key `sync_job_state`).
 """
 from __future__ import annotations
 
-from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
 import io
 import json
 from pathlib import Path
+import sys
+import threading
 import time
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -103,17 +104,19 @@ def get_job_status(sqlite_path: Path | str) -> dict[str, Any]:
 
 
 class _StopToken:
-    """Throttled SQLite poller used by the pipeline to detect a Control Center stop request."""
+    """Thread-safe throttled SQLite poller used by the pipeline to detect a Control Center stop request."""
 
     def __init__(self, sqlite_path: Path | str) -> None:
         self._path = sqlite_path
         self._last_check = 0.0
+        self._lock = threading.Lock()
 
     def check(self) -> None:
         now = time.monotonic()
-        if now - self._last_check < 0.5:
-            return
-        self._last_check = now
+        with self._lock:
+            if now - self._last_check < 0.5:
+                return
+            self._last_check = now
         try:
             con = get_sqlite_connection(self._path)
             try:
@@ -191,35 +194,47 @@ def request_sync_job(sqlite_path: Path | str, mode: str = "full", force: bool = 
 
 
 class _LogCapture(io.TextIOBase):
-    """Captures stdout/stderr lines into the shared job state (throttled DB writes)."""
+    """Thread-safe capture for a job thread's stdout/stderr lines into shared SQLite job state."""
 
     def __init__(self, sqlite_path: Path | str) -> None:
         self._path = sqlite_path
+        self._lock = threading.Lock()
         self._buf = ""
         self._pending: list[str] = []
         self._last_flush = 0.0
 
+    def append_line(self, line: str) -> None:
+        with self._lock:
+            self._pending.append(line)
+
     def write(self, s: str) -> int:
         if not s:
             return 0
-        self._buf += s
-        while "\n" in self._buf:
-            line, self._buf = self._buf.split("\n", 1)
-            line = line.strip()
-            if line:
-                ts = datetime.now(SHANGHAI_TZ).strftime("%H:%M:%S")
-                self._pending.append(f"[{ts}] {line}")
-        if time.time() - self._last_flush > 2.0:
+        should_flush = False
+        with self._lock:
+            self._buf += s
+            while "\n" in self._buf:
+                line, self._buf = self._buf.split("\n", 1)
+                line = line.strip()
+                if line:
+                    ts = datetime.now(SHANGHAI_TZ).strftime("%H:%M:%S")
+                    self._pending.append(f"[{ts}] {line}")
+            if time.time() - self._last_flush > 2.0 and self._pending:
+                should_flush = True
+        if should_flush:
             self.flush()
         return len(s)
 
     def flush(self) -> None:
-        if self._buf.strip():
-            ts = datetime.now(SHANGHAI_TZ).strftime("%H:%M:%S")
-            self._pending.append(f"[{ts}] {self._buf.strip()}")
-            self._buf = ""
-        lines, self._pending = self._pending, []
-        self._last_flush = time.time()
+        with self._lock:
+            if self._buf.strip():
+                ts = datetime.now(SHANGHAI_TZ).strftime("%H:%M:%S")
+                self._pending.append(f"[{ts}] {self._buf.strip()}")
+                self._buf = ""
+            lines, self._pending = self._pending, []
+            self._last_flush = time.time()
+        if not lines:
+            return
 
         def _fn(state: dict[str, Any]):
             if state["status"] != "running":
@@ -231,6 +246,54 @@ class _LogCapture(io.TextIOBase):
             _mutate(self._path, _fn)
         except Exception:
             pass
+
+
+class _ThreadScopedStream:
+    """
+    Thread-safe stdout/stderr proxy: routes output from threads registered in `_sinks` to their
+    `_LogCapture` (while teeing to the real underlying stream), leaving all other threads
+    (such as Uvicorn HTTP workers) completely untouched.
+    """
+
+    def __init__(self, target: Any) -> None:
+        self._target = target
+        self._lock = threading.Lock()
+        self._sinks: dict[int, _LogCapture] = {}
+
+    def register(self, tid: int, sink: _LogCapture) -> None:
+        with self._lock:
+            self._sinks[tid] = sink
+
+    def unregister(self, tid: int) -> None:
+        with self._lock:
+            self._sinks.pop(tid, None)
+
+    def write(self, s: str) -> int:
+        sink = self._sinks.get(threading.get_ident())
+        if sink is not None:
+            sink.write(s)
+        return self._target.write(s)
+
+    def flush(self) -> None:
+        sink = self._sinks.get(threading.get_ident())
+        if sink is not None:
+            sink.flush()
+        self._target.flush()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._target, name)
+
+
+_STREAM_INSTALL_LOCK = threading.Lock()
+
+
+def _install_thread_scoped_streams() -> tuple[_ThreadScopedStream, _ThreadScopedStream]:
+    with _STREAM_INSTALL_LOCK:
+        if not isinstance(sys.stdout, _ThreadScopedStream):
+            sys.stdout = _ThreadScopedStream(sys.stdout)  # type: ignore[assignment]
+        if not isinstance(sys.stderr, _ThreadScopedStream):
+            sys.stderr = _ThreadScopedStream(sys.stderr)  # type: ignore[assignment]
+        return sys.stdout, sys.stderr  # type: ignore[return-value]
 
 
 def run_pending_job(duckdb_path: Path | str, sqlite_path: Path | str) -> bool:
@@ -259,23 +322,26 @@ def run_pending_job(duckdb_path: Path | str, sqlite_path: Path | str) -> bool:
     t0 = time.time()
     cap = _LogCapture(sqlite_path)
     stop_token = _StopToken(sqlite_path)
+    out_proxy, err_proxy = _install_thread_scoped_streams()
+    tid = threading.get_ident()
+    out_proxy.register(tid, cap)
+    err_proxy.register(tid, cap)
     final: dict[str, Any]
     try:
         from src.data.direct_fetcher import run_sync_and_daily
 
-        with redirect_stdout(cap), redirect_stderr(cap):
-            res = run_sync_and_daily(
-                limit=limit,
-                lookback_days=600,
-                max_workers=12,
-                respect_calendar=not force,
-                skip_if_already_generated=not force,
-                force=force,
-                duckdb_path=duckdb_path,
-                sqlite_path=sqlite_path,
-                source="manual",
-                cancel_check=stop_token.check,
-            )
+        res = run_sync_and_daily(
+            limit=limit,
+            lookback_days=600,
+            max_workers=12,
+            respect_calendar=not force,
+            skip_if_already_generated=not force,
+            force=force,
+            duckdb_path=duckdb_path,
+            sqlite_path=sqlite_path,
+            source="manual",
+            cancel_check=stop_token.check,
+        )
         if res.get("stale") or res.get("integrity_failed"):
             final = {
                 "status": "error",
@@ -305,7 +371,7 @@ def run_pending_job(duckdb_path: Path | str, sqlite_path: Path | str) -> bool:
             }
     except PipelineCancelled:
         final = {"status": "cancelled", "message": "已强制停止任务，本次未交付新推荐。", "summary": {"cancelled": True}}
-        cap._pending.append("[STOP] 任务已被管理员强制停止")
+        cap.append_line("[STOP] 任务已被管理员强制停止")
         try:
             from src.db.sqlite_client import record_system_log
 
@@ -322,12 +388,14 @@ def run_pending_job(duckdb_path: Path | str, sqlite_path: Path | str) -> bool:
         from src.db.sqlite_client import get_sync_health, record_system_log, set_sync_health
 
         final = {"status": "error", "message": f"数据下载失败：{exc}", "summary": None}
-        cap._pending.append(f"[ERROR] {exc}")
+        cap.append_line(f"[ERROR] {exc}")
         cur_health = get_sync_health(sqlite_path)
         if cur_health.get("status") != "error":
             set_sync_health(sqlite_path, status="error", message=f"手动更新数据下载失败：{exc}", source="manual")
             record_system_log(sqlite_path, level="ERROR", category="SYNC", title="手动更新任务失败", detail=str(exc))
     finally:
+        out_proxy.unregister(tid)
+        err_proxy.unregister(tid)
         cap.flush()
 
     dur = round(time.time() - t0, 1)

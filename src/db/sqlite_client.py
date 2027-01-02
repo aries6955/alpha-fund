@@ -297,6 +297,32 @@ def activate_evolution_version(version_id: str, db_path: Path | str = SQLITE_PAT
         con.close()
 
 
+def clear_recommendation_history(db_path: Path | str = SQLITE_PATH) -> dict[str, int]:
+    """
+    Clear recommendation & tracking history tables in SQLite in a single transaction,
+    while preserving fund_meta, market_thermometer, evolution_versions, LLM audits, reviews, and settings.
+    """
+    init_sqlite(db_path)
+    tables = (
+        "daily_recommendations",
+        "tracked_funds",
+        "turning_point_alerts",
+        "veto_audit_log",
+        "daily_briefings",
+    )
+    deleted: dict[str, int] = {}
+    con = get_sqlite_connection(db_path)
+    try:
+        for tbl in tables:
+            cnt = int(con.execute(f"SELECT COUNT(*) AS c FROM {tbl}").fetchone()["c"])
+            con.execute(f"DELETE FROM {tbl}")
+            deleted[tbl] = cnt
+        con.commit()
+        return deleted
+    finally:
+        con.close()
+
+
 def _now_shanghai_str() -> str:
     return datetime.now(_SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S")
 

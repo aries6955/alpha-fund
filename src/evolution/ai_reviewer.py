@@ -926,7 +926,8 @@ def generate_rule_based_review(snapshot: dict[str, Any]) -> ProjectReviewSchema:
 
         if avg_ex is not None and avg_ex >= 0 and (beat is None or beat >= 50):
             verdict = "HEALTHY"
-            strengths.append(f"{metric_note}平均相对沪深300超额 {avg_ex:+.2f}%，跑赢沪深300比例 {beat:.1f}%。")
+            beat_txt = f"{beat:.1f}%" if beat is not None else "暂无"
+            strengths.append(f"{metric_note}平均相对沪深300超额 {avg_ex:+.2f}%，跑赢沪深300比例 {beat_txt}。")
         elif avg_ex is not None and avg_ex < -3.0:
             verdict = "NEEDS_ATTENTION"
             weaknesses.append(f"{metric_note}平均相对沪深300跑输 {avg_ex:+.2f}%，需要重点检查因子是否阶段性失效或行业过于集中。")

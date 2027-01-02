@@ -50,10 +50,17 @@ def web_setup_allowed() -> bool:
 class LoginRateLimiter:
     """In-memory sliding-window failed-login limiter (per client key + one global cap)."""
 
-    def __init__(self, max_failures: int = 5, window_sec: int = 300, global_max: int = 40) -> None:
+    def __init__(
+        self,
+        max_failures: int = 5,
+        window_sec: int = 300,
+        global_max: int = 40,
+        max_keys: int = 2000,
+    ) -> None:
         self.max_failures = max_failures
         self.window_sec = window_sec
         self.global_max = global_max
+        self.max_keys = max_keys
         self._fails: dict[str, deque[float]] = defaultdict(deque)
         self._global: deque[float] = deque()
         self._lock = threading.Lock()
@@ -62,14 +69,32 @@ class LoginRateLimiter:
         while dq and now - dq[0] > self.window_sec:
             dq.popleft()
 
+    def _evict_if_needed(self, now: float) -> None:
+        if len(self._fails) <= self.max_keys:
+            return
+        empty_keys = []
+        for k, dq in self._fails.items():
+            self._prune(dq, now)
+            if not dq:
+                empty_keys.append(k)
+        for k in empty_keys:
+            self._fails.pop(k, None)
+        while len(self._fails) > self.max_keys:
+            oldest_k = next(iter(self._fails))
+            self._fails.pop(oldest_k, None)
+
     def retry_after(self, key: str) -> int:
         """Seconds to wait if locked out, else 0."""
         now = time.time()
         with self._lock:
-            dq = self._fails[key]
-            self._prune(dq, now)
+            dq = self._fails.get(key)
+            if dq is not None:
+                self._prune(dq, now)
+                if not dq:
+                    self._fails.pop(key, None)
+                    dq = None
             self._prune(self._global, now)
-            if len(dq) >= self.max_failures:
+            if dq is not None and len(dq) >= self.max_failures:
                 return max(1, int(self.window_sec - (now - dq[0])))
             if len(self._global) >= self.global_max:
                 return max(1, int(self.window_sec - (now - self._global[0])))
@@ -80,6 +105,7 @@ class LoginRateLimiter:
         with self._lock:
             self._fails[key].append(now)
             self._global.append(now)
+            self._evict_if_needed(now)
 
     def reset(self, key: str | None = None) -> None:
         with self._lock:
@@ -94,13 +120,14 @@ login_limiter = LoginRateLimiter()
 
 
 def _get_signing_key(sqlite_path: Path) -> bytes:
-    if ADMIN_SESSION_SECRET:
-        return ADMIN_SESSION_SECRET.encode("utf-8")
+    """Derive HMAC key incorporating both optional ADMIN_SESSION_SECRET and active password fingerprint
+    so changing the admin password automatically invalidates all older session cookies."""
     db_hash = _get_db_password_hash(sqlite_path)
-    if db_hash:
-        return hashlib.sha256(f"alpha-fund::{db_hash}".encode("utf-8")).digest()
-    if _env_password():
-        return hashlib.sha256(f"alpha-fund::{_env_password()}".encode("utf-8")).digest()
+    pw_fp = db_hash or _env_password() or ""
+    if ADMIN_SESSION_SECRET:
+        return hashlib.sha256(f"{ADMIN_SESSION_SECRET}::{pw_fp}".encode("utf-8")).digest()
+    if pw_fp:
+        return hashlib.sha256(f"alpha-fund::{pw_fp}".encode("utf-8")).digest()
     return _RUNTIME_SECRET.encode("utf-8")
 
 

@@ -383,7 +383,13 @@
         const emptyMsg = document.createElement("div");
         emptyMsg.className = "muted";
         emptyMsg.style.cssText = "padding:48px 0; text-align:center;";
-        emptyMsg.textContent = "今日首次推荐，下一交易日更新净值后生成对比曲线。";
+        if (typeof echarts === "undefined") {
+          emptyMsg.textContent = "图表组件加载失败（网络受限），请刷新页面重试；上方累计涨跌与超额指标不受影响。";
+        } else if (data.nav_series.length === 0) {
+          emptyMsg.textContent = "暂未获取到净值曲线（后台可能正在同步数据或该基金无匹配交易日），请稍后重试。";
+        } else {
+          emptyMsg.textContent = "今日首次推荐，下一交易日更新净值后生成对比曲线。";
+        }
         chartEl.appendChild(emptyMsg);
       }
 

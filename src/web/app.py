@@ -1,7 +1,7 @@
 """FastAPI Web Application factory + 4 plain-Chinese AmberFund Plan-B Workbench Pages + Admin Gate."""
 from __future__ import annotations
 
-from collections import Counter
+from contextlib import asynccontextmanager
 import os
 from pathlib import Path
 import threading
@@ -30,6 +30,7 @@ from src.web.labels import (
     ALERT_CODE_LABELS,
     ALERT_LABELS,
     REGIME_LABELS,
+    SECTOR_LABELS,
     VETO_LABELS,
     build_rec_plain_reason,
     comp3_grade,
@@ -74,6 +75,29 @@ def _list_available_dates(sqlite_path: Path, table: str, limit: int = 30) -> lis
         con.close()
 
 
+def _get_veto_reason_stats(sqlite_path: Path, trade_date: str | None) -> tuple[int, list[dict[str, object]]]:
+    """Aggregate full-table veto counts by reason (never truncated by page/API list limits)."""
+    if not trade_date:
+        return 0, []
+    con = get_sqlite_connection(sqlite_path)
+    try:
+        rows = con.execute(
+            """
+            SELECT veto_reason, COUNT(*) AS c
+            FROM veto_audit_log
+            WHERE trade_date = ?
+            GROUP BY veto_reason
+            ORDER BY CASE WHEN veto_reason = 'SKIP_TOP5_PCT' THEN 1 ELSE 0 END ASC, c DESC, veto_reason ASC
+            """,
+            (trade_date,),
+        ).fetchall()
+    finally:
+        con.close()
+    stats = [{"code": str(r["veto_reason"]), "name": veto_zh(str(r["veto_reason"]))[0], "count": int(r["c"])} for r in rows]
+    total = sum(int(s["count"]) for s in stats)
+    return total, stats
+
+
 def _get_sidebar_stats(sqlite_path: Path) -> dict[str, object]:
     con = get_sqlite_connection(sqlite_path)
     try:
@@ -110,10 +134,17 @@ def create_app(
     sqlite_path: Path | str = SQLITE_PATH,
     duckdb_path: Path | str = DUCKDB_PATH,
 ) -> FastAPI:
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        if os.getenv("RUN_SCHEDULER", "0") == "1":
+            threading.Thread(target=_run_embedded_scheduler, name="daily-scheduler", daemon=True).start()
+        yield
+
     app = FastAPI(
         title="Alpha Fund Engine v2.0",
         description="A股纯主动权益基金推荐与反转预警系统",
         version="2.0.0",
+        lifespan=_lifespan,
     )
     app.state.sqlite_path = Path(sqlite_path)
     app.state.duckdb_path = Path(duckdb_path)
@@ -130,18 +161,13 @@ def create_app(
             "REGIME_LABELS": REGIME_LABELS,
             "ALERT_LABELS": ALERT_LABELS,
             "ALERT_CODE_LABELS": ALERT_CODE_LABELS,
+            "SECTOR_LABELS": SECTOR_LABELS,
             "VETO_LABELS": VETO_LABELS,
         }
     )
     app.include_router(api_router)
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-
-    @app.on_event("startup")
-    def _start_embedded_scheduler() -> None:
-        if os.getenv("RUN_SCHEDULER", "0") != "1":
-            return
-        threading.Thread(target=_run_embedded_scheduler, name="daily-scheduler", daemon=True).start()
 
     @app.get("/", response_class=HTMLResponse)
     def page_dashboard(request: Request, trade_date: str | None = Query(default=None)):
@@ -153,7 +179,7 @@ def create_app(
         )
         health = api_health(request=request)
         dates = _list_available_dates(app.state.sqlite_path, "daily_recommendations")
-        sectors = api_market_sectors(request=request)
+        sectors = api_market_sectors(request=request, trade_date=dash.trade_date)
         sidebar = _get_sidebar_stats(app.state.sqlite_path)
         return templates.TemplateResponse(
             request=request,
@@ -210,16 +236,16 @@ def create_app(
         reason: str = Query(default="ALL"),
         q: str = Query(default=""),
     ):
-        all_items = api_vetos(request=request, trade_date=trade_date, reason="ALL")
-        reason_counter = Counter(it.veto_reason for it in all_items)
-        reason_stats = [
-            {"name": veto_zh(k)[0], "count": int(v)} for k, v in reason_counter.most_common()
-        ]
-        items = [it for it in all_items if reason == "ALL" or it.veto_reason == reason]
-        keyword = q.strip().lower()
-        if keyword:
-            items = [it for it in items if keyword in it.fund_code.lower() or keyword in it.fund_name.lower()]
         health = api_health(request=request)
+        effective_date = trade_date or health.latest_trade_date
+        total_veto_count, reason_stats = _get_veto_reason_stats(app.state.sqlite_path, effective_date)
+        items = api_vetos(
+            request=request,
+            trade_date=effective_date,
+            reason=reason,
+            q=q,
+            limit=500,
+        )
         dates = _list_available_dates(app.state.sqlite_path, "veto_audit_log")
         return templates.TemplateResponse(
             request=request,
@@ -227,8 +253,9 @@ def create_app(
             context={
                 "active_nav": "vetos",
                 "items": items,
+                "total_veto_count": total_veto_count,
                 "reason_stats": reason_stats,
-                "trade_date": trade_date or health.latest_trade_date,
+                "trade_date": effective_date,
                 "available_dates": dates,
                 "reason": reason,
                 "q": q,
@@ -267,6 +294,7 @@ def create_app(
             name="system.html",
             context={
                 "active_nav": "system",
+                "is_admin": True,
                 "health": health,
                 "versions": versions,
                 "integration": integration,

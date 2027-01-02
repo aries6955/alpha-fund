@@ -88,12 +88,14 @@ def run_daily_engine(
     scon = get_sqlite_connection(sqlite_path)
     try:
         meta_rows = scon.execute("SELECT fund_code, fund_name, fund_type, latest_aum_cny FROM fund_meta").fetchall()
+        tracked_code_rows = scon.execute("SELECT fund_code FROM tracked_funds WHERE status = 'ACTIVE'").fetchall()
     finally:
         scon.close()
 
     fund_names: dict[str, str] = {}
     fund_aums: dict[str, float] = {}
     clean_meta_codes: set[str] = set()
+    active_tracked_set: set[str] = {str(r["fund_code"]) for r in tracked_code_rows}
     for r in meta_rows:
         fc = str(r["fund_code"])
         fn = str(r["fund_name"] or fc)
@@ -109,14 +111,22 @@ def run_daily_engine(
         if is_clean_active_equity_name(fn, ft):
             clean_meta_codes.add(fc)
 
+    # Keep all clean active equity funds PLUS active tracked funds in raw NAV matrix for tracking/alerting,
+    # while restricting the Comp3 recommendation universe strictly to clean_meta_codes.
     if clean_meta_codes:
-        nav_raw = nav_raw[nav_raw["fund_code"].isin(clean_meta_codes)]
+        keep_nav_codes = clean_meta_codes | active_tracked_set
+        nav_raw = nav_raw[nav_raw["fund_code"].isin(keep_nav_codes)]
 
     f_nav_raw = nav_raw.pivot(index="trade_date", columns="fund_code", values="adj_nav").sort_index()
     # Drop funds whose last real NAV is stale (ffill would otherwise fake a flat, low-vol series).
     newest_obs = f_nav_raw.index.max()
     last_obs = f_nav_raw.apply(lambda s: s.last_valid_index())
-    fresh_cols = [c for c in f_nav_raw.columns if last_obs[c] is not None and (newest_obs - last_obs[c]).days <= 7]
+    fresh_cols = [
+        c for c in f_nav_raw.columns
+        if (not clean_meta_codes or c in clean_meta_codes)
+        and last_obs[c] is not None
+        and (newest_obs - last_obs[c]).days <= 7
+    ]
     f_nav = f_nav_raw[fresh_cols].ffill()
     valid_cols = [c for c in f_nav.columns if f_nav[c].notna().mean() >= 0.85]
     # NOTE: no bfill — back-filling leading gaps would inject fake zero returns (biasing vol/Comp3).
@@ -232,12 +242,13 @@ def run_daily_engine(
         window=242,
     )
 
-    # Persist Comp3 snapshot to DuckDB
+    # Persist Comp3 snapshot to DuckDB (atomic transaction)
     if not comp3_df.empty:
         save_df = comp3_df.reset_index().copy()
         save_df.insert(0, "trade_date", latest_date)
         dcon = get_duckdb_connection(duckdb_path, read_only=False)
         try:
+            dcon.execute("BEGIN TRANSACTION")
             dcon.execute("DELETE FROM comp3_scores_daily WHERE trade_date = ?", [latest_date])
             dcon.register("tmp_comp3", save_df)
             dcon.execute(
@@ -250,6 +261,13 @@ def run_daily_engine(
                 FROM tmp_comp3
                 """
             )
+            dcon.execute("COMMIT")
+        except Exception:
+            try:
+                dcon.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
         finally:
             dcon.close()
 
@@ -260,6 +278,7 @@ def run_daily_engine(
     unverified_codes: set[str] = set()
     event_failed_cnt = 0
     skip_n = max(1, int(0.05 * len(comp3_df))) if len(comp3_df) >= 10 else 0
+    base_cands: list[str] = []
     if not comp3_df.empty:
         base_cands = comp3_df.index[: max(60, skip_n + 160)].astype(str).tolist()
         # Also include top stabilized resilient candidates in the 5%-20% zone so deep bear-market winners get full JJGG checks
@@ -276,6 +295,7 @@ def run_daily_engine(
         cand_codes = list(dict.fromkeys(base_cands + extra_stab))
     else:
         cand_codes = []
+    audit_scan_limit = len(base_cands) if base_cands else None
     scon = get_sqlite_connection(sqlite_path)
     try:
         active_codes = [
@@ -285,6 +305,7 @@ def run_daily_engine(
     finally:
         scon.close()
 
+    verified_codes: set[str] | None = None
     if events_df is None and event_fetcher is not None and not comp3_df.empty:
         if cancel_check is not None:
             cancel_check()
@@ -297,6 +318,8 @@ def run_daily_engine(
                 f"公告接口失败率过高 ({event_failed_cnt}/{len(target_codes)})，限购/自购否决无法可靠执行，已中止以避免静默失效。"
             )
         unverified_codes = failed_codes & set(cand_codes)
+        # Fail-closed: only funds whose announcements were fetched and succeeded are eligible to pass selection
+        verified_codes = set(cand_codes) - unverified_codes
 
     # Optional LLM semantic second-review on complex/risk announcements (never blocks pipeline on failure)
     ev_ref_date = event_as_of_date or latest_date
@@ -385,6 +408,8 @@ def run_daily_engine(
         unverified_codes=unverified_codes,
         fund_risk_map=fund_risk_map,
         mini_fund_map=mini_fund_map,
+        audit_scan_limit=audit_scan_limit,
+        verified_codes=verified_codes,
     )
 
     # Guarantee Top-3 audit backfill: if any chosen Top-3 fund still lacks an audit, audit it now
@@ -424,6 +449,8 @@ def run_daily_engine(
                     unverified_codes=unverified_codes,
                     fund_risk_map=fund_risk_map,
                     mini_fund_map=mini_fund_map,
+                    audit_scan_limit=audit_scan_limit,
+                    verified_codes=verified_codes,
                 )
             else:
                 break
@@ -585,21 +612,42 @@ def run_daily_engine(
             tr_d = dict(tr)
             fc = tr_d["fund_code"]
             first_dt = pd.to_datetime(tr_d["first_rec_date"]).date()
-            has_latest_nav = fc in f_nav.columns
+            # Strictly verify a REAL (non-ffilled) NAV exists on latest_date in f_nav_raw
+            has_latest_nav = (
+                fc in f_nav_raw.columns
+                and latest_date in f_nav_raw.index
+                and pd.notna(f_nav_raw.loc[latest_date, fc])
+            )
             if has_latest_nav:
-                cur_nav = float(f_nav[fc].iloc[-1])
+                raw_series = f_nav_raw[fc].dropna()
+                cur_nav = float(f_nav_raw.loc[latest_date, fc])
                 first_nav = tr_d.get("first_rec_nav") or cur_nav
                 # Signal at close T is only actionable at T+1: rebase the entry NAV to the first NAV after first_rec_date.
                 entry_dt_str = tr_d.get("entry_nav_date")
                 if not entry_dt_str:
-                    later = [d for d in f_nav.index if d > first_dt]
+                    later = [d for d in raw_series.index if d > first_dt and d <= latest_date]
                     if later:
-                        e_nav = float(f_nav.loc[later[0], fc])
+                        e_nav = float(raw_series.loc[later[0]])
                         if np.isfinite(e_nav) and e_nav > 0:
                             first_nav, entry_dt_str = e_nav, str(later[0])
                             scon.execute(
                                 "UPDATE tracked_funds SET first_rec_nav = ?, entry_nav_date = ? WHERE fund_code = ?",
                                 (first_nav, entry_dt_str, fc),
+                            )
+                else:
+                    # Keep first_rec_nav synchronized if DuckDB adj_nav was retroactively realigned (e.g. split/dividend)
+                    e_dt = pd.to_datetime(entry_dt_str).date()
+                    if e_dt in raw_series.index:
+                        db_entry_nav = float(raw_series.loc[e_dt])
+                        if (
+                            np.isfinite(db_entry_nav)
+                            and db_entry_nav > 0
+                            and (not first_nav or abs(db_entry_nav / float(first_nav) - 1.0) > 1e-4)
+                        ):
+                            first_nav = db_entry_nav
+                            scon.execute(
+                                "UPDATE tracked_funds SET first_rec_nav = ? WHERE fund_code = ?",
+                                (first_nav, fc),
                             )
                 cum_ret = (cur_nav / first_nav - 1.0) if (cur_nav and first_nav and first_nav > 0) else 0.0
 

@@ -784,6 +784,8 @@ def sync_indices_to_duckdb(
         raise DataIntegrityError(f"沪深300基准拉取失败 ({BENCHMARK_CODE}): {exc}") from exc
 
     bm_norm = _normalize_index_df(bm_raw, BENCHMARK_CODE, "沪深300", "BENCHMARK", min_date)
+    if bm_norm.empty:
+        raise DataIntegrityError(f"沪深300基准过滤后无有效记录 ({BENCHMARK_CODE}, min_date={min_date})。")
     latest_bm_date = bm_norm["trade_date"].max()
     frames.append(bm_norm)
 
@@ -858,6 +860,7 @@ def sync_indices_to_duckdb(
     placeholders = ",".join(["?"] * len(fetched_codes))
     con = get_duckdb_connection(duckdb_path, read_only=False)
     try:
+        con.execute("BEGIN TRANSACTION")
         con.execute(
             f"DELETE FROM index_daily WHERE trade_date >= ? AND index_code IN ({placeholders})",
             [min_date, *fetched_codes],
@@ -871,6 +874,13 @@ def sync_indices_to_duckdb(
             FROM tmp_idx
             """
         )
+        con.execute("COMMIT")
+    except Exception:
+        try:
+            con.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
     finally:
         con.close()
 
@@ -999,6 +1009,28 @@ def _load_existing_nav_stats(duckdb_path: Path | str) -> dict[str, tuple[date, i
     return stats
 
 
+def _load_existing_aum_codes(sqlite_path: Path | str) -> set[str]:
+    """Return fund_codes that already have a valid positive latest_aum_cny stored in SQLite fund_meta."""
+    scon = get_sqlite_connection(sqlite_path)
+    try:
+        rows = scon.execute(
+            "SELECT fund_code FROM fund_meta WHERE latest_aum_cny IS NOT NULL AND latest_aum_cny > 0"
+        ).fetchall()
+    finally:
+        scon.close()
+    return {str(r["fund_code"]) for r in rows}
+
+
+def _load_active_tracked_codes(sqlite_path: Path | str) -> list[str]:
+    """Return ACTIVE tracked_funds codes so suspended-purchase tracked funds keep receiving daily NAV updates."""
+    scon = get_sqlite_connection(sqlite_path)
+    try:
+        rows = scon.execute("SELECT fund_code FROM tracked_funds WHERE status = 'ACTIVE'").fetchall()
+    finally:
+        scon.close()
+    return [str(r["fund_code"]) for r in rows]
+
+
 def _check_index_alignment(
     duckdb_path: Path | str,
     expected_date: date,
@@ -1065,18 +1097,33 @@ def sync_real_market_data(
     cand_df = select_candidate_funds(limit=limit, sleep_fn=sleep_fn)
     _check_cancelled(cancel_check)
     codes = cand_df["fund_code"].tolist()
-    print(f"      -> Selected {len(codes)} clean active equity primary-share funds.")
+    cand_code_set = set(codes)
+    # Also include ACTIVE tracked funds (e.g. a previously recommended fund that switched to 暂停申购)
+    # so their NAVs & returns keep updating instead of going stale.
+    tracked_extra = [c for c in _load_active_tracked_codes(sqlite_path) if c not in cand_code_set]
+    fetch_universe = codes + tracked_extra
+    print(
+        f"      -> Selected {len(codes)} clean active equity primary-share funds"
+        + (f" (+ {len(tracked_extra)} active tracked funds)." if tracked_extra else ".")
+    )
 
     # Determine full vs incremental fetch plan
     existing_stats = _load_existing_nav_stats(duckdb_path) if incremental else {}
+    existing_aum_codes = _load_existing_aum_codes(sqlite_path) if incremental else set()
     target_date = min(latest_bm_date, expected_latest)
     to_fetch: list[tuple[str, date, bool]] = []
     skipped_up_to_date = 0
-    for c in codes:
+    aum_backfill_count = 0
+    for c in fetch_universe:
         if c in existing_stats:
             max_dt, cnt, _ = existing_stats[c]
             if cnt >= 242 and max_dt >= target_date:
-                skipped_up_to_date += 1
+                if c in existing_aum_codes or c not in cand_code_set:
+                    skipped_up_to_date += 1
+                    continue
+                # NAV is fresh but latest_aum_cny has not been populated yet -> backfill AUM via pingzhongdata
+                aum_backfill_count += 1
+                to_fetch.append((c, min_date, True))
                 continue
             if cnt >= 242:
                 # pingzhongdata returns the full JS anyway; parsing from min_date lets us self-heal anchor drift
@@ -1086,7 +1133,7 @@ def sync_real_market_data(
 
     print(
         f"[3/4] Fetching real NAVs via pingzhongdata ({max_workers} threads): "
-        f"fetch={len(to_fetch)}, already_fresh={skipped_up_to_date}..."
+        f"fetch={len(to_fetch)} (aum_backfill={aum_backfill_count}), already_fresh={skipped_up_to_date}..."
     )
     buffer: list[pd.DataFrame] = []
     realign_buf: set[str] = set()
@@ -1117,13 +1164,18 @@ def sync_real_market_data(
                 realign_buf.add(c)
                 realigned_count += 1
                 df_write = df
-            qualified_codes.add(c)
+            if c in cand_code_set:
+                qualified_codes.add(c)
             if df_write.empty:
                 return
             buffer.append(df_write)
         elif len(df) >= 242:
             buffer.append(df)
-            qualified_codes.add(c)
+            if c in cand_code_set:
+                qualified_codes.add(c)
+        elif c not in cand_code_set:
+            # Active tracked fund with shorter lookback history still gets its NAV rows persisted
+            buffer.append(df)
 
         if len(buffer) >= chunk_size:
             total_nav_written += _flush_nav_batch(duckdb_path, buffer, realign_codes=realign_buf)
@@ -1264,6 +1316,7 @@ def sync_real_market_data(
         "fund_count": len(qualified_codes),
         "nav_rows_written": total_nav_written,
         "skipped_fresh": skipped_up_to_date,
+        "aum_backfill_count": aum_backfill_count,
         "attempted_count": attempted_count,
         "failed_count": len(failed_codes),
         "failed_codes": failed_codes,

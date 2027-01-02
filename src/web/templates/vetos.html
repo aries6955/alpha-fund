@@ -73,7 +73,11 @@
         <div style="flex:1; min-width:240px;">
           <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:4px;">
             <h1 class="font-display" style="margin:0; font-size:20px; font-weight:600;">避雷记录</h1>
-            <span class="badge badge-red">已避雷 {{ items | length }} 只</span>
+            {% if reason != 'ALL' or q %}
+              <span class="badge badge-red">命中 {{ items | length }} 只 / 共 {{ total_veto_count }} 只</span>
+            {% else %}
+              <span class="badge badge-red">已避雷 {{ total_veto_count }} 只</span>
+            {% endif %}
             <span class="mono muted">{{ trade_date or '-' }}</span>
           </div>
           <p class="subtle" style="margin:0; font-size:13.5px;">
@@ -98,7 +102,7 @@
       <div style="margin-bottom:14px;">
         <div class="seg-group">
           {% for r_code, r_label in [('ALL', '全部'), ('SKIP_TOP5_PCT', '涨太猛'), ('CAP_LIMIT', '限购'), ('SELF_BUY', '自购'), ('GUOXIN_CROWD', '太拥挤'), ('MINI_FUND_AUM', '规模过小'), ('LLM_REPORT_VETO', '季报风险'), ('EVENT_LLM_RISK', '公告风险'), ('EVENT_UNVERIFIED', '公告未核验')] %}
-            <a class="seg-item {% if reason == r_code %}active{% endif %}" href="/vetos?reason={{ r_code }}&trade_date={{ trade_date or '' }}&q={{ q }}">{{ r_label }}</a>
+            <a class="seg-item {% if reason == r_code %}active{% endif %}" href="/vetos?reason={{ r_code }}&trade_date={{ (trade_date or '') | urlencode }}&q={{ q | urlencode }}">{{ r_label }}</a>
           {% endfor %}
         </div>
       </div>
@@ -126,7 +130,7 @@
                   </td>
                   <td style="white-space:nowrap;">
                     <span class="tip" tabindex="0" data-tip="{{ v_meta[1] }}">
-                      <span class="badge badge-sm {% if it.veto_reason in ['CAP_LIMIT', 'SELF_BUY', 'LLM_REPORT_VETO'] %}badge-red{% else %}badge-amber{% endif %}">{{ v_meta[0] }}</span>
+                      <span class="badge badge-sm {% if it.veto_reason in ['CAP_LIMIT', 'SELF_BUY', 'GUOXIN_CROWD', 'LLM_REPORT_VETO', 'EVENT_LLM_RISK'] %}badge-red{% else %}badge-amber{% endif %}">{{ v_meta[0] }}</span>
                     </span>
                   </td>
                   <td class="subtle" style="font-size:13px;">{{ it.detail }}</td>

@@ -181,16 +181,20 @@ def save_llm_report_audit(audit: QuarterlyReportAuditSchema, db_path: Path | str
 
 
 def load_latest_llm_audits(db_path: Path | str = SQLITE_PATH) -> tuple[dict[str, str], dict[str, dict]]:
-    """Return (llm_veto_map, latest_audit_by_fund) from SQLite."""
+    """Return (llm_veto_map, latest_audit_by_fund) from SQLite, ordered by newest report_period first."""
     con = get_sqlite_connection(db_path)
     try:
         rows = con.execute(
             """
-            SELECT a.* FROM llm_report_audits a
-            INNER JOIN (
-                SELECT fund_code, MAX(audited_at) AS max_at
-                FROM llm_report_audits GROUP BY fund_code
-            ) latest ON a.fund_code = latest.fund_code AND a.audited_at = latest.max_at
+            SELECT * FROM (
+                SELECT a.*,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY a.fund_code
+                           ORDER BY a.report_period DESC, a.audited_at DESC
+                       ) AS rn
+                FROM llm_report_audits a
+            ) ranked
+            WHERE rn = 1
             """
         ).fetchall()
     finally:
@@ -200,6 +204,7 @@ def load_latest_llm_audits(db_path: Path | str = SQLITE_PATH) -> tuple[dict[str,
     audit_map: dict[str, dict] = {}
     for r in rows:
         d = dict(r)
+        d.pop("rn", None)
         try:
             d["evidence_quotes"] = json.loads(d.get("evidence_quotes_json") or "[]")
         except Exception:
@@ -346,11 +351,6 @@ def sync_quarterly_report_audits(
     existing_keys = _load_existing_audit_keys(sqlite_path)
     list_fn = report_list_fetcher or fetch_jjgg_periodic_reports
     text_fn = document_text_fetcher or fetch_document_text
-    audit_fn = (
-        llm_auditor
-        if llm_auditor is not None
-        else (lambda fc, period, excerpt: audit_report_text_with_llm(fc, period, excerpt, sqlite_path=sqlite_path))
-    )
 
     attempted = 0
     audited = 0
@@ -405,7 +405,7 @@ def sync_quarterly_report_audits(
             attempted_codes.append(fc)
             diag: dict[str, str] = {}
             if llm_auditor is not None:
-                result = audit_fn(fc, period, excerpt)
+                result = llm_auditor(fc, period, excerpt)
             else:
                 result = audit_report_text_with_llm(fc, period, excerpt, sqlite_path=sqlite_path, diag_out=diag)
             if result is None:
