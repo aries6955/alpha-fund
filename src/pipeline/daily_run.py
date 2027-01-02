@@ -260,7 +260,22 @@ def run_daily_engine(
     unverified_codes: set[str] = set()
     event_failed_cnt = 0
     skip_n = max(1, int(0.05 * len(comp3_df))) if len(comp3_df) >= 10 else 0
-    cand_codes = comp3_df.index[: max(60, skip_n + 80)].astype(str).tolist() if not comp3_df.empty else []
+    if not comp3_df.empty:
+        base_cands = comp3_df.index[: max(60, skip_n + 160)].astype(str).tolist()
+        # Also include top stabilized resilient candidates in the 5%-20% zone so deep bear-market winners get full JJGG checks
+        zone_end = max(len(base_cands), int(0.20 * len(comp3_df)))
+        extra_stab: list[str] = []
+        if zone_end > len(base_cands):
+            tail_zone = comp3_df.iloc[len(base_cands) : zone_end]
+            for fc_t, row_t in tail_zone.iterrows():
+                is_st = bool(row_t["above_ma120"]) if "above_ma120" in tail_zone.columns else True
+                if is_st and float(row_t["z_inv_dda"]) >= 0.0:
+                    extra_stab.append(str(fc_t))
+                    if len(extra_stab) >= 40:
+                        break
+        cand_codes = list(dict.fromkeys(base_cands + extra_stab))
+    else:
+        cand_codes = []
     scon = get_sqlite_connection(sqlite_path)
     try:
         active_codes = [
@@ -312,9 +327,12 @@ def run_daily_engine(
     # strictly on surviving Top candidates + ACTIVE tracked funds (never wasted on already-vetoed funds).
     report_audit_stats: dict[str, Any] = {"skipped": True}
     audited_in_run: set[str] = set()
+    all_audit_failure_reasons: dict[str, str] = {}
     if report_auditor is not None and not comp3_df.empty:
-        clean_primary: list[str] = []
+        clean_diverse: list[str] = []
+        clean_same_sec: list[str] = []
         clean_fallback: list[str] = []
+        seen_audit_secs: set[str] = set()
         for fc in cand_codes[skip_n:]:
             if fc in cap_map or fc in self_map or fc in unverified_codes or fc in fund_risk_map or fc in mini_fund_map:
                 continue
@@ -324,18 +342,30 @@ def run_daily_engine(
             is_stab = bool(comp3_df.loc[fc, "above_ma120"]) if ("above_ma120" in comp3_df.columns and fc in comp3_df.index) else True
             is_resil = float(comp3_df.loc[fc, "z_inv_dda"]) >= 0.0 if fc in comp3_df.index else True
             if is_stab and is_resil:
-                clean_primary.append(fc)
+                if psec != "UNKNOWN" and psec not in seen_audit_secs:
+                    clean_diverse.append(fc)
+                    seen_audit_secs.add(psec)
+                else:
+                    clean_same_sec.append(fc)
             else:
                 clean_fallback.append(fc)
-            if len(clean_primary) >= 15:
+            if len(clean_diverse) >= 10 and (len(clean_diverse) + len(clean_same_sec)) >= 15:
                 break
-        clean_candidates = (clean_primary + clean_fallback)[:15]
+        clean_candidates = (clean_diverse + clean_same_sec + clean_fallback)[:15]
         priority_report_codes = list(dict.fromkeys(clean_candidates + active_codes))
-        audited_in_run.update(priority_report_codes)
         if cancel_check is not None:
             cancel_check()
         try:
-            report_audit_stats = report_auditor(priority_report_codes, ev_ref_date)
+            report_audit_stats = report_auditor(priority_report_codes, ev_ref_date) or {}
+            if isinstance(report_audit_stats, dict):
+                all_audit_failure_reasons.update(report_audit_stats.get("failure_reasons") or {})
+                # Only mark codes actually attempted/processed so codes skipped by max_new_audits can still be backfilled
+                if any(k in report_audit_stats for k in ("attempted_codes", "no_report_codes", "failed_codes")):
+                    audited_in_run.update(report_audit_stats.get("attempted_codes") or [])
+                    audited_in_run.update(report_audit_stats.get("no_report_codes") or [])
+                    audited_in_run.update(report_audit_stats.get("failed_codes") or [])
+                else:
+                    audited_in_run.update(priority_report_codes)
         except PipelineCancelled:
             raise
         except Exception as exc:
@@ -357,10 +387,10 @@ def run_daily_engine(
         mini_fund_map=mini_fund_map,
     )
 
-    # Guarantee Top-3 audit backfill: if any chosen Top-3 fund wasn't in the first audit batch, audit it now
-    # and re-select if it triggers a newly discovered LLM quarterly report veto.
+    # Guarantee Top-3 audit backfill: if any chosen Top-3 fund still lacks an audit, audit it now
+    # (and re-select if it triggers a newly discovered LLM quarterly report veto).
     if report_auditor is not None and recs:
-        for _ in range(2):
+        for _ in range(3):
             missing_rec_codes = [
                 r["fund_code"]
                 for r in recs
@@ -372,10 +402,14 @@ def run_daily_engine(
             if cancel_check is not None:
                 cancel_check()
             try:
-                report_auditor(missing_rec_codes, ev_ref_date)
+                bf_stats = report_auditor(missing_rec_codes, ev_ref_date) or {}
+                if isinstance(bf_stats, dict):
+                    all_audit_failure_reasons.update(bf_stats.get("failure_reasons") or {})
             except PipelineCancelled:
                 raise
-            except Exception:
+            except Exception as exc:
+                for mc in missing_rec_codes:
+                    all_audit_failure_reasons[mc] = f"backfill_exception:{exc}"
                 break
             llm_veto_map, llm_audit_map = load_latest_llm_audits(sqlite_path)
             if any(c in llm_veto_map for c in missing_rec_codes):
@@ -393,6 +427,8 @@ def run_daily_engine(
                 )
             else:
                 break
+        if isinstance(report_audit_stats, dict) and all_audit_failure_reasons:
+            report_audit_stats["failure_reasons"] = all_audit_failure_reasons
 
     # Persist to SQLite: thermometer, recommendations, vetos, tracked_funds, turning_point_alerts
     scon = get_sqlite_connection(sqlite_path)
@@ -458,6 +494,7 @@ def run_daily_engine(
             consec = prev_consec.get(fc, 0) + 1
             rec["consecutive_days"] = consec
             llm_sum = llm_audit_map.get(fc, {}).get("summary_zh")
+            rec["llm_summary"] = llm_sum
             scon.execute(
                 """
                 INSERT INTO daily_recommendations (

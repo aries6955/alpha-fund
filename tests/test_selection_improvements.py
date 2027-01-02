@@ -306,3 +306,63 @@ def test_web_pages_include_mobile_responsive_adaptation(tmp_path, monkeypatch):
     assert "evo-create-form" in sys_html
 
 
+def test_report_auditor_coerces_llm_quirks_and_handles_ellipsis_quotes(monkeypatch):
+    excerpt = "管理人报告：本报告期内，本基金保持高权益仓位，重点聚焦医药创新与先进制造龙头，组合运作平稳，未发生重大风格漂移。" * 2
+    quirky_resp = {
+        "fund_code": "009360",
+        "report_period": "2026Q3",
+        "pos_tone_score": "78%",  # percentage string -> 0.78
+        "profitable_investor_ratio": 64.5,  # 0-100 scale -> 0.645
+        "stock_turnover_pct": "未知",  # non-numeric -> None
+        "style_drift_risk": "低",  # Chinese -> LOW
+        "manager_change_risk": "否",  # Chinese -> False
+        "veto_recommended": "false",
+        "summary_zh": "基金保持高权益仓位与医药制造主线，未见风格漂移。" * 10,  # >300 chars -> safely truncated
+        "evidence_quotes": "本基金保持高权益仓位……未发生重大风格漂移",  # string + middle ellipsis
+    }
+    monkeypatch.setattr(ra, "chat_completion_json", lambda *a, **k: dict(quirky_resp))
+    diag: dict[str, str] = {}
+    audit = ra.audit_report_text_with_llm(
+        "009360", "2026Q3", excerpt, api_key="sk-test", base_url="https://api.example/v1", diag_out=diag
+    )
+    assert audit is not None
+    assert diag["reason"] == "ok"
+    assert abs(audit.pos_tone_score - 0.78) < 1e-6
+    assert abs((audit.profitable_investor_ratio or 0.0) - 0.645) < 1e-6
+    assert audit.stock_turnover_pct is None
+    assert audit.style_drift_risk == "LOW"
+    assert audit.manager_change_risk is False
+    assert len(audit.summary_zh) <= 300
+
+
+def test_daily_run_backfills_top3_when_pass1_hits_max_new_audits_cap(tmp_path):
+    duck_p, sql_p, _dates = _seed_synthetic_test_dbs(tmp_path)
+    calls: list[list[str]] = []
+
+    def capped_report_auditor(codes: list[str], as_of: date):
+        calls.append(list(codes))
+        # Simulate Pass 1 hitting max_new_audits=1 so remaining codes are NOT attempted in Pass 1
+        to_process = codes[:1] if len(calls) == 1 else codes
+        for fc in to_process:
+            ra.save_llm_report_audit(
+                ra.QuarterlyReportAuditSchema(
+                    fund_code=fc,
+                    report_period="2026Q3",
+                    pos_tone_score=0.72,
+                    style_drift_risk="LOW",
+                    summary_zh=f"{fc} 季报运作稳健。",
+                    evidence_quotes=["本报告期保持稳健仓位与原有投资框架。"],
+                ),
+                db_path=sql_p,
+            )
+        return {"skipped": False, "audited": len(to_process), "attempted_codes": list(to_process), "no_report_codes": [], "failed_codes": []}
+
+    res = run_daily_engine(duckdb_path=duck_p, sqlite_path=sql_p, report_auditor=capped_report_auditor, top_k=3)
+    assert len(calls) >= 2  # Pass 1 hit cap -> backfill pass ran for remaining Top-3
+    client = TestClient(create_app(sqlite_path=sql_p, duckdb_path=duck_p))
+    dash = client.get("/api/v1/dashboard").json()
+    assert len(dash["recommendations"]) == 3
+    assert all(r["llm_summary"] for r in dash["recommendations"])
+
+
+

@@ -1582,6 +1582,23 @@ def run_sync_and_daily(
             detail="公告接口单只抓取失败，已按保守风控规则标为“未核验”并排除出今日推荐。",
             trade_date=res["trade_date"],
         )
+    if llm_ready:
+        ra_stats = res.get("report_audit_stats") or {}
+        reasons = ra_stats.get("failure_reasons") or {}
+        missing_top3 = [
+            f"{r['fund_code']}({reasons.get(r['fund_code'], '未返回摘要')})"
+            for r in (res.get("recommendations") or [])
+            if not r.get("llm_summary")
+        ]
+        if missing_top3:
+            record_system_log(
+                sqlite_path,
+                level="WARN",
+                category="LLM",
+                title=f"部分推荐基金季报 AI 摘要未生成（{len(missing_top3)} 只）",
+                detail="；".join(missing_top3),
+                trade_date=res["trade_date"],
+            )
 
     print(
         f"[DONE] trade_date={res['trade_date']} | eligible={res['eligible_count']} | "

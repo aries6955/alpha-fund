@@ -359,7 +359,7 @@ def fetch_document_text(
     2) Eastmoney PDF (pdf.dfcfw.com/pdf/H2_<ID>_1.pdf) via pypdf
     3) cninfo PDF fallback (for periodic reports)
     """
-    text = fetch_eastmoney_notice_text(art_id, max_pages=3 if is_periodic_report else 2, timeout=timeout)
+    text = fetch_eastmoney_notice_text(art_id, max_pages=5 if is_periodic_report else 2, timeout=timeout)
     if len(text) < 120:
         pdf_txt = fetch_dfcfw_pdf_text(art_id, pdf_url=pdf_url, timeout=timeout)
         if len(pdf_txt) > len(text):

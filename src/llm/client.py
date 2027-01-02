@@ -340,6 +340,12 @@ def chat_completion(
 
     try:
         resp = _post_chat_completions(endpoint, conf.api_key, body, conf.timeout_sec)
+        # Retry once briefly on transient 429 / 5xx rate limits or gateway blips
+        if resp.status_code in (429, 502, 503, 504):
+            import time as _time
+
+            _time.sleep(1.5)
+            resp = _post_chat_completions(endpoint, conf.api_key, body, conf.timeout_sec)
         # Some OpenAI-compatible endpoints / reasoning models reject response_format or temperature with 400/422.
         if resp.status_code in (400, 422) and ("response_format" in body or "temperature" in body):
             fallback_body = {k: v for k, v in body.items() if k not in {"response_format", "temperature"}}

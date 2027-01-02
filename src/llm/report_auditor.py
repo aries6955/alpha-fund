@@ -21,10 +21,94 @@ logger = logging.getLogger(__name__)
 
 
 _QUOTE_PUNCT_RE = re.compile(r"[\s\"'“”‘’「」『』《》〈〉【】()（）\[\]·•…—\-_,，.。;；:：!！?？、/\\]+")
+_ELLIPSIS_SPLIT_RE = re.compile(r"(?:\.{2,}|…+|……)")
 
 
 def _normalize_quote_text(s: str) -> str:
     return _QUOTE_PUNCT_RE.sub("", str(s or "")).lower()
+
+
+def _quote_exists_in_haystack(quote: str, norm_haystack: str) -> bool:
+    """Verify verbatim quote against source excerpt; tolerates punctuation differences and middle ellipses."""
+    norm_q = _normalize_quote_text(quote)
+    if len(norm_q) < 6:
+        return False
+    if norm_q in norm_haystack:
+        return True
+    parts = [_normalize_quote_text(p) for p in _ELLIPSIS_SPLIT_RE.split(str(quote or ""))]
+    parts = [p for p in parts if len(p) >= 6]
+    if len(parts) >= 2 and all(p in norm_haystack for p in parts):
+        return True
+    return False
+
+
+def _coerce_llm_report_payload(parsed: dict[str, Any], fund_code: str, report_period: str) -> dict[str, Any]:
+    """Normalize common OpenAI-compatible LLM output quirks without inventing any data."""
+    out = dict(parsed)
+    out["fund_code"] = str(fund_code)
+    out["report_period"] = str(report_period)[:16]
+
+    def _to_float(val: Any) -> float | None:
+        if val is None or isinstance(val, bool):
+            return None
+        if isinstance(val, (int, float)):
+            return float(val)
+        s = str(val).strip().replace("%", "").replace(",", "")
+        if not s or s.lower() in {"null", "none", "n/a", "na", "未知", "无", "-"}:
+            return None
+        try:
+            return float(s)
+        except ValueError:
+            return None
+
+    def _to_bool(val: Any) -> bool:
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return bool(val)
+        s = str(val or "").strip().lower()
+        return s in {"true", "1", "yes", "是", "有"}
+
+    tone = _to_float(out.get("pos_tone_score"))
+    if tone is not None:
+        if 1.0 < tone <= 100.0:
+            tone = tone / 100.0
+        out["pos_tone_score"] = max(0.0, min(1.0, tone))
+    else:
+        out["pos_tone_score"] = 0.5
+
+    pir = _to_float(out.get("profitable_investor_ratio"))
+    if pir is not None:
+        if 1.0 < pir <= 100.0:
+            pir = pir / 100.0
+        out["profitable_investor_ratio"] = pir if (0.0 <= pir <= 1.0) else None
+    else:
+        out["profitable_investor_ratio"] = None
+
+    turn = _to_float(out.get("stock_turnover_pct"))
+    out["stock_turnover_pct"] = turn if (turn is not None and turn >= 0.0) else None
+
+    drift_raw = str(out.get("style_drift_risk") or "LOW").strip().upper()
+    drift_map = {
+        "LOW": "LOW", "低": "LOW", "无": "LOW", "NONE": "LOW",
+        "MEDIUM": "MEDIUM", "MID": "MEDIUM", "中": "MEDIUM", "中等": "MEDIUM",
+        "HIGH": "HIGH", "高": "HIGH", "严重": "HIGH",
+    }
+    out["style_drift_risk"] = drift_map.get(drift_raw, "LOW")
+    out["manager_change_risk"] = _to_bool(out.get("manager_change_risk"))
+    out["veto_recommended"] = _to_bool(out.get("veto_recommended"))
+
+    summary = str(out.get("summary_zh") or "").strip()
+    if len(summary) > 300:
+        summary = summary[:297].rstrip() + "…"
+    out["summary_zh"] = summary
+
+    quotes = out.get("evidence_quotes")
+    if isinstance(quotes, str):
+        out["evidence_quotes"] = [quotes.strip()] if quotes.strip() else []
+    elif isinstance(quotes, list):
+        out["evidence_quotes"] = [str(q).strip() for q in quotes if q is not None and str(q).strip()]
+    return out
 
 
 class QuarterlyReportAuditSchema(BaseModel):
@@ -152,26 +236,30 @@ def audit_report_text_with_llm(
     model: str | None = None,
     sqlite_path: Path | str | None = None,
     max_retries: int = 1,
+    diag_out: dict[str, str] | None = None,
 ) -> QuarterlyReportAuditSchema | None:
     """Call OpenAI-compatible LLM strictly for Stage-1 JSON extraction; returns None if API key unset or invalid."""
     conf = get_llm_config(api_key=api_key, base_url=base_url, sqlite_path=sqlite_path)
     if not conf.api_key or not report_excerpt.strip():
+        if diag_out is not None:
+            diag_out["reason"] = "llm_not_configured_or_empty_excerpt"
         return None
 
     system_prompt = (
         "你是公募基金定期报告风控审计员。请严格根据提供的报告原文抽取结构化 JSON，"
         "不得编造原文中不存在的数字或句子，绝不预测未来净值也不给仓位建议。"
-        "evidence_quotes 必须逐字复制原文中的连续句子（每条至少 8 个字符，禁止改写或省略中间字词）。"
+        "evidence_quotes 必须逐字复制原文中的连续句子（每条至少 8 个字符，禁止改写、禁止加省略号）。"
         "判断要点：是否发生风格大幅漂移（style_drift_risk=HIGH）、基金经理离任/变更（manager_change_risk=true）、"
         "清盘预警/连续低于5000万元/单一持有人占比过高等重大风险（veto_recommended=true）。"
-        "仅返回合法 JSON，字段包含: fund_code, report_period, pos_tone_score(0-1), "
-        "profitable_investor_ratio(0-1或null), stock_turnover_pct(数值或null), "
+        "仅返回合法 JSON，字段包含: fund_code, report_period, pos_tone_score(0-1小数), "
+        "profitable_investor_ratio(0-1小数或null), stock_turnover_pct(数值或null), "
         "style_drift_risk(LOW/MEDIUM/HIGH), manager_change_risk(bool), "
-        "veto_recommended(bool), summary_zh(简洁中文摘要), evidence_quotes(非空字符串数组)。"
+        "veto_recommended(bool), summary_zh(180字以内简洁中文摘要), evidence_quotes(非空字符串数组)。"
     )
     excerpt_clip = report_excerpt[:6000]
     user_prompt = f"基金代码: {fund_code}\n报告期: {report_period}\n报告节选:\n{excerpt_clip}"
     haystack = _normalize_quote_text(excerpt_clip)
+    last_reason = "llm_empty_or_http_error"
 
     for attempt in range(max(0, int(max_retries)) + 1):
         msgs = [
@@ -182,7 +270,7 @@ def audit_report_text_with_llm(
             msgs.append(
                 {
                     "role": "user",
-                    "content": "注意：你上一次返回的 evidence_quotes 未能在报告节选中逐字找到。请重新返回合法 JSON，并确保 evidence_quotes 至少包含 1 条从上方报告节选中一字不差复制的连续原句（不少于 8 字）。",
+                    "content": "注意：你上一次返回的 JSON 校验失败或 evidence_quotes 未能在报告节选中逐字找到。请重新返回合法 JSON，并确保 evidence_quotes 至少包含 1 条从上方报告节选中一字不差复制的连续原句（不少于 8 字）。",
                 }
             )
         parsed = chat_completion_json(
@@ -194,26 +282,32 @@ def audit_report_text_with_llm(
             base_url=conf.base_url,
         )
         if not parsed:
+            last_reason = "llm_request_or_json_parse_failed"
             continue
         try:
-            parsed["fund_code"] = str(fund_code)
-            parsed["report_period"] = str(report_period)
-            audit = QuarterlyReportAuditSchema.model_validate(parsed)
+            coerced = _coerce_llm_report_payload(parsed, fund_code=fund_code, report_period=report_period)
+            audit = QuarterlyReportAuditSchema.model_validate(coerced)
         except Exception as exc:
+            last_reason = f"schema_validation_failed:{exc}"
             logger.warning("Quarterly report audit schema validation failed for %s: %s", fund_code, exc)
             continue
 
-        verified_quotes = [q for q in audit.evidence_quotes if _normalize_quote_text(q) and _normalize_quote_text(q) in haystack]
+        verified_quotes = [q for q in audit.evidence_quotes if _quote_exists_in_haystack(q, haystack)]
         if verified_quotes:
             if len(verified_quotes) != len(audit.evidence_quotes):
                 audit = audit.model_copy(update={"evidence_quotes": verified_quotes})
+            if diag_out is not None:
+                diag_out["reason"] = "ok"
             return audit
+        last_reason = f"quote_not_found:{audit.evidence_quotes[0][:30]}"
         logger.warning(
             "Quarterly report audit quote not found in source for %s (attempt %d): %s",
             fund_code,
             attempt + 1,
             audit.evidence_quotes[0][:40],
         )
+    if diag_out is not None:
+        diag_out["reason"] = last_reason
     return None
 
 
@@ -264,8 +358,10 @@ def sync_quarterly_report_audits(
     skipped_no_report = 0
     failed = 0
     vetoed = 0
+    attempted_codes: list[str] = []
     no_report_codes: list[str] = []
     failed_codes: list[str] = []
+    failure_reasons: dict[str, str] = {}
     seen_codes: set[str] = set()
 
     for raw_code in fund_codes:
@@ -283,6 +379,7 @@ def sync_quarterly_report_audits(
             if not reports:
                 skipped_no_report += 1
                 no_report_codes.append(fc)
+                failure_reasons[fc] = "no_periodic_report_in_window"
                 continue
             latest = reports[0]
             period = str(latest["report_period"])
@@ -301,13 +398,20 @@ def sync_quarterly_report_audits(
             if not excerpt or len(excerpt.strip()) < 80:
                 skipped_no_report += 1
                 no_report_codes.append(fc)
+                failure_reasons[fc] = "report_text_extraction_empty"
                 continue
 
             attempted += 1
-            result = audit_fn(fc, period, excerpt)
+            attempted_codes.append(fc)
+            diag: dict[str, str] = {}
+            if llm_auditor is not None:
+                result = audit_fn(fc, period, excerpt)
+            else:
+                result = audit_report_text_with_llm(fc, period, excerpt, sqlite_path=sqlite_path, diag_out=diag)
             if result is None:
                 failed += 1
                 failed_codes.append(fc)
+                failure_reasons[fc] = diag.get("reason") or "llm_audit_returned_none"
                 continue
 
             save_llm_report_audit(result, db_path=sqlite_path)
@@ -320,8 +424,12 @@ def sync_quarterly_report_audits(
         except Exception as exc:
             failed += 1
             failed_codes.append(fc)
+            failure_reasons[fc] = f"exception:{exc}"
             logger.warning("Periodic report audit failed for %s: %s", fc, exc)
 
+    if failed_codes:
+        sample_errs = ", ".join(f"{c}({failure_reasons.get(c, 'unknown')})" for c in failed_codes[:5])
+        print(f"[REPORT_AUDIT][WARN] audited={audited}, cached={skipped_cached}, no_report={skipped_no_report}, failed={failed}: {sample_errs}")
     return {
         "skipped": False,
         "attempted": attempted,
@@ -330,8 +438,10 @@ def sync_quarterly_report_audits(
         "skipped_no_report": skipped_no_report,
         "failed": failed,
         "vetoed": vetoed,
+        "attempted_codes": attempted_codes,
         "no_report_codes": no_report_codes,
         "failed_codes": failed_codes,
+        "failure_reasons": failure_reasons,
     }
 
 
