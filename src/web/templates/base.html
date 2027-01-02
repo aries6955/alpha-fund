@@ -699,18 +699,33 @@
       clearTimeout(window.__toastTimer);
       window.__toastTimer = setTimeout(() => { el.className = ""; }, 2600);
     }
-    function copyFundCode(code) {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(code).then(() => showToast(`已复制代码 ${code}`));
-      } else {
-        const inp = document.createElement("input");
-        inp.value = code;
-        document.body.appendChild(inp);
-        inp.select();
-        document.execCommand("copy");
-        document.body.removeChild(inp);
-        showToast(`已复制代码 ${code}`);
+    async function copyText(text) {
+      if (navigator.clipboard && window.isSecureContext) {
+        try {
+          await navigator.clipboard.writeText(text);
+          return true;
+        } catch (e) {}
       }
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-9999px";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      let ok = false;
+      try { ok = document.execCommand("copy"); } catch (e) {}
+      document.body.removeChild(ta);
+      return ok;
+    }
+    function copyFundCode(code) {
+      copyText(String(code)).then((ok) => showToast(
+        ok ? `已复制代码 ${code}` : "复制失败，请手动复制代码",
+        ok ? "ok" : "err"
+      ));
     }
     document.addEventListener("click", (e) => {
       const act = document.activeElement;
