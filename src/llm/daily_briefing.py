@@ -1,4 +1,4 @@
-"""Presentation-Only Daily Plain-Chinese Briefing Generator (strictly never alters rankings or outputs position sizes)."""
+
 from __future__ import annotations
 
 from collections import Counter
@@ -74,7 +74,7 @@ def _build_briefing_facts(
 
 
 def generate_rule_based_briefing(facts: dict[str, Any]) -> DailyBriefingSchema:
-    """Deterministic plain-Chinese briefing fallback when no OpenAI-compatible LLM key is configured."""
+    
     dt = facts["trade_date"]
     regime = facts["market_regime"]
     b60 = facts["breadth_60_pct"]
@@ -122,7 +122,7 @@ def generate_llm_briefing(
     model: str | None = None,
     sqlite_path: Path | str = SQLITE_PATH,
 ) -> tuple[DailyBriefingSchema | None, str]:
-    """Generate a concise plain-Chinese briefing via OpenAI-compatible LLM (strictly presentation-only)."""
+    
     conf = get_llm_config(api_key=api_key, base_url=base_url, sqlite_path=sqlite_path)
     if not conf.api_key:
         return None, "deterministic-rules"
@@ -221,7 +221,7 @@ def generate_and_save_daily_briefing(
     sqlite_path: Path | str = SQLITE_PATH,
     use_llm: bool = True,
 ) -> dict[str, Any]:
-    """Generate (LLM when configured & requested, deterministic fallback otherwise) and persist daily briefing."""
+    
     facts = _build_briefing_facts(
         trade_date=trade_date,
         thermometer=thermometer,

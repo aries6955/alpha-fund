@@ -1,9 +1,4 @@
-"""SQLite-backed single-flight job queue for manual sync / daily recommendation runs.
 
-The web process only *enqueues* a request (tiny, keeps web RSS < 150MB and never writes DuckDB).
-The scheduler loop polls the queue and executes the heavy job (`run_pending_job`).
-State is shared through the `app_settings` table (key `sync_job_state`).
-"""
 from __future__ import annotations
 
 from datetime import datetime
@@ -22,10 +17,10 @@ from src.db.sqlite_client import get_sqlite_connection, init_sqlite
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 STATE_KEY = "sync_job_state"
 MAX_LOG_LINES = 60
-STALE_SECONDS = 4 * 3600  # a queued/running job without heartbeat this long is considered dead
+STALE_SECONDS = 4 * 3600  
 
 _DEFAULT_STATE: dict[str, Any] = {
-    "status": "idle",  # idle | running (queued or executing) | success | error | cancelled
+    "status": "idle",  
     "queued": False,
     "stop_requested": False,
     "mode": None,
@@ -66,9 +61,9 @@ def _save(con, state: dict[str, Any]) -> None:
 
 
 def _mutate(sqlite_path: Path | str, fn) -> tuple[Any, dict[str, Any]]:
-    """Run `fn(state) -> (result, new_state | None)` inside one BEGIN IMMEDIATE transaction."""
+    
     con = get_sqlite_connection(sqlite_path)
-    con.isolation_level = None  # manual transaction control
+    con.isolation_level = None  
     try:
         con.execute("BEGIN IMMEDIATE")
         try:
@@ -104,7 +99,7 @@ def get_job_status(sqlite_path: Path | str) -> dict[str, Any]:
 
 
 class _StopToken:
-    """Thread-safe throttled SQLite poller used by the pipeline to detect a Control Center stop request."""
+    
 
     def __init__(self, sqlite_path: Path | str) -> None:
         self._path = sqlite_path
@@ -130,7 +125,7 @@ class _StopToken:
 
 
 def request_stop_job(sqlite_path: Path | str) -> tuple[bool, dict[str, Any]]:
-    """Cancel a queued job or request cooperative stop of the running pipeline job."""
+    
 
     def _fn(state: dict[str, Any]):
         if state["status"] != "running":
@@ -169,7 +164,7 @@ def request_stop_job(sqlite_path: Path | str) -> tuple[bool, dict[str, Any]]:
 
 
 def request_sync_job(sqlite_path: Path | str, mode: str = "full", force: bool = True) -> tuple[bool, dict[str, Any]]:
-    """Enqueue a sync request. Returns (accepted, state). Rejected while another job is queued/running."""
+    
 
     def _fn(state: dict[str, Any]):
         if state["status"] == "running" and not _is_stale(state):
@@ -194,7 +189,7 @@ def request_sync_job(sqlite_path: Path | str, mode: str = "full", force: bool = 
 
 
 class _LogCapture(io.TextIOBase):
-    """Thread-safe capture for a job thread's stdout/stderr lines into shared SQLite job state."""
+    
 
     def __init__(self, sqlite_path: Path | str) -> None:
         self._path = sqlite_path
@@ -249,11 +244,7 @@ class _LogCapture(io.TextIOBase):
 
 
 class _ThreadScopedStream:
-    """
-    Thread-safe stdout/stderr proxy: routes output from threads registered in `_sinks` to their
-    `_LogCapture` (while teeing to the real underlying stream), leaving all other threads
-    (such as Uvicorn HTTP workers) completely untouched.
-    """
+    
 
     def __init__(self, target: Any) -> None:
         self._target = target
@@ -297,7 +288,7 @@ def _install_thread_scoped_streams() -> tuple[_ThreadScopedStream, _ThreadScoped
 
 
 def run_pending_job(duckdb_path: Path | str, sqlite_path: Path | str) -> bool:
-    """Called by the scheduler loop. Claims and executes one queued job. Returns True if a job ran."""
+    
     init_sqlite(sqlite_path)
 
     def _claim(state: dict[str, Any]):

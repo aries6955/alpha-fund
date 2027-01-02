@@ -1,4 +1,4 @@
-"""A-share trading calendar helper with local JSON cache (powered by ak.calendar_trade_date_hist_sina)."""
+
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
@@ -74,11 +74,10 @@ def is_a_share_trading_day(
     cache_path: Path | str = DEFAULT_CALENDAR_CACHE,
     allow_network: bool = True,
 ) -> bool:
-    """Return True if `target_date` (defaults to today in Asia/Shanghai) is an A-share trading day."""
+    
     d = target_date or today_shanghai()
     trade_dates = load_trade_dates(cache_path=cache_path, allow_network=allow_network)
     if trade_dates:
-        # Guard if calendar cache doesn't cover future years yet
         max_dt = max(trade_dates)
         if d <= max_dt:
             return d in trade_dates
@@ -104,14 +103,7 @@ def expected_nav_trade_date(
     cache_path: Path | str = DEFAULT_CALENDAR_CACHE,
     allow_network: bool = True,
 ) -> date:
-    """
-    Return the latest A-share trading day whose post-close public fund NAV should be published.
-    Public fund NAVs typically settle between 20:00 and 22:00 Asia/Shanghai on trading days:
-    - Before `market_close_hour` (default 22:00 Asia/Shanghai), today's fund NAVs have not settled,
-      so the expected NAV date is the previous trading day (`cur.date() - 1 day` or earlier).
-    - At or after `market_close_hour`, today's settled NAVs should be available (on a trading day),
-      so the expected NAV date is `latest_trading_day_on_or_before(cur.date())`.
-    """
+    
     cur = now.astimezone(SHANGHAI_TZ) if now else now_shanghai()
     ref_date = cur.date() - timedelta(days=1) if cur.hour < market_close_hour else cur.date()
     return latest_trading_day_on_or_before(ref_date, cache_path=cache_path, allow_network=allow_network)

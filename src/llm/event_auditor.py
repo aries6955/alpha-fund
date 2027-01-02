@@ -1,4 +1,4 @@
-"""Layer 3: Cached OpenAI-Compatible Semantic Second-Review for Complex Fund Announcements."""
+
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
@@ -26,7 +26,7 @@ def _normalize_quote_text(s: str) -> str:
 
 
 class AnnouncementAuditSchema(BaseModel):
-    """Structured semantic verdict for a single fund announcement (strictly grounded in announcement text)."""
+    
 
     event_type: Literal["CAP_LIMIT", "SELF_BUY", "FUND_RISK", "NONE"]
     is_confirmed: bool = False
@@ -123,7 +123,7 @@ def audit_announcement_with_llm(
     model: str | None = None,
     sqlite_path: Path | str | None = None,
 ) -> AnnouncementAuditSchema | None:
-    """Use OpenAI-compatible fast model to classify an ambiguous or risk-sensitive fund announcement."""
+    
     conf = get_llm_config(api_key=api_key, base_url=base_url, sqlite_path=sqlite_path)
     if not conf.api_key or not title.strip():
         return None
@@ -180,13 +180,7 @@ def review_events_with_llm(
     llm_auditor: Callable[..., AnnouncementAuditSchema | None] | None = None,
     cancel_check: Callable[[], None] | None = None,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """
-    Perform cached semantic second-review on fetched JJGG announcements.
-    - When LLM is unconfigured, drops REVIEW_CANDIDATE rows and keeps deterministic rule events intact.
-    - Clears high-confidence false positives (e.g., cap relaxation misread as CAP_LIMIT).
-    - Promotes confirmed disguised CAP_LIMIT / SELF_BUY and severe FUND_RISK notices.
-    - Strictly point-in-time: audits `event_date < as_of_date` by default (`event_date <= as_of_date` when `inclusive=True` for live runs).
-    """
+    
     init_sqlite(sqlite_path)
     if events_df is None or events_df.empty:
         empty = pd.DataFrame(columns=["fund_code", "date", "event", "title"])
@@ -235,7 +229,6 @@ def review_events_with_llm(
         except ValueError:
             continue
 
-        # Never inspect future (or same-day in strict backtest mode) or expired announcements
         age = (as_of_date - ev_dt).days
         if (ev_dt > as_of_date if inclusive else ev_dt >= as_of_date) or age > lookback_days:
             continue
@@ -270,7 +263,6 @@ def review_events_with_llm(
                 failed += 1
                 logger.warning("Semantic announcement audit failed for %s (%s): %s", fc, ev_key, exc)
 
-        # Merge rule event + semantic verdict (fail-closed for rule-matched events)
         if audit_rec is None:
             if raw_ev in {"CAP_LIMIT", "SELF_BUY", "FUND_RISK"}:
                 out_key = (fc, ev_date_str, raw_ev)
@@ -299,7 +291,6 @@ def review_events_with_llm(
                     added_risk += 1
             continue
 
-        # Low-confidence ambiguous verdict: keep rule-matched CAP_LIMIT/SELF_BUY conservatively, drop unconfirmed candidates
         if raw_ev in {"CAP_LIMIT", "SELF_BUY"}:
             out_key = (fc, ev_date_str, raw_ev)
             if out_key not in seen_out:

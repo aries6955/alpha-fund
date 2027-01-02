@@ -13,7 +13,7 @@ def _empirical_pctile(x: np.ndarray) -> float:
 
 
 def rolling_percentile(series: pd.Series, window: int = 485, min_periods: int = 120) -> pd.Series:
-    """Compute strictly backward-looking empirical percentile rank of the latest value (NaN-safe)."""
+    
     return series.rolling(window=window, min_periods=min_periods).apply(_empirical_pctile, raw=True)
 
 
@@ -23,13 +23,7 @@ def evaluate_crowding_flags(
     turnover_pctile: float,
     vol_price_corr_pctile: float,
 ) -> tuple[float, bool]:
-    """Guoxin Securities (2022) 4-indicator crowding rule:
-    - BIAS_20d >= 0.95 -> 1
-    - Up-day turnover share 40d >= 0.95 -> 1
-    - Turnover rate >= 0.95 -> 1
-    - Volume-Price correlation 40d <= 0.05 -> 1
-    Overheated if mean(flags) >= 0.5 (at least 2 of 4 triggered).
-    """
+    
     flags = [
         1.0 if (np.isfinite(bias_pctile) and bias_pctile >= 0.95) else 0.0,
         1.0 if (np.isfinite(up_amt_pctile) and up_amt_pctile >= 0.95) else 0.0,
@@ -41,7 +35,7 @@ def evaluate_crowding_flags(
 
 
 def compute_sector_crowding(sector_df: pd.DataFrame, pctile_window: int = 485) -> pd.DataFrame:
-    """Compute Guoxin 4-indicator sector crowding series for a single sector DataFrame."""
+    
     df = sector_df.sort_values("trade_date").copy()
     close = df["close"].astype(float)
     amount = df["amount"].astype(float).fillna(0.0)

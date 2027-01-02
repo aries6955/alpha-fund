@@ -1,4 +1,4 @@
-"""Comprehensive v2.0 End-to-End Test Suite: Quant, Vetos, Alerts, LLM Schema, Slow Evolution, and FastAPI Web."""
+
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
@@ -23,7 +23,7 @@ from src.web.app import create_app
 
 
 def _seed_synthetic_test_dbs(tmp_path):
-    """Build isolated temporary DuckDB + SQLite databases strictly inside pytest tmp_path (zero prod mock)."""
+    
     duck_p = tmp_path / "test_market.duckdb"
     sql_p = tmp_path / "test_state.sqlite"
     init_duckdb(duck_p)
@@ -33,7 +33,6 @@ def _seed_synthetic_test_dbs(tmp_path):
     n_days = 270
     dates = pd.bdate_range("2025-01-02", periods=n_days).date
 
-    # 1. Seed all 17 equity sectors + CSI 300 benchmark
     idx_rows = []
     from src.config import BOND_PROXY_CODE, SECTOR_CODES
 
@@ -53,7 +52,6 @@ def _seed_synthetic_test_dbs(tmp_path):
     for i, d in enumerate(dates):
         idx_rows.append(("sh000300", "沪深300", "BENCHMARK", d, float(bm_px[i]), float(bm_r[i]), float(bm_v[i]), float(bm_px[i] * bm_v[i]), 1.0))
 
-    # 2. Seed 22 clean active funds (20 high-vol >= 12% + 2 pseudo-bond < 5%)
     nav_rows = []
     meta_rows = []
     for k in range(22):
@@ -62,7 +60,7 @@ def _seed_synthetic_test_dbs(tmp_path):
         name = f"测试伪债灵活{k}" if is_pseudo_bond else f"测试优选主动{k+1}"
         meta_rows.append((code, name, "混合型-偏股" if not is_pseudo_bond else "混合型-灵活", "2026-01-01T00:00:00Z"))
         if is_pseudo_bond:
-            r = rng.normal(0.0001, 0.002, size=n_days)  # ~3% ann vol -> must be filtered out
+            r = rng.normal(0.0001, 0.002, size=n_days)  
         else:
             base_sec = sec_rets[sectors[k % len(sectors)]]
             alpha_daily = (0.0005 if k < 5 else 0.0000)
@@ -99,8 +97,8 @@ def test_universe_filter_and_pseudo_bond_cleaner():
     rng = np.random.default_rng(7)
     ret = pd.DataFrame(
         {
-            "HIGH_EQ": rng.normal(0.0, 0.015, 250),  # ~23% ann vol
-            "PSEUDO_BOND": rng.normal(0.0, 0.003, 250),  # ~4.6% ann vol
+            "HIGH_EQ": rng.normal(0.0, 0.015, 250),  
+            "PSEUDO_BOND": rng.normal(0.0, 0.003, 250),  
         }
     )
     elig, vols = filter_high_equity_by_causal_vol(ret, min_ann_vol=0.12)
@@ -200,7 +198,6 @@ def test_full_pipeline_and_web_app_end_to_end(tmp_path, monkeypatch):
     duck_p, sql_p, dates = _seed_synthetic_test_dbs(tmp_path)
     last_dt = dates[-1]
 
-    # Inject a real CAP_LIMIT event on fund 000002 and an LLM hard veto on fund 000003
     events_df = pd.DataFrame(
         [
             {"fund_code": "000002", "date": str(last_dt - timedelta(days=5)), "event": "CAP_LIMIT", "title": "关于暂停大额申购的公告"},
@@ -219,16 +216,14 @@ def test_full_pipeline_and_web_app_end_to_end(tmp_path, monkeypatch):
         db_path=sql_p,
     )
 
-    # Run daily recommendation & tracking pipeline
     res = run_daily_engine(duckdb_path=duck_p, sqlite_path=sql_p, events_df=events_df, top_k=3)
-    assert res["eligible_count"] == 20  # 2 pseudo-bond funds stripped!
+    assert res["eligible_count"] == 20  
     assert len(res["recommendations"]) == 3
     rec_codes = [r["fund_code"] for r in res["recommendations"]]
-    assert "000002" not in rec_codes  # Vetoed by CAP_LIMIT
-    assert "000003" not in rec_codes  # Vetoed by LLM_REPORT_VETO
+    assert "000002" not in rec_codes  
+    assert "000003" not in rec_codes  
     assert res["veto_count"] >= 2
 
-    # Register a Layer 4 candidate evolution version (inactive initially)
     register_evolution_candidate(
         version_id="v2.1.0-icir",
         weights=(0.22, 0.46, 0.32),
@@ -239,22 +234,18 @@ def test_full_pipeline_and_web_app_end_to_end(tmp_path, monkeypatch):
         db_path=sql_p,
     )
 
-    # Test FastAPI Web App (all 4 HTML pages + all 10 REST API endpoints)
     app = create_app(sqlite_path=sql_p, duckdb_path=duck_p)
     client = TestClient(app)
 
-    # Public pages work without login
     for page_url in ["/", "/tracking", "/vetos", "/system"]:
         resp = client.get(page_url)
         assert resp.status_code == 200
         assert "基金推荐与预警" in resp.text
 
-    # Before password is set, /system prompts for first-time setup and mutating APIs are blocked (403)
     assert "首次设置管理密码" in client.get("/system").text
     assert client.post("/api/v1/evolution/activate/v2.1.0-icir").status_code == 403
     assert client.get("/api/v1/system/job-status").status_code == 403
 
-    # First-time password setup sets HttpOnly session cookie
     assert client.post("/api/v1/auth/setup", json={"password": "123"}).status_code == 422
     assert client.post("/api/v1/auth/setup", json={"password": "12345"}).status_code == 400
     assert client.post("/api/v1/auth/setup", json={"password": "strong-test-pass"}).status_code == 200
@@ -281,7 +272,6 @@ def test_full_pipeline_and_web_app_end_to_end(tmp_path, monkeypatch):
     assert detail["fund"]["fund_code"] == first_fc
     assert len(detail["nav_series"]) >= 1
 
-    # Archive & restore (authenticated)
     arch = client.post(f"/api/v1/tracking/{first_fc}/archive", json={"status": "ARCHIVED"}).json()
     assert arch["status"] == "ARCHIVED"
     assert len(client.get("/api/v1/tracking?status=ACTIVE").json()) == 2
@@ -292,14 +282,12 @@ def test_full_pipeline_and_web_app_end_to_end(tmp_path, monkeypatch):
     alerts = client.get("/api/v1/alerts").json()
     assert isinstance(alerts, list)
 
-    # Activate & rollback evolution version (authenticated)
     vers = client.get("/api/v1/evolution/versions").json()
     assert len(vers) == 2
     act = client.post("/api/v1/evolution/activate/v2.1.0-icir").json()
     assert act["is_active"] is True
     assert client.get("/api/v1/health").json()["active_evolution_version"] == "v2.1.0-icir"
 
-    # Control center & market sector chart endpoints
     assert client.get("/api/v1/system/job-status").json()["status"] in {"idle", "running", "success", "error"}
     integ = client.get("/api/v1/system/integration-status").json()
     assert "is_today_trading_day" in integ and "scheduler_hour" in integ
@@ -318,7 +306,6 @@ def test_full_pipeline_and_web_app_end_to_end(tmp_path, monkeypatch):
     )
     assert bad_id.status_code == 422
 
-    # Ensure optional `arch` doesn't break importing gates.py
     from src.evolution.gates import deflated_sharpe_ratio
     assert 0.0 <= deflated_sharpe_ratio(np.random.default_rng(1).normal(0, 0.01, 100), n_trials=5) <= 1.0
 
@@ -330,11 +317,10 @@ def test_full_pipeline_and_web_app_end_to_end(tmp_path, monkeypatch):
     assert ok_evo.json()["is_active"] is True
     assert client.get("/api/v1/health").json()["active_evolution_version"] == "steady-test"
 
-    # AI / rule-based post-mortem review flow (authenticated)
     rev = client.post("/api/v1/reviews/run", json={"lookback_days": 90, "use_llm": False})
     assert rev.status_code == 200
     rev_data = rev.json()
-    assert rev_data["overall_verdict"] == "INSUFFICIENT_DATA"  # 1 day < 20d min sample
+    assert rev_data["overall_verdict"] == "INSUFFICIENT_DATA"  
     assert rev_data["user_decision"] == "PENDING"
     rev_id = rev_data["review_id"]
     assert len(client.get("/api/v1/reviews").json()) == 1
@@ -342,7 +328,6 @@ def test_full_pipeline_and_web_app_end_to_end(tmp_path, monkeypatch):
     assert dec.status_code == 200 and dec.json()["user_decision"] == "DEFERRED"
     assert "AI 复盘与推荐逻辑体检" in client.get("/system").text
 
-    # Logout locks /system and mutating APIs (401)
     assert client.post("/api/v1/auth/logout").status_code == 200
     assert "控制中心需要验证密码" in client.get("/system").text
     assert client.post("/api/v1/evolution/activate/v2.0.0-equal").status_code == 401
@@ -351,7 +336,6 @@ def test_full_pipeline_and_web_app_end_to_end(tmp_path, monkeypatch):
     assert client.post("/api/v1/auth/login", json={"password": "strong-test-pass"}).status_code == 200
     assert "数据更新与重新推荐" in client.get("/system").text
 
-    # Verify plain-Chinese AmberFund Plan B labels render on public pages
     dash_html = client.get("/").text
     assert "今日推荐工作台" in dash_html
     assert "市场温度计" in dash_html

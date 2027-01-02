@@ -1,4 +1,4 @@
-"""Layer 2: Comp3 cross-sectional active fund scoring engine (Peer_Rep_Resid + fitETF_Alpha_Lasso + Inv_DD_Area)."""
+
 from __future__ import annotations
 
 import numpy as np
@@ -13,12 +13,7 @@ def compute_avg_dd_area(
     half_life: float = 90.0,
     current_dd_weight: float = 0.25,
 ) -> float:
-    """
-    Recency-weighted underwater drawdown area over trailing window (lower is better).
-    Combines an exponential time-weighted drawdown curve (half-life ~90 trading days) with
-    a 25% anchor on current underwater depth so funds that were flat early but collapsed
-    recently cannot score artificially high on drawdown resilience.
-    """
+    
     if len(nav_window) == 0 or not np.all(np.isfinite(nav_window)):
         return np.nan
     peak = np.maximum.accumulate(nav_window)
@@ -34,7 +29,7 @@ def compute_avg_dd_area(
 
 
 def compute_fit_etf_alpha_lasso(fund_r: np.ndarray, etf_mat: np.ndarray) -> float:
-    """Sparse non-negative LASSO (<=4 ETFs) + OLS refit annualized intercept alpha."""
+    
     if len(fund_r) < 60 or etf_mat.shape[1] == 0:
         return 0.0
     model = Lasso(alpha=2.5e-5, positive=True, max_iter=500)
@@ -61,11 +56,7 @@ def clipped_zscore(series: pd.Series, clip: float = 3.0) -> pd.Series:
 
 
 def compute_peer_rep_resid_nnls(fund_r: np.ndarray, peer_mat: np.ndarray) -> float:
-    """
-    Non-negative peer replication residual (annualized intercept alpha).
-    Solves min_{alpha in R, beta >= 0} ||fund_r - alpha - peer_mat @ beta||_2^2 via Frisch-Waugh-Lovell centering + NNLS,
-    preventing extreme long/short collinearity weights across highly correlated peer funds.
-    """
+    
     if len(fund_r) < 30 or peer_mat.shape[1] == 0:
         return 0.0
     y_mean = float(np.mean(fund_r))
@@ -84,16 +75,12 @@ def compute_comp3_cross_section(
     window: int = 242,
     twin_corr_threshold: float = 0.96,
 ) -> pd.DataFrame:
-    """
-    Compute causal Comp3 cross-section at the latest date T of `nav_df`.
-    Returns DataFrame indexed by `fund_code` with raw factors, Z-scores, comp3_score, rank_pct, and primary_sector.
-    """
+    
     codes = [c for c in eligible_codes if c in nav_df.columns]
     if len(codes) < 5 or len(nav_df) < window:
         return pd.DataFrame()
 
     nav_w = nav_df[codes].iloc[-window:].ffill()
-    # No bfill: funds with leading gaps inside the window are dropped rather than given fake zero returns.
     nav_w = nav_w.loc[:, nav_w.notna().all()]
     codes = list(nav_w.columns)
     if len(codes) < 5:
@@ -104,19 +91,16 @@ def compute_comp3_cross_section(
     else:
         ret_w = nav_w.pct_change(fill_method=None).iloc[1:].fillna(0.0)
 
-    W = ret_w.values  # (T_ret, N)
+    W = ret_w.values  
     N = len(codes)
 
-    # Align ETF replication basis strictly to `ret_w.index` (zero fake day-0 return mismatch)
     etf_aligned = etf_ret_df.reindex(ret_w.index).fillna(0.0).values
     sec_aligned = sector_ret_df.reindex(ret_w.index).fillna(0.0)
 
-    # Pairwise correlation matrix for Top-5 Peer Replication Residual
     corr = np.corrcoef(W.T)
     corr = np.nan_to_num(corr, nan=0.0)
     np.fill_diagonal(corr, -999.0)
 
-    # Primary sector mapping via trailing 60d max correlation
     W60 = W[-60:]
     S60 = sec_aligned.iloc[-60:].values
     sec_names = list(sec_aligned.columns)
@@ -141,7 +125,6 @@ def compute_comp3_cross_section(
     for j in range(N):
         fit_etf[j] = compute_fit_etf_alpha_lasso(W[:, j], etf_aligned)
         row_c = corr[j]
-        # Exclude near-identical twin/clone funds (same manager / duplicate share class) when genuine peers exist
         non_twin = np.where((row_c <= twin_corr_threshold) & (row_c > -900.0))[0]
         if len(non_twin) >= k_peers:
             peers = non_twin[np.argsort(row_c[non_twin])[::-1][:k_peers]]

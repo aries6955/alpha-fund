@@ -1,4 +1,4 @@
-"""Layer 3: 4 Empirically Verified Hard Vetos + Tracked-Fund Turning-Point / Redemption Alert Engine."""
+
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
@@ -10,7 +10,7 @@ from src.quant.thermometer import ThermometerSnapshot
 
 
 def csrc_2026_fee_tier_hint(days_since_first_rec: int) -> str:
-    """Human-readable 2026 CSRC redemption fee reference based on calendar days since first recommendation."""
+    
     if days_since_first_rec < 7:
         return f"距首推 {days_since_first_rec} 天 (<7天, 赎回费>=1.5%)"
     if days_since_first_rec < 30:
@@ -26,13 +26,7 @@ def build_active_event_maps(
     *,
     inclusive: bool = False,
 ) -> tuple[dict[str, str], dict[str, str]]:
-    """
-    Build active CAP_LIMIT (40d window) and SELF_BUY (60d window) maps.
-    - Default (`inclusive=False`): strictly causal `event_date < trade_date` for offline backtests.
-    - Live pre-market / post-close (`inclusive=True`): includes already-published `event_date <= trade_date`
-      (e.g., T+1 07:30 pre-market limit notices before T+1 15:00 order cutoff).
-    Returns (cap_limit_map, self_buy_map) mapping fund_code -> event title + date.
-    """
+    
     cap_map: dict[str, str] = {}
     self_map: dict[str, str] = {}
     cap_dates: dict[str, date] = {}
@@ -66,7 +60,7 @@ def build_active_risk_event_map(
     *,
     inclusive: bool = False,
 ) -> dict[str, str]:
-    """Build active FUND_RISK event map (manager departure, liquidation warning, massive redemption)."""
+    
     risk_map: dict[str, str] = {}
     risk_dates: dict[str, date] = {}
     if events_df is None or events_df.empty:
@@ -106,17 +100,7 @@ def select_top3_with_vetos(
     candidate_zone_pct: float = 0.20,
     verified_codes: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """
-    Apply empirically verified hard vetos + mini-fund AUM floor + LLM quarterly/event risk vetos and select Top-K.
-    Within the surviving 5%-20% candidate zone (`candidate_zone_pct`, with small-pool floor), prefers right-side
-    stabilized funds (`above_ma120 == True`, low-frequency 120d half-year trend health check), drawdown-resilient
-    funds (`z_inv_dda >= 0`), and sector diversification (`max_per_sector` per primary sector), with guaranteed
-    fallback inside the 5%-20% zone before ever looking beyond it so weak-market low-ranked funds cannot displace
-    top-quintile candidates and recommendations are never silenced (0-day silence).
-    When `verified_codes` is provided, any candidate outside `verified_codes` is treated as `EVENT_UNVERIFIED`
-    (fail-closed: funds whose announcements were not fetched can never bypass CAP_LIMIT/SELF_BUY/risk vetos).
-    Returns (recommendations, veto_logs).
-    """
+    
     if comp3_df.empty:
         return [], []
 
@@ -128,14 +112,12 @@ def select_top3_with_vetos(
     n_total = len(ranked)
     skip_n = max(1, int(0.05 * n_total)) if n_total >= 10 else 0
     scan_limit = audit_scan_limit if audit_scan_limit is not None else max(60, skip_n + 60)
-    # Candidate zone boundary: 5%-20% for full pools, with a floor for small test universes
     zone_limit = min(n_total, max(skip_n + max(top_k * 5, 15), int(candidate_zone_pct * n_total)))
 
     recs: list[dict[str, Any]] = []
     deferred_same_sector: list[dict[str, Any]] = []
     deferred_headwind: list[dict[str, Any]] = []
     deferred_weak_dd: list[dict[str, Any]] = []
-    # Fallback pools beyond 20% only used if the entire 5%-20% zone yields fewer than top_k surviving funds
     beyond_zone_pool: list[dict[str, Any]] = []
     sector_counts: dict[str, int] = {}
     veto_logs: list[dict[str, Any]] = []
@@ -229,18 +211,13 @@ def select_top3_with_vetos(
             elif _zone_total_candidates() + len(beyond_zone_pool) < top_k:
                 beyond_zone_pool.append(item)
 
-        # Keep scanning top post-skip candidates to populate a transparent veto audit log
         if (len(recs) >= top_k or (not in_zone and _zone_total_candidates() >= top_k)) and idx + 1 >= scan_limit:
             break
 
-    # Guaranteed fallback (0-day silence) prioritizing the 5%-20% zone first:
-    # 1) same-sector stabilized resilient -> 2) headwind resilient (diverse sector first, then same sector)
-    # -> 3) drawdown-weak in zone -> 4) beyond-zone verified fallback (only if entire 5%-20% zone was wiped out)
     if len(recs) < top_k:
         used_sectors = {str(r["primary_sector"]) for r in recs if r.get("primary_sector") and r["primary_sector"] != "UNKNOWN"}
         hw_diverse = [it for it in deferred_headwind if it["primary_sector"] == "UNKNOWN" or it["primary_sector"] not in used_sectors]
         hw_same = [it for it in deferred_headwind if it not in hw_diverse]
-        # Order diverse headwind picks greedily by sector uniqueness
         hw_ordered: list[dict[str, Any]] = []
         hw_rem: list[dict[str, Any]] = []
         seen_hw_sec = set(used_sectors)
@@ -280,10 +257,7 @@ def evaluate_tracked_fund_alerts(
     fund_risk_map: dict[str, str] | None = None,
     has_latest_nav: bool = True,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """
-    Evaluate turning-point / redemption warning signals for a single ACTIVE tracked fund.
-    Returns (alert_level: GREEN|YELLOW|RED, alerts: list[dict]).
-    """
+    
     llm_veto_map = llm_veto_map or {}
     fund_risk_map = fund_risk_map or {}
     fc = str(tracked_row["fund_code"])

@@ -222,7 +222,6 @@ def init_sqlite(db_path: Path | str = SQLITE_PATH) -> None:
     con = get_sqlite_connection(db_path)
     try:
         con.executescript(SQLITE_DDL)
-        # Ensure new columns exist on migrated legacy fund_meta tables
         cols = {r["name"] for r in con.execute("PRAGMA table_info(fund_meta)").fetchall()}
         if "is_eligible" not in cols:
             con.execute("ALTER TABLE fund_meta ADD COLUMN is_eligible INTEGER DEFAULT 1")
@@ -236,7 +235,6 @@ def init_sqlite(db_path: Path | str = SQLITE_PATH) -> None:
             con.execute("ALTER TABLE daily_recommendations ADD COLUMN trend_status TEXT DEFAULT 'STABILIZED'")
         if "nav_vs_ma120" not in rec_cols:
             con.execute("ALTER TABLE daily_recommendations ADD COLUMN nav_vs_ma120 REAL")
-        # Seed default v2.0.0 equal-weight evolution version if empty
         row = con.execute("SELECT COUNT(*) AS cnt FROM evolution_versions").fetchone()
         if row["cnt"] == 0:
             now = datetime.now(timezone.utc).isoformat()
@@ -298,10 +296,7 @@ def activate_evolution_version(version_id: str, db_path: Path | str = SQLITE_PAT
 
 
 def clear_recommendation_history(db_path: Path | str = SQLITE_PATH) -> dict[str, int]:
-    """
-    Clear recommendation & tracking history tables in SQLite in a single transaction,
-    while preserving fund_meta, market_thermometer, evolution_versions, LLM audits, reviews, and settings.
-    """
+    
     init_sqlite(db_path)
     tables = (
         "daily_recommendations",
@@ -337,7 +332,7 @@ def record_system_log(
     trade_date: str | None = None,
     max_rows: int = 500,
 ) -> None:
-    """Persist an important operational event (sync failure, recovery, alignment, schedule, config) to SQLite."""
+    
     lvl = str(level or "INFO").upper()
     if lvl not in {"ERROR", "WARN", "INFO"}:
         lvl = "INFO"
@@ -368,7 +363,6 @@ def record_system_log(
         finally:
             con.close()
     except Exception:
-        # Logging must never break the main pipeline
         pass
 
 
@@ -379,7 +373,7 @@ def list_system_logs(
     category: str = "ALL",
     limit: int = 50,
 ) -> list[dict[str, Any]]:
-    """Return newest-first important system logs for the admin Control Center."""
+    
     init_sqlite(db_path)
     clauses: list[str] = []
     params: list[Any] = []
@@ -414,7 +408,7 @@ def set_sync_health(
     expected_date: str | None = None,
     stats: dict[str, Any] | None = None,
 ) -> None:
-    """Persist latest data sync health status in app_settings so Web pages can display download failure banners."""
+    
     st = "error" if str(status).lower() == "error" else "ok"
     ts = _now_shanghai_str()
     payload = {
@@ -446,7 +440,7 @@ def set_sync_health(
 
 
 def get_sync_health(db_path: Path | str = SQLITE_PATH) -> dict[str, Any]:
-    """Return latest persisted data sync health status (safe for public banner display)."""
+    
     default = {
         "status": "unknown",
         "message": "",

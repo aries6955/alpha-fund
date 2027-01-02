@@ -1,4 +1,4 @@
-"""Layer 1: S7 Market Thermometer (display-only environmental context; NEVER silences daily recommendations)."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -8,7 +8,7 @@ import pandas as pd
 @dataclass(frozen=True)
 class ThermometerSnapshot:
     trade_date: str
-    regime: str  # OFFENSIVE | BREAKOUT_UNLOCK | DEFENSIVE
+    regime: str  
     breadth_60: float
     csi300_ret: float
     csi300_vol_ratio: float
@@ -20,10 +20,7 @@ def compute_market_thermometer(
     csi300_df: pd.DataFrame,
     overheated_sectors: list[str] | None = None,
 ) -> ThermometerSnapshot:
-    """
-    Causal daily S7 state machine with [0.30, 0.40] Breadth_60 hysteresis and CSI 300 volume-breakout unlock.
-    Used strictly as market climate badge & yellow-alert reference; does NOT suppress fund recommendations.
-    """
+    
     dates = sec_close_df.index.intersection(csi300_df.index).sort_values()
     if len(dates) == 0:
         raise ValueError("No overlapping trading dates for market thermometer.")

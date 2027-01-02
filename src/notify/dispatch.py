@@ -1,4 +1,4 @@
-"""Webhook dispatch for daily results and pipeline failures (never raises into the pipeline)."""
+
 from __future__ import annotations
 
 import logging
@@ -12,7 +12,7 @@ _DISCLAIMER = "（仅为推荐与预警参考，是否买入/赎回及金额由�
 
 
 def build_daily_card(res: dict[str, Any]) -> tuple[str, str]:
-    """Return (title, markdown) for a finished daily run."""
+    
     therm = res.get("thermometer")
     regime = getattr(therm, "regime", "-")
     lines = [f"**交易日**：{res.get('trade_date')}  |  **市场温度**：{regime}"]

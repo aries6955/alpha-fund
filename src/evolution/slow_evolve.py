@@ -1,4 +1,4 @@
-"""Layer 4: Offline Three-Boundary Slow Evolution, Statistical Gates, & Web What-If Preview."""
+
 from __future__ import annotations
 
 import argparse
@@ -24,7 +24,7 @@ def project_bounded_weights(
     lower: float = 0.20,
     upper: float = 0.50,
 ) -> tuple[float, float, float]:
-    """Project 3 non-negative weights onto {sum=1, lower<=w<=upper} via clamp-and-redistribute."""
+    
     w = np.asarray(list(raw_weights), dtype=float)
     if w.shape != (3,):
         raise ValueError("exactly 3 weights are required")
@@ -61,7 +61,6 @@ def project_bounded_weights(
             continue
         break
     w = np.clip(w, lower, upper)
-    # Keep exact sum == 1.0000 after 4-decimal rounding
     r0, r1 = round(float(w[0]), 4), round(float(w[1]), 4)
     r2 = round(1.0 - r0 - r1, 4)
     if r2 < lower - 1e-6 or r2 > upper + 1e-6:
@@ -79,11 +78,7 @@ def compute_causal_rolling_icir_weights(
     weight_bounds: tuple[float, float] = (0.20, 0.50),
     min_spacing_td: int = 0,
 ) -> tuple[float, float, float]:
-    """
-    Strictly causal expanding-window Rank ICIR weights for (fitETF_Alpha, Peer_Rep_Resid, Inv_DD_Area).
-    Only uses periods `s` where `s + horizon_td <= as_of_idx`. Clips each weight to [0.20, 0.50].
-    When `min_spacing_td > 0`, enforces non-overlapping sampling spaced by at least `min_spacing_td`.
-    """
+    
     keys = ["z_fit_etf", "z_peer_resid", "z_inv_dda"]
     raw_pts = sorted(t for t in factor_history[keys[0]].keys() if t + horizon_td <= as_of_idx)
     if min_spacing_td > 0:
@@ -136,7 +131,7 @@ def register_evolution_candidate(
     db_path: Path | str = SQLITE_PATH,
     allow_overwrite: bool = True,
 ) -> dict:
-    """Save a candidate evolution version into SQLite (defaults to is_active=0 pending human approval)."""
+    
     vid = version_id.strip()
     if vid == BASELINE_VERSION_ID:
         raise ValueError(f"默认等权基准方案 {BASELINE_VERSION_ID} 不允许覆盖修改。")
@@ -196,7 +191,7 @@ def delete_evolution_version(
     version_id: str,
     db_path: Path | str = SQLITE_PATH,
 ) -> tuple[bool, str]:
-    """Delete a non-active, non-baseline custom evolution version."""
+    
     vid = version_id.strip()
     if vid == BASELINE_VERSION_ID:
         return False, f"默认等权基准方案 {BASELINE_VERSION_ID} 不允许删除。"
@@ -220,11 +215,7 @@ def preview_weight_scheme(
     sqlite_path: Path | str = SQLITE_PATH,
     top_k: int = 3,
 ) -> dict[str, Any]:
-    """
-    Lightweight What-If preview (<50ms, reads only latest cross-section from DuckDB read_only=True):
-    Shows exact normalized weights and simulates how the latest Top-3 ranking would change
-    under the proposed weights (preserving Skip Top-5%, non-Top5 hard vetos, z_inv_dda>=0 & sector diversity).
-    """
+    
     norm = project_bounded_weights(raw_weights)
     was_adjusted = any(abs(float(a) - float(b)) > 1e-3 for a, b in zip(raw_weights, norm))
 
@@ -339,7 +330,6 @@ def preview_weight_scheme(
                         mini_funds.add(str(r["fund_code"]))
                 except Exception:
                     pass
-    # Preserve non-Top5 hard vetos recorded on that date (Top-5% membership itself re-evaluates under new weights)
     hard_vetoed = {str(r["fund_code"]) for r in veto_rows if str(r["veto_reason"]) != "SKIP_TOP5_PCT"} | mini_funds
 
     sc_df = sc_df.copy()
@@ -446,7 +436,7 @@ def preview_weight_scheme(
 
 
 def _eval_weights_on_cross_section(df: pd.DataFrame, weights: tuple[float, float, float]) -> float:
-    """Evaluate equal-weight forward return of the 5%-20% candidate zone under `weights` on one cross-section."""
+    
     if len(df) < 15:
         return float("nan")
     scores = (
@@ -472,13 +462,7 @@ def run_offline_slow_evolution(
     register: bool = False,
     version_id: str | None = None,
 ) -> dict[str, Any]:
-    """
-    Offline Layer 4 Slow Evolution pipeline (run locally or in CI, never in VPS web process):
-    1. Samples strictly causal, non-overlapping cross-sections spaced by `>= horizon_td` trading days.
-    2. Computes causal Rank ICIR weights bounded in [0.20, 0.50].
-    3. Runs DSR, CSCV PBO, and Stationary Bootstrap SPA anti-overfitting gates vs equal-weight baseline.
-    4. Optionally registers candidate into SQLite `evolution_versions` with `is_active=0` (pending approval).
-    """
+    
     duck_p = Path(duckdb_path)
     init_sqlite(sqlite_path)
     if not duck_p.exists():
@@ -498,7 +482,6 @@ def run_offline_slow_evolution(
         sc_dates = [pd.to_datetime(d).date() for d in sc_dates_df["trade_date"]]
         nav_dates = pd.Index([pd.to_datetime(d).date() for d in nav_dates_df["trade_date"]]).sort_values()
 
-        # Select strictly non-overlapping causal evaluation windows (T+1 -> T+1+horizon_td)
         pairs: list[tuple[date, date, date]] = []
         last_pos = -10**9
         for dt in sc_dates:
@@ -556,8 +539,6 @@ def run_offline_slow_evolution(
             "horizon_td": horizon_td,
         }
 
-    # Compute per-period Rank ICs and build STRICTLY CAUSAL walk-forward expanding-window OOS weights
-    # (period t is evaluated ONLY using weights learned from strictly prior periods 0..t-1; zero look-ahead).
     keys = ["z_fit_etf", "z_peer_resid", "z_inv_dda"]
     ic_by_period: dict[str, list[float | None]] = {k: [] for k in keys}
     for grp in period_dfs:
@@ -590,19 +571,14 @@ def run_offline_slow_evolution(
         icir = float(mean_ic / (np.std(arr, ddof=1) + 1e-6)) if len(arr) >= 3 else 0.0
         ic_summary[k] = {"n": int(len(arr)), "mean_ic": round(mean_ic, 4), "icir": round(icir, 3)}
 
-    # Final candidate weights for future deployment (learned from all completed historical periods)
     cand_weights = _icir_weights_from_prefix(len(period_dfs))
 
-    # Strictly causal walk-forward weights per period (t=0..1 use equal-weight warmup; t>=2 use 0..t-1 ICIR)
     eq_w = (0.3333, 0.3333, 0.3334)
     wf_weights_per_period = [
         eq_w if t_idx < 2 else _icir_weights_from_prefix(t_idx)
         for t_idx in range(len(period_dfs))
     ]
 
-    # Structured benchmark grid for CSCV PBO & SPA comparison against equal weight:
-    # Column 0 = equal weight baseline; Column 1 = strictly causal walk-forward OOS ICIR strategy;
-    # Columns 2..7 = fixed static simplex benchmarks.
     static_grid: list[tuple[float, float, float]] = [
         eq_w,
         (0.50, 0.25, 0.25),
@@ -637,7 +613,7 @@ def run_offline_slow_evolution(
             pbo_score=gates["pbo_score"],
             spa_pvalue=gates["spa_pvalue"],
             notes=note,
-            activate=False,  # Always require human approval in Control Center
+            activate=False,  
             db_path=sqlite_path,
         )
 

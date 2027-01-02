@@ -1,4 +1,4 @@
-"""Comprehensive regression tests covering all P0, P1, and P2 audit fixes."""
+
 from __future__ import annotations
 
 from datetime import date, timedelta
@@ -33,10 +33,7 @@ from tests.test_evolution_and_review_upgrades import _seed_review_and_evolution_
 from tests.test_v2_end_to_end import _seed_synthetic_test_dbs
 
 
-# ---------- P0 #1: 5%-20% zone cap & fail-closed verified_codes ----------
 def test_select_top3_respects_20pct_zone_cap_and_verified_codes_fail_closed():
-    # 100 funds -> skip_n = 5, 20% zone = idx 0..19.
-    # All funds in 5%-20% (F005..F019) are HEADWIND (below MA120), while F080..F099 are STABILIZED with terrible scores.
     sectors = ["AI_COMP", "PHARMA", "CHEM", "BANK", "CONSUMER", "LIQUOR", "COAL", "MEDIA", "MILITARY", "COMM"]
     rows = []
     for i in range(100):
@@ -48,26 +45,23 @@ def test_select_top3_respects_20pct_zone_cap_and_verified_codes_fail_closed():
                 "z_peer_resid": 1.0 - 0.02 * i,
                 "z_inv_dda": 0.5,
                 "primary_sector": sectors[i % len(sectors)],
-                "above_ma120": i >= 80,  # Only bottom-20% junk funds are above MA120
+                "above_ma120": i >= 80,  
                 "nav_vs_ma120": 0.02 if i >= 80 else -0.05,
             }
         )
     c3 = pd.DataFrame(rows).set_index("fund_code")
     names = {c: c for c in c3.index}
 
-    # Must pick HEADWIND funds from the 5%-20% zone (F005, F006, F007), NOT jump down to F080!
     recs, _ = select_top3_with_vetos(c3, names, {}, {}, set(), top_k=3)
     assert [r["fund_code"] for r in recs] == ["F005", "F006", "F007"]
     assert all(r["trend_status"] == "HEADWIND" for r in recs)
 
-    # When verified_codes excludes F005, F005 must be vetoed as EVENT_UNVERIFIED (cannot bypass announcement check)
     verified = {f"F{i:03d}" for i in range(100) if i != 5}
     recs2, vetos2 = select_top3_with_vetos(c3, names, {}, {}, set(), top_k=3, verified_codes=verified)
     assert "F005" not in [r["fund_code"] for r in recs2]
     assert any(v["fund_code"] == "F005" and v["veto_reason"] == "EVENT_UNVERIFIED" for v in vetos2)
 
 
-# ---------- P0 #2: Thread-scoped job stdout capture ----------
 def test_job_log_capture_is_thread_scoped_and_preserves_other_threads(tmp_path, monkeypatch):
     sql = tmp_path / "s.sqlite"
     init_sqlite(sql)
@@ -90,7 +84,6 @@ def test_job_log_capture_is_thread_scoped_and_preserves_other_threads(tmp_path, 
     t.start()
     assert started.wait(timeout=5)
 
-    # While job is actively running, output printed from OTHER threads must NOT leak into job logs
     print("OTHER_THREAD_HTTP_ACCESS_LOG")
     other_buf.write("ok")
     proceed.set()
@@ -103,14 +96,12 @@ def test_job_log_capture_is_thread_scoped_and_preserves_other_threads(tmp_path, 
     assert "OTHER_THREAD_HTTP_ACCESS_LOG" not in joined
 
 
-# ---------- P0 #3 & P1 #11: Suspended tracked fund NAV sync + 1-day missing alert + realign anchor sync ----------
 def test_suspended_tracked_fund_sync_and_1day_missing_red_alert_and_anchor_resync(tmp_path, monkeypatch):
     duck_p, sql_p, dates = _seed_synthetic_test_dbs(tmp_path)
     first = run_daily_engine(duckdb_path=duck_p, sqlite_path=sql_p, top_k=3)
     rec0 = first["recommendations"][0]["fund_code"]
     rec1 = first["recommendations"][1]["fund_code"]
 
-    # Part A: sync_real_market_data still fetches ACTIVE tracked fund even if excluded from select_candidate_funds (暂停申购)
     next_dt = dates[-1] + timedelta(days=1)
     monkeypatch.setattr(df_mod, "sync_indices_to_duckdb", lambda **k: (100, next_dt))
     monkeypatch.setattr(df_mod, "_check_index_alignment", lambda *a, **k: (next_dt, []))
@@ -132,9 +123,8 @@ def test_suspended_tracked_fund_sync_and_1day_missing_red_alert_and_anchor_resyn
 
     monkeypatch.setattr(df_mod, "fetch_pingzhongdata_nav", fake_fetch)
     df_mod.sync_real_market_data(duckdb_path=duck_p, sqlite_path=sql_p, incremental=True, sleep_fn=lambda _: None)
-    assert rec0 in fetched  # Suspended ACTIVE tracked fund was still fetched!
+    assert rec0 in fetched  
 
-    # Part B: Deleting ONLY the latest_date NAV row (1-day missing, within 7-day ffill window) MUST emit ALERT_NAV_MISSING
     dcon = get_duckdb_connection(duck_p, read_only=False)
     try:
         dcon.execute("DELETE FROM fund_nav_daily WHERE fund_code = ? AND trade_date = ?", [rec0, dates[-1]])
@@ -144,7 +134,6 @@ def test_suspended_tracked_fund_sync_and_1day_missing_red_alert_and_anchor_resyn
     res2 = run_daily_engine(duckdb_path=duck_p, sqlite_path=sql_p, top_k=3)
     assert any(a["fund_code"] == rec0 and a["alert_code"] == "ALERT_NAV_MISSING" and a["severity"] == "RED" for a in res2["alerts"])
 
-    # Part C: Retroactive anchor realignment updates tracked_funds.first_rec_nav to match DuckDB entry_nav_date
     dcon = get_duckdb_connection(duck_p, read_only=True)
     try:
         entry_nav_db = float(
@@ -164,7 +153,6 @@ def test_suspended_tracked_fund_sync_and_1day_missing_red_alert_and_anchor_resyn
 
     scon = get_sqlite_connection(sql_p)
     try:
-        # Simulate stale pre-realignment first_rec_nav (2x off)
         scon.execute(
             "UPDATE tracked_funds SET first_rec_date = ?, entry_nav_date = ?, first_rec_nav = ? WHERE fund_code = ?",
             (str(dates[-3]), str(dates[-2]), entry_nav_db * 0.5, rec1),
@@ -184,7 +172,6 @@ def test_suspended_tracked_fund_sync_and_1day_missing_red_alert_and_anchor_resyn
     assert abs(float(tf["cum_return_since_rec"]) - expected_ret) < 1e-4
 
 
-# ---------- P0 #4: Causal walk-forward OOS slow evolution ----------
 def test_offline_slow_evolution_uses_causal_walk_forward_oos(tmp_path):
     duck_p, sql_p, _dates, _codes = _seed_review_and_evolution_db(tmp_path, n_days=130)
     res = run_offline_slow_evolution(
@@ -199,7 +186,6 @@ def test_offline_slow_evolution_uses_causal_walk_forward_oos(tmp_path):
     assert res["gates"]["n_periods"] >= 4
 
 
-# ---------- P1 #5: Evolution create blocks baseline & duplicate overwrite ----------
 def test_evolution_create_blocks_baseline_and_duplicate_overwrite(tmp_path, monkeypatch):
     monkeypatch.setenv("ALLOW_WEB_SETUP", "1")
     sql_p = tmp_path / "s.sqlite"
@@ -207,26 +193,22 @@ def test_evolution_create_blocks_baseline_and_duplicate_overwrite(tmp_path, monk
     client = TestClient(create_app(sqlite_path=sql_p, duckdb_path=tmp_path / "m.duckdb"))
     assert client.post("/api/v1/auth/setup", json={"password": "strong-test-pass"}).status_code == 200
 
-    # Cannot overwrite protected default baseline
     r_base = client.post(
         "/api/v1/evolution/create",
         json={"version_id": "v2.0.0-equal", "w_fit_etf": 0.40, "w_peer_resid": 0.30, "w_inv_dda": 0.30},
     )
     assert r_base.status_code == 400
 
-    # First create succeeds; second create with same version_id returns 409 Conflict
     payload = {"version_id": "my-scheme-1", "w_fit_etf": 0.30, "w_peer_resid": 0.30, "w_inv_dda": 0.40}
     assert client.post("/api/v1/evolution/create", json=payload).status_code == 200
     assert client.post("/api/v1/evolution/create", json=payload).status_code == 409
 
 
-# ---------- P1 #6: Crowding NaN-safe rolling_percentile ----------
 def test_crowding_rolling_percentile_nan_does_not_false_trigger():
     vals = pd.Series([float(i) for i in range(150)] + [np.nan])
     pct = rolling_percentile(vals, window=150, min_periods=120)
     assert pd.isna(pct.iloc[-1])
 
-    # Constant amount -> vol_price_corr_40d is NaN -> must NOT trigger crowding flag (0.0)
     dates = pd.bdate_range("2025-01-02", periods=200)
     df = pd.DataFrame(
         {
@@ -241,10 +223,8 @@ def test_crowding_rolling_percentile_nan_does_not_false_trigger():
     assert pd.isna(cdf["vol_price_corr_pctile"].iloc[-1])
 
 
-# ---------- P1 #7: Latest announcement wins regardless of descending row order ----------
 def test_event_maps_keep_latest_notice_when_jjgg_descending():
     today = date(2026, 4, 10)
-    # Descending order like Eastmoney JJGG API: newer notice first, older notice second
     ev = pd.DataFrame(
         [
             {"fund_code": "000001", "date": "2026-04-08", "event": "CAP_LIMIT", "title": "最新限购公告"},
@@ -259,7 +239,6 @@ def test_event_maps_keep_latest_notice_when_jjgg_descending():
     assert "最新风险公告" in risk_map["000002"]
 
 
-# ---------- P1 #8: Rule review handles beat_csi300_rate_pct=None safely ----------
 def test_rule_review_handles_none_beat_rate_without_crash():
     snap = {
         "period_start": "2026-01-01",
@@ -283,7 +262,6 @@ def test_rule_review_handles_none_beat_rate_without_crash():
     assert any("暂无" in s for s in rev.strengths)
 
 
-# ---------- P1 #9: Latest LLM report audit ordered by report_period DESC ----------
 def test_load_latest_llm_audits_prefers_latest_report_period_over_audited_at(tmp_path):
     sql_p = tmp_path / "s.sqlite"
     init_sqlite(sql_p)
@@ -298,7 +276,6 @@ def test_load_latest_llm_audits_prefers_latest_report_period_over_audited_at(tmp
         ),
         db_path=sql_p,
     )
-    # Later backfill of an older period (2025Q4) with a veto must NOT override 2026Q2
     save_llm_report_audit(
         QuarterlyReportAuditSchema(
             fund_code="000001",
@@ -316,14 +293,12 @@ def test_load_latest_llm_audits_prefers_latest_report_period_over_audited_at(tmp
     assert "000001" not in veto_map
 
 
-# ---------- P1 #10: Scheduler retry sleep honors SIGTERM/_STOP immediately ----------
 def test_scheduler_retry_sleep_honors_stop_signal_immediately(monkeypatch):
     monkeypatch.setattr(sched_mod, "_STOP", True)
     with pytest.raises(PipelineCancelled):
         sched_mod._retry_aware_sleep(900.0)
 
 
-# ---------- P1 #12: Historical trade_date sector strength alignment ----------
 def test_market_sectors_supports_historical_trade_date(tmp_path):
     duck_p, sql_p, dates = _seed_synthetic_test_dbs(tmp_path)
     run_daily_engine(duckdb_path=duck_p, sqlite_path=sql_p, top_k=3)
@@ -339,7 +314,6 @@ def test_market_sectors_supports_historical_trade_date(tmp_path):
     assert latest_map != hist_map
 
 
-# ---------- P1 #13: Clear saved LLM API key & URL scheme check ----------
 def test_llm_config_clear_api_key_and_url_validation(tmp_path, monkeypatch):
     monkeypatch.setenv("ALLOW_WEB_SETUP", "1")
     for k in ("LLM_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY"):
@@ -357,23 +331,19 @@ def test_llm_config_clear_api_key_and_url_validation(tmp_path, monkeypatch):
     )
     assert r1.status_code == 200 and r1.json()["api_key_configured"] is True
 
-    # Clear saved key explicitly
     r2 = client.post(
         "/api/v1/system/llm-config",
         json={"base_url": "https://api.example.com/v1", "api_key": "", "clear_api_key": True, "fast_model": "m1", "reasoning_model": "m2"},
     )
     assert r2.status_code == 200 and r2.json()["api_key_configured"] is False
 
-    # Reject non-http(s) URLs in /llm-models and /test-llm
     assert client.post("/api/v1/system/llm-models", json={"base_url": "file:///etc/passwd"}).status_code == 400
     assert client.post("/api/v1/system/test-llm", json={"base_url": "ftp://example.com"}).status_code == 400
 
 
-# ---------- P1 #14: Preview respects MA120 trend & overheated sectors ----------
 def test_preview_weight_scheme_respects_ma120_and_overheated_sectors(tmp_path):
     duck_p, sql_p, dates, codes = _seed_review_and_evolution_db(tmp_path, n_days=130)
     latest_dt = str(dates[-1])
-    # Mark AI_COMP as overheated in market_thermometer
     scon = get_sqlite_connection(sql_p)
     try:
         scon.execute(
@@ -394,7 +364,6 @@ def test_preview_weight_scheme_respects_ma120_and_overheated_sectors(tmp_path):
     assert all("trend_status" in x for x in prev["simulated_top3"])
 
 
-# ---------- P2 #15: Auth hardening (setup policy, session invalidation on pw change, rate limiter cap) ----------
 def test_auth_setup_weak_password_and_session_invalidated_on_pw_change(tmp_path, monkeypatch):
     monkeypatch.setenv("ALLOW_WEB_SETUP", "1")
     monkeypatch.setattr(auth_mod, "ADMIN_SESSION_SECRET", "fixed-test-secret-123")
@@ -405,16 +374,13 @@ def test_auth_setup_weak_password_and_session_invalidated_on_pw_change(tmp_path,
     c1 = TestClient(app)
     c2 = TestClient(app)
 
-    # Weak/short passwords rejected on setup
     assert c1.post("/api/v1/auth/setup", json={"password": "123456"}).status_code == 400
     assert c1.post("/api/v1/auth/setup", json={"password": "password"}).status_code == 400
     assert c1.post("/api/v1/auth/setup", json={"password": "initial-strong-pass"}).status_code == 200
 
-    # Device 2 logs in with initial password
     assert c2.post("/api/v1/auth/login", json={"password": "initial-strong-pass"}).status_code == 200
     assert c2.get("/api/v1/system/integration-status").status_code == 200
 
-    # Device 1 changes password -> Device 1 stays logged in, Device 2's old session cookie is invalidated!
     assert (
         c1.post(
             "/api/v1/auth/change-password",
@@ -425,14 +391,12 @@ def test_auth_setup_weak_password_and_session_invalidated_on_pw_change(tmp_path,
     assert c1.get("/api/v1/system/integration-status").status_code == 200
     assert c2.get("/api/v1/system/integration-status").status_code == 401
 
-    # LoginRateLimiter enforces max_keys cap
     lim = auth_mod.LoginRateLimiter(max_failures=5, window_sec=300, global_max=100, max_keys=5)
     for i in range(12):
         lim.record_failure(f"10.0.0.{i}")
     assert len(lim._fails) <= 5
 
 
-# ---------- P2 #16 & #17: Frontend templates & deployment fixes ----------
 def test_frontend_templates_audit_fixes(tmp_path, monkeypatch):
     monkeypatch.setenv("ALLOW_WEB_SETUP", "1")
     duck_p, sql_p, _dates = _seed_synthetic_test_dbs(tmp_path)
@@ -441,19 +405,16 @@ def test_frontend_templates_audit_fixes(tmp_path, monkeypatch):
 
     client = TestClient(create_app(sqlite_path=sql_p, duckdb_path=duck_p))
 
-    # base.html has no Google Fonts external link; dashboard topbar keeps error badge
     dash_html = client.get("/").text
     assert "fonts.googleapis.com" not in dash_html
     assert "数据下载失败" in dash_html
 
-    # /vetos URL-encodes query param q containing '+' and '&'
     vetos_html = client.get("/vetos", params={"q": "沪深+A&B", "reason": "ALL"}).text
     assert "q=%E6%B2%AA%E6%B7%B1%2BA%26B" in vetos_html
 
-    # /system passes is_admin=True (unlocked icon), focuses pw-current, uses copyText, and renders gaps in JS
     assert client.post("/api/v1/auth/setup", json={"password": "strong-test-pass"}).status_code == 200
     sys_html = client.get("/system").text
-    assert "M7 11V7a5 5 0 0 1 9.9-1" in sys_html  # unlocked padlock path
+    assert "M7 11V7a5 5 0 0 1 9.9-1" in sys_html  
     assert 'getElementById("pw-current").focus()' in sys_html
     assert "fallbackCopyText" not in sys_html
     assert "证据缺口与限制" in sys_html

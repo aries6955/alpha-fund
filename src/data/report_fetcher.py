@@ -1,4 +1,4 @@
-"""Direct HTTP fetcher & PDF text extractor for Eastmoney JJGG announcements/periodic reports (cninfo fallback)."""
+
 from __future__ import annotations
 
 from datetime import date, timedelta
@@ -71,7 +71,7 @@ def is_periodic_report_title(title: str) -> bool:
 
 
 def parse_report_period(title: str, publish_date: date | str | None = None) -> str:
-    """Normalize Chinese fund report title into canonical period key like 2026Q3 / 2026H1 / 2025A."""
+    
     t = str(title or "")
     m_q = _QUARTER_RE.search(t)
     if m_q:
@@ -97,10 +97,7 @@ def fetch_jjgg_periodic_reports(
     timeout: float = 10.0,
     retries: int = 2,
 ) -> list[dict[str, Any]]:
-    """
-    Fetch periodic report metadata from Eastmoney JJGG (type=3) strictly causal (`publish_date < before_date`).
-    Returns reports ordered newest-first, preferring full reports over summaries (摘要).
-    """
+    
     url = "https://api.fund.eastmoney.com/f10/JJGG"
     sess = _get_session()
     found: dict[str, dict[str, Any]] = {}
@@ -137,7 +134,7 @@ def fetch_jjgg_periodic_reports(
             except ValueError:
                 continue
             if before_date is not None and pub_dt >= before_date:
-                continue  # strict T+1 point-in-time causality
+                continue  
             if since_date is not None and pub_dt < since_date:
                 stop_paging = True
                 continue
@@ -169,7 +166,7 @@ def fetch_jjgg_periodic_reports(
 
 
 def extract_pdf_text(pdf_bytes: bytes, *, max_pages: int = 25, max_chars: int = 24000) -> str:
-    """Extract plain text from PDF bytes using pure-Python pypdf (bounded pages & memory)."""
+    
     if not pdf_bytes:
         return ""
     try:
@@ -216,7 +213,7 @@ def _download_pdf_bytes(url: str, *, timeout: float = 10.0, max_bytes: int = 8 *
 
 
 def fetch_eastmoney_notice_text(art_id: str, *, max_pages: int = 3, timeout: float = 10.0) -> str:
-    """Fetch plain announcement/report text directly from Eastmoney notice content API."""
+    
     if not art_id:
         return ""
     url = "https://np-cnotice-stock.eastmoney.com/api/content/ann"
@@ -263,8 +260,7 @@ def fetch_cninfo_report_pdf_text(
     timeout: float = 10.0,
     max_bytes: int = 8 * 1024 * 1024,
 ) -> str:
-    """Fallback periodic report PDF lookup via cninfo (巨潮资讯)."""
-    sess = _get_session()
+    ss = _get_session()
     url = "https://www.cninfo.com.cn/new/hisAnnouncement/query"
     payload = {
         "pageNum": 1,
@@ -300,7 +296,7 @@ def fetch_cninfo_report_pdf_text(
 
 
 def extract_report_key_sections(full_text: str, *, max_chars: int = 6000) -> str:
-    """Extract high-signal manager strategy, portfolio, holder & risk warning snippets from a fund report."""
+    
     text = re.sub(r"[ \t\r]+", " ", str(full_text or ""))
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
     if len(text) <= max_chars:
@@ -353,12 +349,7 @@ def fetch_document_text(
     max_chars: int = 6000,
     timeout: float = 10.0,
 ) -> str:
-    """
-    Fetch document text with layered free sources:
-    1) Eastmoney notice text JSON API (fast, low RAM)
-    2) Eastmoney PDF (pdf.dfcfw.com/pdf/H2_<ID>_1.pdf) via pypdf
-    3) cninfo PDF fallback (for periodic reports)
-    """
+    
     text = fetch_eastmoney_notice_text(art_id, max_pages=5 if is_periodic_report else 2, timeout=timeout)
     if len(text) < 120:
         pdf_txt = fetch_dfcfw_pdf_text(art_id, pdf_url=pdf_url, timeout=timeout)

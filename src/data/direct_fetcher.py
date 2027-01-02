@@ -1,4 +1,4 @@
-"""Thread-safe free direct HTTP data fetcher with full-pool incremental DuckDB/SQLite sync (v2.0)."""
+
 from __future__ import annotations
 
 import argparse
@@ -39,7 +39,7 @@ _T = TypeVar("_T")
 
 
 class DataIntegrityError(RuntimeError):
-    """Raised when market data sync fails completeness or alignment gates (fail-closed: never emit recommendations)."""
+    pass
 
 
 def _check_cancelled(cancel_check: Callable[[], None] | None) -> None:
@@ -52,7 +52,7 @@ def _sleep_cancellable(
     sleep_fn: Callable[[float], None],
     cancel_check: Callable[[], None] | None,
 ) -> None:
-    """Sleep in short slices so a force-stop request is honored quickly instead of after a long backoff."""
+    
     if cancel_check is None:
         sleep_fn(seconds)
         return
@@ -79,11 +79,10 @@ _ACWORTH_RE = re.compile(r"Data_ACWorthTrend\s*=\s*(\[.*?\]);", re.S)
 _NETWORTH_RE = re.compile(r"Data_netWorthTrend\s*=\s*(\[.*?\]);", re.S)
 _FLUCT_SCALE_RE = re.compile(r"Data_fluctuationScale\s*=\s*(\{.*?\});", re.S)
 _SINA_HFQ_RE = re.compile(r"=\s*(\{.*?\})\s*(?:;|\r?\n|/\*|$)", re.S)
-_ETF_SPLIT_ANOMALY_THRESHOLD = 0.22  # Beyond A-share ETF +/-20% daily limit -> indicates unadjusted split
+_ETF_SPLIT_ANOMALY_THRESHOLD = 0.22  
 _CAP_LIMIT_KEYWORDS = ("暂停大额申购", "限制大额申购", "调整大额申购")
 _SELF_BUY_KEYWORDS = ("固有资金", "自购", "运用固有资金")
 _CAP_LIMIT_EXCLUDE = ("恢复", "取消", "放宽", "解除")
-# Own-money *redemption / selling* announcements must NOT be treated as self-purchase.
 _SELF_BUY_EXCLUDE = ("赎回", "卖出", "减持", "转出")
 _SELF_BUY_CONTEXT = ("申购", "认购", "投资", "买入", "增持", "持有")
 _AMBIGUOUS_OR_RISK_KEYWORDS = (
@@ -127,7 +126,7 @@ def is_cap_limit_title(title: str) -> bool:
 
 
 def is_self_buy_title(title: str) -> bool:
-    """Self-purchase announcement (manager buying its own fund); redemption by manager is excluded."""
+    
     if any(k in title for k in _SELF_BUY_EXCLUDE):
         return False
     if "自购" in title:
@@ -136,7 +135,7 @@ def is_self_buy_title(title: str) -> bool:
 
 
 def is_ambiguous_or_risk_announcement_title(title: str) -> bool:
-    """Flag complex/disguised limit, manager-change, liquidation, or redemption notices for LLM semantic review."""
+    
     t = str(title or "").strip()
     if not t:
         return False
@@ -184,7 +183,7 @@ def _call_with_retry(
     label: str = "",
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> _T:
-    """Retry AkShare / upstream calls with exponential backoff + jitter on transient network or rate-limit errors."""
+    
     last_exc: Exception | None = None
     for attempt in range(retries + 1):
         try:
@@ -205,7 +204,7 @@ def _call_with_retry(
 
 
 def _parse_pingzhongdata_aum_cny(text: str) -> float | None:
-    """Extract latest net asset scale (CNY) from Eastmoney pingzhongdata `Data_fluctuationScale` (unit: 亿元)."""
+    
     m = _FLUCT_SCALE_RE.search(text or "")
     if not m:
         return None
@@ -234,14 +233,7 @@ def _parse_pingzhongdata_nav(
     fund_code: str,
     min_date: date | None = None,
 ) -> pd.DataFrame:
-    """
-    Parse Eastmoney pingzhongdata JS into dividend-reinvested adjusted NAV series.
-    - Preferred: `Data_netWorthTrend` (unit_nav `y` + true daily `equityReturn` on dividend/split days),
-      building a time-invariant forward-adjusted `adj_nav` anchored at inception (`adj_nav[0] = unit_nav[0]`).
-      This eliminates the additive-dividend denominator distortion present in `Data_ACWorthTrend`.
-    - Fallback: `Data_ACWorthTrend` when `Data_netWorthTrend` is absent/empty.
-    - Also attaches `latest_aum_cny` (parsed from `Data_fluctuationScale`) into `df.attrs`.
-    """
+    
     latest_aum = _parse_pingzhongdata_aum_cny(text)
     ac_map: dict[date, float] = {}
     m_ac = _ACWORTH_RE.search(text)
@@ -321,7 +313,6 @@ def _parse_pingzhongdata_nav(
                 out_df.attrs["latest_aum_cny"] = latest_aum
             return out_df
 
-    # Fallback: Data_ACWorthTrend only
     if not ac_map:
         return pd.DataFrame()
     rows = [(dt, val) for dt, val in sorted(ac_map.items()) if min_date is None or dt >= min_date]
@@ -347,11 +338,7 @@ def fetch_pingzhongdata_nav(
     sleep_fn: Callable[[float], None] = time.sleep,
     cancel_check: Callable[[], None] | None = None,
 ) -> pd.DataFrame:
-    """
-    Fetch dividend-reinvested adjusted NAV series directly from Eastmoney pingzhongdata (thread-safe, zero py_mini_racer).
-    Distinguishes network/HTTP/rate-limit failures (`status["failed"] = True`) from legitimate empty/new funds.
-    Returns DataFrame with columns: [fund_code, trade_date, unit_nav, cum_nav, adj_nav, adj_return].
-    """
+    
     _check_cancelled(cancel_check)
     url = f"https://fund.eastmoney.com/pingzhongdata/{fund_code}.js"
     sess = _get_session()
@@ -412,7 +399,7 @@ def fetch_jjgg_events(
     sleep_fn: Callable[[float], None] = time.sleep,
     cancel_check: Callable[[], None] | None = None,
 ) -> list[dict[str, Any]]:
-    """Fetch fund announcements from Eastmoney JJGG API (type=0) and extract CAP_LIMIT & SELF_BUY events."""
+    
     _check_cancelled(cancel_check)
     url = "https://api.fund.eastmoney.com/f10/JJGG"
     headers = {"Referer": "https://fundf10.eastmoney.com/"}
@@ -536,7 +523,7 @@ def fetch_jjgg_events_batch(
     sleep_fn: Callable[[float], None] = time.sleep,
     cancel_check: Callable[[], None] | None = None,
 ) -> pd.DataFrame:
-    """Thread-safe batch fetcher for JJGG events with automatic low-concurrency recovery pass on failures."""
+    
     if not fund_codes:
         return pd.DataFrame(columns=["fund_code", "date", "event", "title"])
     if since_date is None:
@@ -587,7 +574,6 @@ def fetch_jjgg_events_batch(
     out = pd.DataFrame(all_events) if all_events else pd.DataFrame(columns=["fund_code", "date", "event", "title"])
     if not out.empty:
         out = out.drop_duplicates(subset=["fund_code", "date", "event", "title"]).reset_index(drop=True)
-    # Callers MUST check `failed_codes`: an empty event list for a failed fetch means "unverified", not "clean".
     out.attrs["failed_codes"] = failed_codes
     out.attrs["requested_codes"] = list(fund_codes)
     return out
@@ -599,10 +585,7 @@ def fetch_etf_hfq_factors_sina(
     retries: int = 2,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> pd.DataFrame | None:
-    """
-    Fetch ETF split & dividend schedule from Sina `hfq.js` (same host as `ak.fund_etf_hist_sina`).
-    Returns DataFrame[date, s, u] (may be empty if the ETF has no splits/dividends), or None on network/HTTP error.
-    """
+    
     url = f"https://finance.sina.com.cn/realstock/company/{symbol}/hfq.js"
     sess = _get_session()
     headers = {"Referer": "https://finance.sina.com.cn/"}
@@ -657,10 +640,7 @@ def fetch_etf_hfq_factors_sina(
 
 
 def _apply_etf_hfq_adjustment(close_series: pd.Series, trade_dates: pd.Series, factors: pd.DataFrame | None) -> pd.Series:
-    """
-    Construct backward-adjusted (前复权) total-return ETF close prices using Sina `(s, u)` split/dividend factors.
-    Anchored so `adj_close[-1] == raw_close[-1]`, eliminating fake -50%/-66% drops on ETF share-split days.
-    """
+    
     raw_close = close_series.to_numpy(dtype=float)
     n = len(raw_close)
     if n == 0 or factors is None or factors.empty:
@@ -709,7 +689,6 @@ def _normalize_index_df(
     out = out.sort_values("trade_date").drop_duplicates("trade_date", keep="last").reset_index(drop=True)
     raw_close = out["close"].astype(float)
     out["volume"] = out["volume"].astype(float) if "volume" in out.columns else 0.0
-    # Compute CNY turnover amount from RAW close * volume BEFORE split adjustment so amount stays continuous across splits.
     if "amount" in out.columns:
         out["amount"] = out["amount"].astype(float).fillna(0.0)
     else:
@@ -762,11 +741,7 @@ def sync_indices_to_duckdb(
     min_date: date | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[int, date]:
-    """
-    Sync 17 sector ETFs + bond proxy (split/dividend adjusted via Sina hfq.js) + CSI 300 benchmark.
-    Fail-closed: raises DataIntegrityError if benchmark or any required sector/bond ETF fails after recovery.
-    Returns (rows, latest_bm_date).
-    """
+    
     init_duckdb(duckdb_path)
     if min_date is None:
         min_date = today_shanghai() - timedelta(days=600)
@@ -801,7 +776,6 @@ def sync_indices_to_duckdb(
             print(f"[WARN] Pass-1 failed to fetch ETF {sec_code} ({etf_sym}): {exc}")
             failed_etfs.append((sec_code, etf_sym, sec_name))
 
-    # Second-pass cooldown recovery for any failed sector/bond ETFs
     still_missing: list[str] = []
     if failed_etfs:
         sleep_fn(2.0)
@@ -823,7 +797,6 @@ def sync_indices_to_duckdb(
                 print(f"[ERROR] Recovery failed for ETF {sec_code} ({etf_sym}): {exc}")
                 still_missing.append(sec_code)
 
-    # Sync broad-market & size/style ETFs for Comp3 fitETF_Alpha_Lasso regression basis (best-effort with recovery)
     failed_broad: list[tuple[str, str, str]] = []
     for b_code, (etf_sym, b_name) in BROAD_STYLE_ETF_PROXIES.items():
         try:
@@ -896,10 +869,7 @@ def select_candidate_funds(
     limit: int | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> pd.DataFrame:
-    """
-    Select clean open-ended active equity/hybrid primary-share funds from ak.fund_purchase_em() (with retries).
-    When `limit` is None or <= 0, returns the FULL qualified universe (no code-order truncation bias).
-    """
+    
     try:
         raw = _call_with_retry(
             ak.fund_purchase_em,
@@ -926,7 +896,6 @@ def select_candidate_funds(
     )
     df = df[keep_mask].copy()
     df["base_name"] = df["fund_name"].map(canonical_fund_base_name)
-    # Prefer A / no-suffix primary shares over other variants when deduplicating by base_name
     df["_share_prio"] = df["fund_name"].map(lambda n: 0 if (n.endswith("A") or not n[-1:].isascii()) else 1)
     df = df.sort_values(["_share_prio", "fund_code"]).drop_duplicates("base_name", keep="first").drop(columns=["_share_prio"])
     if limit is not None and limit > 0:
@@ -984,7 +953,7 @@ def _flush_nav_batch(
 
 
 def _load_existing_nav_stats(duckdb_path: Path | str) -> dict[str, tuple[date, int, float]]:
-    """Return {fund_code: (max_trade_date, row_count, adj_nav_at_max_date)} for incremental sync & anchor check."""
+    
     con = get_duckdb_connection(duckdb_path, read_only=True)
     try:
         rows = con.execute(
@@ -1010,7 +979,7 @@ def _load_existing_nav_stats(duckdb_path: Path | str) -> dict[str, tuple[date, i
 
 
 def _load_existing_aum_codes(sqlite_path: Path | str) -> set[str]:
-    """Return fund_codes that already have a valid positive latest_aum_cny stored in SQLite fund_meta."""
+    
     scon = get_sqlite_connection(sqlite_path)
     try:
         rows = scon.execute(
@@ -1022,7 +991,7 @@ def _load_existing_aum_codes(sqlite_path: Path | str) -> set[str]:
 
 
 def _load_active_tracked_codes(sqlite_path: Path | str) -> list[str]:
-    """Return ACTIVE tracked_funds codes so suspended-purchase tracked funds keep receiving daily NAV updates."""
+    
     scon = get_sqlite_connection(sqlite_path)
     try:
         rows = scon.execute("SELECT fund_code FROM tracked_funds WHERE status = 'ACTIVE'").fetchall()
@@ -1036,7 +1005,7 @@ def _check_index_alignment(
     expected_date: date,
     required_indices: list[str] | None = None,
 ) -> tuple[date | None, list[str]]:
-    """Check whether benchmark and all required sector/bond ETFs in DuckDB have reached `expected_date`."""
+    
     req = required_indices if required_indices is not None else [BENCHMARK_CODE, *SECTOR_ETF_PROXIES.keys()]
     con = get_duckdb_connection(duckdb_path, read_only=True)
     try:
@@ -1065,14 +1034,7 @@ def sync_real_market_data(
     sleep_fn: Callable[[float], None] = time.sleep,
     cancel_check: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """
-    Sync real market indices & FULL (or capped) active equity fund NAVs incrementally into DuckDB/SQLite.
-    - First run downloads full `lookback_days` history in atomic DuckDB chunks (resumable after interruption).
-    - Subsequent runs skip up-to-date funds and incrementally append only new dates, while verifying the
-      overlap anchor `adj_nav` (auto-rewriting a fund's full lookback history if a dividend/split/restatement
-      caused >0.01% anchor drift).
-    - Failed/rate-limited funds automatically enter a low-concurrency cooldown recovery pass.
-    """
+    
     t0 = time.time()
     _check_cancelled(cancel_check)
     init_duckdb(duckdb_path)
@@ -1098,8 +1060,6 @@ def sync_real_market_data(
     _check_cancelled(cancel_check)
     codes = cand_df["fund_code"].tolist()
     cand_code_set = set(codes)
-    # Also include ACTIVE tracked funds (e.g. a previously recommended fund that switched to 暂停申购)
-    # so their NAVs & returns keep updating instead of going stale.
     tracked_extra = [c for c in _load_active_tracked_codes(sqlite_path) if c not in cand_code_set]
     fetch_universe = codes + tracked_extra
     print(
@@ -1107,7 +1067,6 @@ def sync_real_market_data(
         + (f" (+ {len(tracked_extra)} active tracked funds)." if tracked_extra else ".")
     )
 
-    # Determine full vs incremental fetch plan
     existing_stats = _load_existing_nav_stats(duckdb_path) if incremental else {}
     existing_aum_codes = _load_existing_aum_codes(sqlite_path) if incremental else set()
     target_date = min(latest_bm_date, expected_latest)
@@ -1121,12 +1080,10 @@ def sync_real_market_data(
                 if c in existing_aum_codes or c not in cand_code_set:
                     skipped_up_to_date += 1
                     continue
-                # NAV is fresh but latest_aum_cny has not been populated yet -> backfill AUM via pingzhongdata
                 aum_backfill_count += 1
                 to_fetch.append((c, min_date, True))
                 continue
             if cnt >= 242:
-                # pingzhongdata returns the full JS anyway; parsing from min_date lets us self-heal anchor drift
                 to_fetch.append((c, min_date, True))
                 continue
         to_fetch.append((c, min_date, False))
@@ -1160,7 +1117,6 @@ def sync_real_market_data(
             if anchor_ok:
                 df_write = df[df["trade_date"] > max_dt]
             else:
-                # Retroactive restatement / split / dividend change -> rewrite full lookback history cleanly
                 realign_buf.add(c)
                 realigned_count += 1
                 df_write = df
@@ -1174,7 +1130,6 @@ def sync_real_market_data(
             if c in cand_code_set:
                 qualified_codes.add(c)
         elif c not in cand_code_set:
-            # Active tracked fund with shorter lookback history still gets its NAV rows persisted
             buffer.append(df)
 
         if len(buffer) >= chunk_size:
@@ -1257,7 +1212,6 @@ def sync_real_market_data(
         f"recovered={recovered_count}, failed={len(failed_codes)}/{attempted_count} ({failure_rate:.1%})."
     )
 
-    # Persist real fund_meta in SQLite
     now_iso = datetime.now(timezone.utc).isoformat()
     meta_subset = cand_df[cand_df["fund_code"].isin(qualified_codes)]
     scon = get_sqlite_connection(sqlite_path)
@@ -1332,7 +1286,7 @@ def latest_fund_nav_date(
     duckdb_path: Path | str = DUCKDB_PATH,
     min_coverage_ratio: float = 0.85,
 ) -> date | None:
-    """Latest date on which at least `min_coverage_ratio` (default 85%) of peak daily fund coverage has a NAV."""
+    
     con = get_duckdb_connection(duckdb_path, read_only=True)
     try:
         rows = con.execute(
@@ -1368,15 +1322,7 @@ def run_sync_and_daily(
     source: str = "cli",
     cancel_check: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """
-    Unified entry point for CLI and automated daily scheduler (strict fail-closed delivery).
-
-    Refuses to emit recommendations if ANY data completeness or alignment gate fails:
-    1. Benchmark or any required sector/bond ETF failed to download or lags behind `expected`.
-    2. Fund NAV download failure rate exceeds `max_nav_failure_rate` (default 5%, or 10% for small batches < 20).
-    3. Synced fund NAV coverage (>=85% of peak) has not reached `expected` (when `require_fresh` and not `force`).
-    `expected` is locked once before the retry loop so retries across midnight never jump to an unopened day.
-    """
+    
     from src.notify.dispatch import notify_daily_result, notify_failure
 
     _check_cancelled(cancel_check)
@@ -1439,7 +1385,6 @@ def run_sync_and_daily(
 
         detail = "；".join(issues)
         expected_str = expected.isoformat() if expected else None
-        # Automated scheduled runs retry with interval; manual/forced runs fail fast without emitting broken recs.
         if not require_fresh or force:
             msg = f"[INTEGRITY FAILED] {detail}，已中止推荐交付。"
             print(msg)
@@ -1496,7 +1441,6 @@ def run_sync_and_daily(
         )
         _sleep_cancellable(retry_interval_sec, sleep_fn, cancel_check)
 
-    # Record notable sync recovery / rate-limit / split-realignment events for Control Center visibility
     rec_cnt = int(sync_res.get("recovered_count") or 0)
     rl_cnt = int(sync_res.get("rate_limited_count") or 0)
     realign_cnt = int(sync_res.get("realigned_count") or 0)

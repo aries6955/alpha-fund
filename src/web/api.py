@@ -1,4 +1,4 @@
-"""FastAPI REST API router (/api/v1/*) for alpha-fund-engine v2.0."""
+
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
@@ -201,7 +201,6 @@ def api_dashboard(request: Request, trade_date: str | None = Query(default=None)
             "SELECT * FROM daily_recommendations WHERE trade_date = ? ORDER BY rank ASC", (dt,)
         ).fetchall()
 
-        # Attach latest LLM evidence quotes (ordered by newest report_period first)
         quote_map: dict[str, list[str]] = {}
         for lr in con.execute(
             """
@@ -329,7 +328,6 @@ def api_tracking_detail(request: Request, fund_code: str):
     finally:
         con.close()
 
-    # Load normalized NAV comparison curve since actionable T+1 entry_nav_date (falls back to first_rec_date on day 0)
     curve_start_date = tr_out.entry_nav_date or tr_out.first_rec_date
     nav_series: list[NavPointOut] = []
     f_df = b_df = pd.DataFrame()
@@ -347,7 +345,7 @@ def api_tracking_detail(request: Request, fund_code: str):
                 ).df()
             finally:
                 dcon.close()
-        except duckdb.Error as exc:  # daily sync may hold the write lock; degrade gracefully
+        except duckdb.Error as exc:  
             logger.warning("DuckDB busy, returning empty NAV curve for %s: %s", fund_code, exc)
             f_df = b_df = pd.DataFrame()
         if not f_df.empty and not b_df.empty:
@@ -620,7 +618,7 @@ def api_auth_change_password(request: Request, response: Response, body: ChangeP
 
 @router.get("/market/sectors")
 def api_market_sectors(request: Request, trade_date: str | None = Query(default=None)):
-    """Return 17 equity sector ETF positions vs 60-day moving average as of `trade_date` (or latest)."""
+    
     _, duckdb_p = _paths(request)
     if not duckdb_p.exists():
         return []
@@ -663,7 +661,7 @@ def api_market_sectors(request: Request, trade_date: str | None = Query(default=
                 ).df()
         finally:
             dcon.close()
-    except duckdb.Error as exc:  # daily sync may hold the write lock; degrade gracefully
+    except duckdb.Error as exc:  
         logger.warning("DuckDB busy, returning empty sector list: %s", exc)
         return []
     if df.empty:
@@ -694,7 +692,6 @@ def api_market_sectors(request: Request, trade_date: str | None = Query(default=
 def api_system_sync(request: Request, body: SyncTriggerRequest):
     require_admin(request)
     sqlite_p, _ = _paths(request)
-    # The web process only enqueues the request; the scheduler loop executes it (keeps web memory < 150MB).
     started, state = request_sync_job(sqlite_path=sqlite_p, mode=body.mode, force=body.force)
     if not started:
         raise HTTPException(status_code=409, detail="当前已有更新任务排队或运行中，请等待完成。")

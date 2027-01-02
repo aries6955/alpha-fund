@@ -1,4 +1,4 @@
-"""Layer 3 (Stage-1 Only): Strict Schema-Bound LLM Quarterly Report Auditor with Citation-Span Guardrail."""
+
 from __future__ import annotations
 
 import argparse
@@ -29,7 +29,7 @@ def _normalize_quote_text(s: str) -> str:
 
 
 def _quote_exists_in_haystack(quote: str, norm_haystack: str) -> bool:
-    """Verify verbatim quote against source excerpt; tolerates punctuation differences and middle ellipses."""
+    
     norm_q = _normalize_quote_text(quote)
     if len(norm_q) < 6:
         return False
@@ -43,7 +43,7 @@ def _quote_exists_in_haystack(quote: str, norm_haystack: str) -> bool:
 
 
 def _coerce_llm_report_payload(parsed: dict[str, Any], fund_code: str, report_period: str) -> dict[str, Any]:
-    """Normalize common OpenAI-compatible LLM output quirks without inventing any data."""
+    
     out = dict(parsed)
     out["fund_code"] = str(fund_code)
     out["report_period"] = str(report_period)[:16]
@@ -112,7 +112,7 @@ def _coerce_llm_report_payload(parsed: dict[str, Any], fund_code: str, report_pe
 
 
 class QuarterlyReportAuditSchema(BaseModel):
-    """Strict Stage-1 qualitative extraction schema; LLM is NEVER allowed to score historical NAVs."""
+    
 
     fund_code: str
     report_period: str = Field(..., min_length=4, max_length=16)
@@ -181,7 +181,7 @@ def save_llm_report_audit(audit: QuarterlyReportAuditSchema, db_path: Path | str
 
 
 def load_latest_llm_audits(db_path: Path | str = SQLITE_PATH) -> tuple[dict[str, str], dict[str, dict]]:
-    """Return (llm_veto_map, latest_audit_by_fund) from SQLite, ordered by newest report_period first."""
+    
     con = get_sqlite_connection(db_path)
     try:
         rows = con.execute(
@@ -243,7 +243,7 @@ def audit_report_text_with_llm(
     max_retries: int = 1,
     diag_out: dict[str, str] | None = None,
 ) -> QuarterlyReportAuditSchema | None:
-    """Call OpenAI-compatible LLM strictly for Stage-1 JSON extraction; returns None if API key unset or invalid."""
+    
     conf = get_llm_config(api_key=api_key, base_url=base_url, sqlite_path=sqlite_path)
     if not conf.api_key or not report_excerpt.strip():
         if diag_out is not None:
@@ -328,12 +328,7 @@ def sync_quarterly_report_audits(
     llm_auditor: Callable[..., QuarterlyReportAuditSchema | None] | None = None,
     cancel_check: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """
-    Incrementally fetch and audit the latest causal periodic report for prioritized funds.
-    - Strictly point-in-time: only audits reports published strictly before `as_of_date`.
-    - Cached by `(fund_code, report_period)` in SQLite: zero duplicate LLM calls.
-    - Single fund failure never interrupts the batch.
-    """
+    
     init_sqlite(sqlite_path)
     if llm_auditor is None and not get_llm_config(sqlite_path=sqlite_path).configured:
         return {

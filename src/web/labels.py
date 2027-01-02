@@ -1,4 +1,4 @@
-"""Plain-Chinese labels, beginner-friendly explanations, and visual score helpers for the Web UI."""
+
 from __future__ import annotations
 
 from src.config import SECTOR_ETF_PROXIES
@@ -89,7 +89,7 @@ def veto_zh(code: str) -> tuple[str, str]:
 
 
 def score_bar_meta(z: float) -> dict[str, object]:
-    """Convert a factor Z-score (-2.5..+2.5) into a beginner-friendly 0..100 progress bar and word rating."""
+    
     pct = max(6, min(100, int(round((float(z) + 2.5) / 5.0 * 100))))
     if z >= 1.2:
         word, tone = "非常强", "good"

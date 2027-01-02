@@ -1,4 +1,4 @@
-"""Layer 4 Anti-Overfitting Statistical Gates: DSR, CSCV PBO, and Stationary Bootstrap SPA."""
+
 from __future__ import annotations
 
 from itertools import combinations
@@ -12,12 +12,7 @@ EULER_MASCHERONI = 0.5772156649015329
 
 
 def deflated_sharpe_ratio(returns: np.ndarray, n_trials: int, sr_var: float | None = None) -> float:
-    """Bailey & López de Prado (2014) Deflated Sharpe Ratio (DSR).
-
-    CRITICAL:
-    - Uses unannualized per-period Sharpe ratio matching T.
-    - Uses Pearson kurtosis (Gaussian = 3.0, fisher=False), NOT excess kurtosis.
-    """
+    
     r = np.asarray(returns, dtype=np.float64)
     r = r[np.isfinite(r)]
     T = len(r)
@@ -28,7 +23,7 @@ def deflated_sharpe_ratio(returns: np.ndarray, n_trials: int, sr_var: float | No
         return 0.0
     sr_hat = float(np.mean(r) / sd)
     g3 = float(skew(r))
-    g4 = float(kurtosis(r, fisher=False))  # Pearson kurtosis (Gaussian = 3)
+    g4 = float(kurtosis(r, fisher=False))  
 
     if n_trials <= 1:
         sr0 = 0.0
@@ -50,11 +45,7 @@ def stationary_bootstrap_spa_pvalue(
     avg_block_len: float = 3.0,
     seed: int = 42,
 ) -> float:
-    """
-    Politis-Romano (1994) stationary bootstrap one-sided SPA p-value testing H0: E[diff] <= 0,
-    where `diff_returns = cand_returns - baseline_returns` over non-overlapping evaluation periods.
-    Lower p-value indicates stronger evidence that candidate beats baseline out-of-sample.
-    """
+    
     d = np.asarray(diff_returns, dtype=np.float64)
     d = d[np.isfinite(d)]
     T = len(d)
@@ -66,7 +57,6 @@ def stationary_bootstrap_spa_pvalue(
         return 0.0 if mean_obs > 0 else 1.0
 
     t_obs = mean_obs / (sd_obs / math.sqrt(T))
-    # Center under the least-favorable null H0: E[d] = 0
     d_null = d - mean_obs
     p_new = 1.0 / max(float(avg_block_len), 1.0)
     rng = np.random.default_rng(seed)
@@ -94,11 +84,7 @@ def stationary_bootstrap_spa_pvalue(
 
 
 def cscv_pbo_score(trial_returns_matrix: np.ndarray, n_slices: int = 8) -> float:
-    """
-    Bailey et al. (2015) Combinatorially Symmetric Cross-Validation (CSCV) Probability of Backtest Overfitting.
-    `trial_returns_matrix` has shape (T, M): T non-overlapping periods x M candidate configurations.
-    Returns PBO in [0, 1] (lower is better; <= 0.45 preferred).
-    """
+    
     mat = np.asarray(trial_returns_matrix, dtype=np.float64)
     if mat.ndim != 2:
         return 1.0
@@ -129,7 +115,6 @@ def cscv_pbo_score(trial_returns_matrix: np.ndarray, n_slices: int = 8) -> float
         oos_sr = np.mean(oos_mat, axis=0) / (np.std(oos_mat, axis=0, ddof=1) + 1e-9)
         best_is = int(np.argmax(is_sr))
 
-        # Relative OOS rank in (0, 1): count how many candidates have OOS Sharpe <= best_is
         oos_rank = float(np.sum(oos_sr <= oos_sr[best_is]))
         omega = np.clip(oos_rank / (M + 1.0), 1e-6, 1.0 - 1e-6)
         logit = math.log(omega / (1.0 - omega))
@@ -151,7 +136,7 @@ def evaluate_evolution_gates(
     max_pbo: float = 0.45,
     max_spa_p: float = 0.15,
 ) -> dict[str, Any]:
-    """Run all three anti-overfitting gates (DSR, CSCV PBO, SPA p-value) on out-of-sample period returns."""
+    
     cand = np.asarray(cand_returns, dtype=np.float64)
     base = np.asarray(base_returns, dtype=np.float64)
     mat = np.asarray(trial_returns_matrix, dtype=np.float64)

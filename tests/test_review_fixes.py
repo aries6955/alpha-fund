@@ -1,4 +1,4 @@
-"""Regression tests for the pre-launch review fixes (auth, job queue, fail-closed vetos, freshness, notify)."""
+
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
@@ -22,7 +22,6 @@ from src.web import jobs
 from src.web.app import create_app
 
 
-# ---------- announcement classification ----------
 def test_self_buy_excludes_redemption_and_cap_excludes_resume():
     assert df_mod.is_self_buy_title("关于基金管理人运用固有资金投资本基金的公告")
     assert df_mod.is_self_buy_title("基金经理自购公告")
@@ -45,7 +44,6 @@ def test_jjgg_batch_reports_failed_codes(monkeypatch):
     assert list(out["fund_code"]) == ["OK1"]
 
 
-# ---------- vetos ----------
 def _comp3(n=30):
     idx = [f"{i:06d}" for i in range(n)]
     score = np.linspace(2.0, -2.0, n)
@@ -64,7 +62,6 @@ def _comp3(n=30):
 def test_skip_top5_and_unverified_fail_closed():
     c3 = _comp3(30)
     names = {c: c for c in c3.index}
-    # top 5% of 30 = 1 fund skipped; 000001 unverified -> vetoed, recs must start at 000002
     recs, vetos = select_top3_with_vetos(c3, names, {}, {}, set(), unverified_codes={"000001"})
     assert [r["fund_code"] for r in recs] == ["000002", "000003", "000004"]
     reasons = {v["fund_code"]: v["veto_reason"] for v in vetos}
@@ -87,13 +84,11 @@ def test_event_maps_are_strictly_causal():
     assert "A" not in cap and "B" in cap and "C" not in selfb and "D" not in cap
     assert "E" not in build_active_risk_event_map(ev, today)
 
-    # Live pre-market mode (inclusive=True) captures same-morning announcements while still blocking future dates
     cap_live, _ = build_active_event_maps(ev, today, inclusive=True)
     assert "A" in cap_live and "B" in cap_live and "D" not in cap_live
     assert "E" in build_active_risk_event_map(ev, today, inclusive=True)
 
 
-# ---------- comp3: no back-fill ----------
 def test_comp3_drops_funds_with_leading_gaps():
     rng = np.random.default_rng(1)
     n, window = 260, 242
@@ -102,13 +97,12 @@ def test_comp3_drops_funds_with_leading_gaps():
         {f"F{i}": np.cumprod(1 + rng.normal(0, 0.01, n)) for i in range(8)},
         index=idx,
     )
-    nav.iloc[:100, 0] = np.nan  # gap inside the trailing window for F0
+    nav.iloc[:100, 0] = np.nan  
     etf = pd.DataFrame(rng.normal(0, 0.01, (n, 3)), index=idx, columns=["a", "b", "c"])
     out = compute_comp3_cross_section(nav, etf, etf, list(nav.columns), window=window)
     assert "F0" not in out.index and len(out) == 7
 
 
-# ---------- auth ----------
 def _client(tmp_path):
     return TestClient(create_app(sqlite_path=tmp_path / "s.sqlite", duckdb_path=tmp_path / "m.duckdb"))
 
@@ -135,7 +129,6 @@ def test_login_rate_limit(tmp_path, monkeypatch):
     client = _client(tmp_path)
     codes = [client.post("/api/v1/auth/login", json={"password": "wrong-pass"}).status_code for _ in range(7)]
     assert codes[:5] == [401] * 5 and codes[5:] == [429, 429]
-    # even the right password is locked out during the window
     assert client.post("/api/v1/auth/login", json={"password": "a-real-strong-password"}).status_code == 429
     auth_mod.login_limiter.reset()
 
@@ -147,20 +140,17 @@ def test_change_password_overrides_env_password(tmp_path, monkeypatch):
     client = _client(tmp_path)
     assert client.post("/api/v1/auth/change-password", json={"new_password": "brand-new-strong-pass"}).status_code == 401
     assert client.post("/api/v1/auth/login", json={"password": "a-real-strong-password"}).status_code == 200
-    # Current password must be provided and verified
     assert client.post("/api/v1/auth/change-password", json={"new_password": "brand-new-strong-pass"}).status_code == 400
     assert client.post("/api/v1/auth/change-password", json={"current_password": "wrong-pass", "new_password": "brand-new-strong-pass"}).status_code == 400
     assert client.post("/api/v1/auth/change-password", json={"current_password": "a-real-strong-password", "new_password": "a-real-strong-password"}).status_code == 400
     assert client.post("/api/v1/auth/change-password", json={"current_password": "a-real-strong-password", "new_password": "brand-new-strong-pass"}).status_code == 200
     assert auth_mod.get_auth_source(tmp_path / "s.sqlite") == "db"
-    # session cookie is reissued so the current device stays logged in
     assert client.get("/api/v1/system/integration-status").status_code == 200
     client.cookies.clear()
     assert client.post("/api/v1/auth/login", json={"password": "a-real-strong-password"}).status_code == 401
     assert client.post("/api/v1/auth/login", json={"password": "brand-new-strong-pass"}).status_code == 200
 
 
-# ---------- job queue ----------
 def test_job_queue_single_flight_and_execution(tmp_path, monkeypatch):
     sql = tmp_path / "s.sqlite"
     init_sqlite(sql)
@@ -178,8 +168,8 @@ def test_job_queue_single_flight_and_execution(tmp_path, monkeypatch):
     final = jobs.get_job_status(sql)
     assert final["status"] == "success" and "2026-01-05" in final["message"]
     assert any("hello from job" in ln for ln in final["logs"])
-    assert jobs.run_pending_job(tmp_path / "m.duckdb", sql) is False  # nothing queued any more
-    assert jobs.request_sync_job(sql)[0] is True  # new request accepted after completion
+    assert jobs.run_pending_job(tmp_path / "m.duckdb", sql) is False  
+    assert jobs.request_sync_job(sql)[0] is True  
 
 
 def test_job_failure_is_reported(tmp_path, monkeypatch):
@@ -201,7 +191,7 @@ def test_job_stop_cancels_queued_and_running(tmp_path, monkeypatch):
     assert ok and st["status"] == "running" and st["queued"]
     stopped, st2 = jobs.request_stop_job(sql)
     assert stopped and st2["status"] == "cancelled" and not st2["queued"]
-    assert jobs.run_pending_job(tmp_path / "m.duckdb", sql) is False  # cancelled before claim
+    assert jobs.run_pending_job(tmp_path / "m.duckdb", sql) is False  
 
     assert jobs.request_sync_job(sql, mode="full", force=True)[0]
     seen = {}
@@ -248,26 +238,21 @@ def test_fetcher_honors_cancel_check_before_network(monkeypatch):
         df_mod.fetch_jjgg_events("000001", cancel_check=cancel)
 
 
-# ---------- freshness retry & pre-market schedule ----------
 def test_expected_nav_trade_date_premarket_and_postclose(tmp_path):
     cache = tmp_path / "trade_dates.json"
     cache.write_text(
         json.dumps(
             {
                 "updated_at": "2026-03-10",
-                "dates": ["2026-03-06", "2026-03-09", "2026-03-10"],  # Fri, Mon, Tue
+                "dates": ["2026-03-06", "2026-03-09", "2026-03-10"],  
             }
         ),
         encoding="utf-8",
     )
     tz = ZoneInfo("Asia/Shanghai")
-    # Tuesday 08:15 pre-market -> expects Monday's settled NAV
     assert expected_nav_trade_date(datetime(2026, 3, 10, 8, 15, tzinfo=tz), cache_path=cache, allow_network=False) == date(2026, 3, 9)
-    # Monday 08:15 pre-market -> expects Friday's settled NAV (skips weekend)
     assert expected_nav_trade_date(datetime(2026, 3, 9, 8, 15, tzinfo=tz), cache_path=cache, allow_network=False) == date(2026, 3, 6)
-    # Tuesday 22:30 post-close -> expects Tuesday's NAV
     assert expected_nav_trade_date(datetime(2026, 3, 10, 22, 30, tzinfo=tz), cache_path=cache, allow_network=False) == date(2026, 3, 10)
-    # Tuesday 00:10 past midnight -> still expects Monday's NAV
     assert expected_nav_trade_date(datetime(2026, 3, 10, 0, 10, tzinfo=tz), cache_path=cache, allow_network=False) == date(2026, 3, 9)
 
 
@@ -278,7 +263,6 @@ def test_latest_fund_nav_date_requires_85pct_coverage(tmp_path, monkeypatch):
     d2 = date(2026, 3, 10)
     monkeypatch.setattr(df_mod, "today_shanghai", lambda: date(2026, 3, 11))
 
-    # 10 funds have d1, only 6 funds (60%) have d2 -> d2 is NOT fresh under 85% gate
     rows = [(f"F{i:02d}", d1, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0) for i in range(10)]
     rows += [(f"F{i:02d}", d2, 1.01, 1.01, 0.0, 1.0, 1.01, 0.01) for i in range(6)]
     con = get_duckdb_connection(duck_p, read_only=False)
@@ -288,7 +272,6 @@ def test_latest_fund_nav_date_requires_85pct_coverage(tmp_path, monkeypatch):
         con.close()
     assert df_mod.latest_fund_nav_date(duck_p) == d1
 
-    # Add 3 more funds on d2 -> 9/10 (90% >= 85%) -> d2 IS fresh
     con = get_duckdb_connection(duck_p, read_only=False)
     try:
         con.executemany(
@@ -302,7 +285,6 @@ def test_latest_fund_nav_date_requires_85pct_coverage(tmp_path, monkeypatch):
 
 def test_retry_locks_expected_date_across_midnight(tmp_path, monkeypatch):
     tz = ZoneInfo("Asia/Shanghai")
-    # Simulate clock crossing midnight between attempt 0 (23:45 Mon) and attempt 1 (00:15 Tue)
     clocks = iter([datetime(2026, 3, 9, 23, 45, tzinfo=tz), datetime(2026, 3, 10, 0, 15, tzinfo=tz)])
     nav_dates = iter([date(2026, 3, 6), date(2026, 3, 9)])
 
@@ -353,7 +335,6 @@ def test_stale_data_retries_then_skips_and_notifies(tmp_path, monkeypatch):
     assert len(sent) == 1 and "STALE" in sent[0]
 
 
-# ---------- notification card ----------
 def test_daily_card_contains_top3_and_red_alerts():
     class T:
         regime = "OFFENSIVE"
@@ -372,7 +353,6 @@ def test_daily_card_contains_top3_and_red_alerts():
     assert "000001" in body and "红灯预警 1 条" in body and "000010" not in body and "2 只基金公告抓取失败" in body
 
 
-# ---------- rate-limit retry, recovery, anchor alignment & fail-closed integrity gates ----------
 def test_pingzhongdata_rate_limit_retry_and_empty_distinction(monkeypatch):
     class _Resp:
         def __init__(self, status_code: int, text: str = "", headers: dict | None = None):
@@ -387,7 +367,6 @@ def test_pingzhongdata_rate_limit_retry_and_empty_distinction(monkeypatch):
     ts_ms = int(datetime(2026, 3, 10, 0, 0, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp() * 1000)
     ok_body = f"var Data_ACWorthTrend = [[{ts_ms}, 1.234]];"
 
-    # Case 1: 429 with Retry-After -> recovers on 2nd retry
     seq = iter([_Resp(429, headers={"Retry-After": "2"}), _Resp(200, text=ok_body)])
 
     class _Sess:
@@ -401,7 +380,6 @@ def test_pingzhongdata_rate_limit_retry_and_empty_distinction(monkeypatch):
     assert len(df) == 1 and st["failed"] is False and st["rate_limited"] is True
     assert sleeps == [2.0]
 
-    # Case 2: persistent 503 -> marked failed=True
     class _FailSess:
         def get(self, url, timeout=10.0):
             return _Resp(503)
@@ -411,7 +389,6 @@ def test_pingzhongdata_rate_limit_retry_and_empty_distinction(monkeypatch):
     df_fail = df_mod.fetch_pingzhongdata_nav("000002", retries=1, status=st_fail, sleep_fn=lambda _: None)
     assert df_fail.empty and st_fail["failed"] is True
 
-    # Case 3: HTTP 200 with empty ACWorthTrend -> legitimate empty, NOT failed
     class _EmptySess:
         def get(self, url, timeout=10.0):
             return _Resp(200, text="var Data_ACWorthTrend = [];")
@@ -429,7 +406,7 @@ def test_sync_indices_fail_closed_when_sector_missing(tmp_path, monkeypatch):
     monkeypatch.setattr(df_mod.ak, "index_zh_daily_sina", lambda symbol: ok_df.copy())
 
     def fake_etf(symbol):
-        if symbol == "sh512480":  # SEMI_ELEC fails permanently
+        if symbol == "sh512480":  
             raise RuntimeError("upstream 503")
         return ok_df.copy()
 
@@ -444,7 +421,6 @@ def test_incremental_sync_realigns_on_anchor_drift_and_recovers_pass1_failure(tm
     init_duckdb(duck_p)
     init_sqlite(sql_p)
 
-    # Seed 250 trading days ending 2026-03-09 for 000001 (normal) and 000002 (will drift + fail pass-1)
     hist_dates = pd.bdate_range("2025-03-01", periods=250).date
     max_dt = hist_dates[-1]
     next_dt = max_dt + timedelta(days=1)
@@ -483,7 +459,6 @@ def test_incremental_sync_realigns_on_anchor_drift_and_recovers_pass1_failure(tm
                 status["failed"] = True
                 status["rate_limited"] = True
             return pd.DataFrame()
-        # 000001 keeps identical anchor; 000002 has +10% retroactive restatement across full series
         mult = 1.0 if fc == "000001" else 1.10
         all_dates = list(hist_dates) + [next_dt]
         navs = [(1.0 + 0.001 * i) * mult for i in range(len(all_dates))]
@@ -505,7 +480,6 @@ def test_incremental_sync_realigns_on_anchor_drift_and_recovers_pass1_failure(tm
     assert res["failed_count"] == 0
     assert res["realigned_count"] == 1
 
-    # Verify 000002's historical anchor was rewritten cleanly (no fake jump between max_dt and next_dt)
     con = get_duckdb_connection(duck_p, read_only=True)
     try:
         rows_02 = con.execute(
@@ -515,7 +489,7 @@ def test_incremental_sync_realigns_on_anchor_drift_and_recovers_pass1_failure(tm
         con.close()
     assert len(rows_02) == 2
     assert rows_02[0][0] == next_dt
-    assert abs(rows_02[0][1] / rows_02[1][1] - 1.0) < 0.005  # smooth continuous return, not a 10% jump
+    assert abs(rows_02[0][1] / rows_02[1][1] - 1.0) < 0.005  
 
 
 def test_run_sync_and_daily_refuses_delivery_on_high_nav_failure_rate(tmp_path, monkeypatch):
@@ -541,7 +515,6 @@ def test_run_sync_and_daily_refuses_delivery_on_high_nav_failure_rate(tmp_path, 
         lambda **k: engine_called.__setitem__("n", engine_called["n"] + 1) or {},
     )
 
-    # Scheduled mode: retries then refuses delivery
     res = df_mod.run_sync_and_daily(
         respect_calendar=True,
         require_fresh=True,
@@ -554,7 +527,6 @@ def test_run_sync_and_daily_refuses_delivery_on_high_nav_failure_rate(tmp_path, 
     assert res["skipped"] is True and res["integrity_failed"] is True
     assert engine_called["n"] == 0 and len(sent) == 1
 
-    # Manual/forced mode: fails fast with DataIntegrityError and never emits recommendations
     with pytest.raises(df_mod.DataIntegrityError):
         df_mod.run_sync_and_daily(
             force=True,
@@ -570,7 +542,6 @@ def test_daily_run_refuses_delivery_on_missing_sector_or_low_nav_coverage(tmp_pa
     from src.pipeline.daily_run import run_daily_engine
     from tests.test_v2_end_to_end import _seed_synthetic_test_dbs
 
-    # Case A: missing 1 sector on latest_date -> must refuse delivery
     dir_a = tmp_path / "case_a"
     dir_a.mkdir(parents=True, exist_ok=True)
     duck_a, sql_a, dates_a = _seed_synthetic_test_dbs(dir_a)
@@ -582,13 +553,11 @@ def test_daily_run_refuses_delivery_on_missing_sector_or_low_nav_coverage(tmp_pa
     with pytest.raises(df_mod.DataIntegrityError, match="BANK"):
         run_daily_engine(duckdb_path=duck_a, sqlite_path=sql_a)
 
-    # Case B: <85% real fund NAV coverage on latest_date -> must refuse delivery
     dir_b = tmp_path / "case_b"
     dir_b.mkdir(parents=True, exist_ok=True)
     duck_b, sql_b, dates_b = _seed_synthetic_test_dbs(dir_b)
     con = get_duckdb_connection(duck_b, read_only=False)
     try:
-        # Remove latest_date for 6 of 22 funds -> 16/22 = 72.7% < 85%
         con.execute(
             "DELETE FROM fund_nav_daily WHERE trade_date = ? AND fund_code IN ('000001','000002','000003','000004','000005','000006')",
             [dates_b[-1]],
@@ -609,7 +578,6 @@ def test_web_shows_download_failure_banner_and_control_center_important_logs(tmp
     monkeypatch.setattr(auth_mod, "ADMIN_PASSWORD", "strong-admin-pass")
     auth_mod.login_limiter.reset()
 
-    # Simulate a scheduled download failure recorded by the pipeline
     monkeypatch.setattr("src.notify.dispatch.notify_failure", lambda m: True)
     monkeypatch.setattr(df_mod, "is_a_share_trading_day", lambda d=None, **k: True)
     monkeypatch.setattr(df_mod, "expected_nav_trade_date", lambda *a, **k: date(2026, 3, 9))
@@ -637,7 +605,6 @@ def test_web_shows_download_failure_banner_and_control_center_important_logs(tmp
 
     client = TestClient(create_app(sqlite_path=sql_p, duckdb_path=duck_p))
 
-    # Public pages display the prominent download failure banner & health API exposes sync_status='error'
     for url in ("/", "/tracking", "/vetos"):
         html = client.get(url).text
         assert "数据下载失败 · 本次未交付新推荐" in html
@@ -647,10 +614,8 @@ def test_web_shows_download_failure_banner_and_control_center_important_logs(tmp
     h = client.get("/api/v1/health").json()
     assert h["sync_status"] == "error" and "SEMI_ELEC" in (h["sync_error_message"] or "")
 
-    # /api/v1/system/logs is admin-protected
     assert client.get("/api/v1/system/logs").status_code == 401
 
-    # Login to Control Center -> displays Important Logs panel & filter API works
     assert client.post("/api/v1/auth/login", json={"password": "strong-admin-pass"}).status_code == 200
     sys_html = client.get("/system").text
     assert "重要运行日志" not in sys_html
@@ -663,7 +628,6 @@ def test_web_shows_download_failure_banner_and_control_center_important_logs(tmp
     warn_logs = client.get("/api/v1/system/logs?level=WARN").json()
     assert len(warn_logs) >= 1 and all(r["level"] == "WARN" for r in warn_logs)
 
-    # Once a subsequent sync succeeds, the global error banner clears automatically
     set_sync_health(sql_p, status="ok", message="同步完成", trade_date="2026-03-09")
     record_system_log(sql_p, level="INFO", category="PIPELINE", title="恢复同步完成", detail="一切正常")
     assert "数据下载失败 · 本次未交付新推荐" not in client.get("/").text
@@ -689,11 +653,8 @@ def test_scheduler_loop_runs_in_non_main_thread(monkeypatch):
     assert not t.is_alive() and errs == []
 
 
-# ---------- ETF split adjustment, dividend-reinvested fund adj_nav, NNLS peer alpha & T-1 alignment ----------
 def test_etf_hfq_adjustment_removes_split_and_dividend_drops_and_preserves_amount():
     dates = [date(2026, 2, 2), date(2026, 2, 3), date(2026, 2, 4), date(2026, 7, 3), date(2026, 7, 6)]
-    # 1-for-3 split on 2026-02-03 (price 3.00 -> 1.02 = +2% true return, vol triples),
-    # 1-for-2 split on 2026-07-06 (price 1.50 -> 0.75 = 0% true return, vol doubles).
     raw_df = pd.DataFrame(
         {
             "date": dates,
@@ -708,16 +669,12 @@ def test_etf_hfq_adjustment_removes_split_and_dividend_drops_and_preserves_amoun
         ]
     )
     norm = df_mod._normalize_index_df(raw_df, "COMM", "通信", "SECTOR", date(2026, 1, 1), hfq_factors=factors)
-    # No fake -66% or -50% drops; true returns are +2%, 0%, +47.06% (across months), 0%
     assert abs(norm.loc[1, "pct_change"] - 0.02) < 1e-6
     assert abs(norm.loc[4, "pct_change"] - 0.0) < 1e-6
-    # Backward-adjusted anchor equals latest raw close
     assert abs(norm["close"].iloc[-1] - 0.75) < 1e-9
-    # Raw CNY turnover amount stays continuous across splits (3.00*100=300, 1.02*300=306, 1.50*200=300, 0.75*400=300)
     assert abs(norm.loc[0, "amount"] - 300.0) < 1e-6
     assert abs(norm.loc[4, "amount"] - 300.0) < 1e-6
 
-    # Cash dividend total-return check (close drops by exact dividend 0.15 -> 0% total return)
     div_raw = pd.DataFrame(
         {"date": [date(2026, 1, 20), date(2026, 1, 21)], "close": [3.15, 3.00], "volume": [100.0, 100.0]}
     )
@@ -747,8 +704,6 @@ def test_parse_pingzhongdata_nav_uses_networth_total_return_and_is_min_date_inva
     d1 = int(datetime(2026, 1, 2, tzinfo=tz).timestamp() * 1000)
     d2 = int(datetime(2026, 1, 5, tzinfo=tz).timestamp() * 1000)
     d3 = int(datetime(2026, 1, 6, tzinfo=tz).timestamp() * 1000)
-    # Veteran fund: unit_nav ~1.0, cum_nav ~7.0 (huge historical dividends).
-    # Day 2: +2.0% normal gain (1.00 -> 1.02). Day 3: cash dividend of 0.12 -> unit_nav 0.91, true equityReturn = +1.0%.
     js_text = (
         "var Data_netWorthTrend = ["
         f'{{"x":{d1},"y":1.0000,"equityReturn":0.0,"unitMoney":""}},'
@@ -759,12 +714,10 @@ def test_parse_pingzhongdata_nav_uses_networth_total_return_and_is_min_date_inva
     )
     full_df = df_mod._parse_pingzhongdata_nav(js_text, "110005")
     assert len(full_df) == 3
-    # True +2.0% return (not diluted 7.02/7.00 - 1 = +0.286%!) and true +1.0% on dividend day
     assert abs(full_df.loc[1, "adj_return"] - 0.02) < 1e-6
     assert abs(full_df.loc[2, "adj_return"] - 0.01) < 1e-6
     assert abs(full_df.loc[2, "unit_nav"] - 0.91) < 1e-6
     assert abs(full_df.loc[2, "cum_nav"] - 7.03) < 1e-6
-    # Slicing by min_date preserves exact adj_nav anchor (invariant for incremental sync)
     sliced = df_mod._parse_pingzhongdata_nav(js_text, "110005", min_date=date(2026, 1, 5))
     assert len(sliced) == 2
     assert abs(sliced.loc[0, "adj_nav"] - full_df.loc[1, "adj_nav"]) < 1e-9
@@ -776,12 +729,10 @@ def test_peer_rep_resid_nnls_prevents_collinear_negative_leverage():
 
     rng = np.random.default_rng(7)
     base = rng.normal(0.0005, 0.015, 242)
-    # Two nearly collinear peers where peer1 has a slightly lower mean
     p1 = base + rng.normal(0.0, 0.0005, 242)
     p2 = base + rng.normal(-0.0002, 0.0005, 242)
     fund = 0.5 * base + 0.0001 + rng.normal(0.0, 0.001, 242)
     alpha_ann = compute_peer_rep_resid_nnls(fund, np.column_stack([p1, p2]))
-    # True alpha ~ 0.0001 * 242 = 0.0242 (bounded, no collinear blowup)
     assert -0.05 < alpha_ann < 0.10
 
 
@@ -792,9 +743,7 @@ def test_expected_nav_trade_date_waits_for_22h_settlement(tmp_path):
         encoding="utf-8",
     )
     tz = ZoneInfo("Asia/Shanghai")
-    # 17:30 on a trading day: A-shares closed, but public fund NAVs are not published yet -> expects previous trading day
     assert expected_nav_trade_date(datetime(2026, 3, 10, 17, 30, tzinfo=tz), cache_path=cache, allow_network=False) == date(2026, 3, 9)
-    # 22:05 on a trading day: fund NAVs settled -> expects today
     assert expected_nav_trade_date(datetime(2026, 3, 10, 22, 5, tzinfo=tz), cache_path=cache, allow_network=False) == date(2026, 3, 10)
 
 
@@ -804,7 +753,6 @@ def test_tracking_detail_nav_curve_aligns_with_entry_nav_date(tmp_path):
     init_duckdb(duck_p)
     init_sqlite(sql_p)
 
-    # T=2026-03-09 (first_rec_date), T+1=2026-03-10 (entry_nav_date), T+2=2026-03-11
     dcon = get_duckdb_connection(duck_p, read_only=False)
     try:
         dcon.executemany(
@@ -863,7 +811,6 @@ def test_control_center_llm_status_and_review_copy_export(tmp_path, monkeypatch)
     client = TestClient(create_app(sqlite_path=sql_p, duckdb_path=duck_p))
     assert client.post("/api/v1/auth/setup", json={"password": "strong-test-pass"}).status_code == 200
 
-    # Before config: clear notice that API key is missing
     html = client.get("/system").text
     assert "尚未填写 API Key" in html
 
@@ -882,7 +829,6 @@ def test_control_center_llm_status_and_review_copy_export(tmp_path, monkeypatch)
     assert "当前已生效" in html
     assert "已配置" in html
 
-    # Run rule-based review and verify copy-for-AI export exists in HTML and API
     rev = client.post("/api/v1/reviews/run", json={"lookback_days": 90, "use_llm": False})
     assert rev.status_code == 200
     rev_data = rev.json()
@@ -908,7 +854,6 @@ def test_control_center_llm_status_and_review_copy_export(tmp_path, monkeypatch)
     assert "rev-metrics" in html
 
 
-# ---------- audit fixes: weight bounds, missing tracked data, LLM guards ----------
 def test_weight_projection_and_register_validation(tmp_path):
     from src.evolution.slow_evolve import project_bounded_weights, register_evolution_candidate
 

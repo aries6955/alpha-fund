@@ -1,4 +1,4 @@
-"""Tests for OpenAI-compatible LLM client, periodic report audit, announcement semantic review, and daily briefing."""
+
 from __future__ import annotations
 
 from datetime import date, timedelta
@@ -29,7 +29,6 @@ from src.web.app import create_app
 from tests.test_v2_end_to_end import _seed_synthetic_test_dbs
 
 
-# ---------- 1. OpenAI-compatible client ----------
 def test_openai_compatible_url_normalization_and_env_precedence(monkeypatch):
     assert llm_client.build_chat_completions_url("https://api.deepseek.com") == "https://api.deepseek.com/v1/chat/completions"
     assert llm_client.build_chat_completions_url("https://api.openai.com/v1") == "https://api.openai.com/v1/chat/completions"
@@ -63,7 +62,6 @@ def test_openai_compatible_url_normalization_and_env_precedence(monkeypatch):
     assert conf.fast_model == "gpt-4o-mini"
     assert conf.reasoning_model == "gpt-4o-mini"
 
-    # LLM_API_KEY overrides OPENAI_API_KEY
     monkeypatch.setenv("LLM_API_KEY", "sk-generic-override")
     assert llm_client.get_llm_config().api_key == "sk-generic-override"
 
@@ -105,7 +103,6 @@ def test_extract_json_strips_think_and_fences_and_retries_400(monkeypatch):
     assert "response_format" not in calls[1] and "temperature" not in calls[1]
 
 
-# ---------- 2. Periodic report fetcher & incremental audit ----------
 def test_report_title_period_parsing_and_pdf_extraction():
     assert is_periodic_report_title("易方达蓝筹精选混合型证券投资基金2026年第3季度报告") is True
     assert is_periodic_report_title("易方达蓝筹精选混合型证券投资基金2026年第3季度报告提示性公告") is False
@@ -117,7 +114,6 @@ def test_report_title_period_parsing_and_pdf_extraction():
     excerpt = extract_report_key_sections(big_text, max_chars=400)
     assert "管理人报告" in excerpt and len(excerpt) <= 400
 
-    # Minimal valid PDF containing literal text "AlphaFundReport2026Q3"
     minimal_pdf = (
         b"%PDF-1.4\n"
         b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
@@ -177,7 +173,6 @@ def test_sync_quarterly_report_audits_caches_and_isolates_failures(tmp_path):
     assert res1["audited"] == 2 and res1["failed"] == 1 and res1["vetoed"] == 1
     assert llm_calls == ["000001", "000003"]
 
-    # Second run must hit SQLite cache and invoke LLM 0 times for already-audited funds
     res2 = sync_quarterly_report_audits(
         ["000001", "000003"],
         as_of_date=date(2026, 11, 2),
@@ -193,7 +188,6 @@ def test_sync_quarterly_report_audits_caches_and_isolates_failures(tmp_path):
     assert "000003" in veto_map and "000001" not in veto_map and "000001" in audit_map
 
 
-# ---------- 3. Announcement semantic second-review & FUND_RISK vetos/alerts ----------
 def test_announcement_semantic_review_clears_fp_adds_risk_and_caches(tmp_path):
     assert df_mod.is_ambiguous_or_risk_announcement_title("关于基金经理变更的公告") is True
     assert df_mod.is_ambiguous_or_risk_announcement_title("关于基金资产净值连续低于5000万元的提示性公告") is True
@@ -204,13 +198,9 @@ def test_announcement_semantic_review_clears_fp_adds_risk_and_caches(tmp_path):
     as_of = date(2026, 11, 10)
     raw_df = pd.DataFrame(
         [
-            # Rule matched CAP_LIMIT, but body says cap was RAISED from 10w to 500w -> LLM clears FP
             {"fund_code": "000001", "date": "2026-11-05", "event": "CAP_LIMIT", "title": "关于调整大额申购限额的公告", "art_id": "A1"},
-            # Candidate risk notice -> LLM confirms FUND_RISK (manager departure)
             {"fund_code": "000002", "date": "2026-11-06", "event": "REVIEW_CANDIDATE", "title": "关于基金经理变更的公告", "art_id": "A2"},
-            # Same-day event -> must be ignored (strict T+1 causality)
             {"fund_code": "000003", "date": "2026-11-10", "event": "REVIEW_CANDIDATE", "title": "关于基金经理离任公告", "art_id": "A3"},
-            # LLM fails on rule-matched CAP_LIMIT -> fail-closed keeps original rule event
             {"fund_code": "000004", "date": "2026-11-04", "event": "CAP_LIMIT", "title": "关于暂停大额申购公告", "art_id": "A4"},
         ]
     )
@@ -236,7 +226,7 @@ def test_announcement_semantic_review_clears_fp_adds_risk_and_caches(tmp_path):
                 reason_zh="原核心基金经理因个人原因离任。",
                 evidence_quote="解聘原基金经理并办理离任手续",
             )
-        return None  # simulate LLM error on 000004
+        return None  
 
     reviewed, stats = review_events_with_llm(
         raw_df,
@@ -250,10 +240,9 @@ def test_announcement_semantic_review_clears_fp_adds_risk_and_caches(tmp_path):
     ev_pairs = {(r["fund_code"], r["event"]) for _, r in reviewed.iterrows()}
     assert ("000001", "CAP_LIMIT") not in ev_pairs
     assert ("000002", "FUND_RISK") in ev_pairs
-    assert ("000003", "FUND_RISK") not in ev_pairs  # causal check
-    assert ("000004", "CAP_LIMIT") in ev_pairs  # fail-closed preserved
+    assert ("000003", "FUND_RISK") not in ev_pairs  
+    assert ("000004", "CAP_LIMIT") in ev_pairs  
 
-    # Second run hits SQLite cache for 000001 & 000002
     reviewed2, stats2 = review_events_with_llm(
         raw_df[raw_df["fund_code"].isin(["000001", "000002"])],
         as_of_date=as_of,
@@ -262,9 +251,8 @@ def test_announcement_semantic_review_clears_fp_adds_risk_and_caches(tmp_path):
         llm_auditor=fake_auditor,
     )
     assert stats2["cached"] == 2 and stats2["audited"] == 0
-    assert len(audit_calls) == 3  # no extra LLM calls
+    assert len(audit_calls) == 3  
 
-    # Verify FUND_RISK vetos candidate & emits RED alert on tracked fund
     risk_map = build_active_risk_event_map(reviewed2, as_of)
     assert "000002" in risk_map
     therm = ThermometerSnapshot("2026-11-10", "OFFENSIVE", 0.65, 0.01, 1.1, [])
@@ -282,7 +270,6 @@ def test_announcement_semantic_review_clears_fp_adds_risk_and_caches(tmp_path):
     assert any(a["alert_code"] == "ALERT_EVENT_RISK" for a in alerts)
 
 
-# ---------- 4. End-to-end daily_run + daily briefing + Web/Webhook ----------
 def test_end_to_end_with_llm_hooks_briefing_and_system_endpoints(tmp_path, monkeypatch):
     monkeypatch.setenv("ALLOW_WEB_SETUP", "1")
     monkeypatch.setenv("LLM_API_KEY", "sk-compat-key")
@@ -292,7 +279,6 @@ def test_end_to_end_with_llm_hooks_briefing_and_system_endpoints(tmp_path, monke
     duck_p, sql_p, dates = _seed_synthetic_test_dbs(tmp_path)
     last_dt = dates[-1]
 
-    # Mock LLM JSON response for daily briefing
     monkeypatch.setattr(
         "src.llm.daily_briefing.chat_completion_json",
         lambda *args, **kwargs: {
@@ -318,12 +304,10 @@ def test_end_to_end_with_llm_hooks_briefing_and_system_endpoints(tmp_path, monke
     assert res["daily_briefing"]["used_llm"] is True
     assert res["daily_briefing"]["model_name"] == "gpt-4o-mini"
 
-    # Webhook card includes the generated AI briefing
     _, card_md = build_daily_card(res)
     assert "AI 简报" in card_md and "稳健" not in card_md or "今日市场温度平稳" in card_md
     assert "今日市场温度平稳" in card_md
 
-    # Verify stored briefing & Web UI + Admin /system/test-llm endpoint
     stored = load_daily_briefing(str(last_dt), sqlite_path=sql_p)
     assert stored is not None and stored["used_llm"] is True
 
@@ -337,7 +321,6 @@ def test_end_to_end_with_llm_hooks_briefing_and_system_endpoints(tmp_path, monke
     vetos = client.get("/api/v1/vetos").json()
     assert any(v["fund_code"] == "000002" and v["veto_reason"] == "EVENT_LLM_RISK" for v in vetos)
 
-    # Admin auth + integration status + test-llm
     assert client.post("/api/v1/auth/setup", json={"password": "strong-test-pass"}).status_code == 200
     integ = client.get("/api/v1/system/integration-status").json()
     assert integ["llm_configured"] is True
@@ -351,7 +334,6 @@ def test_end_to_end_with_llm_hooks_briefing_and_system_endpoints(tmp_path, monke
     assert "OpenAI 兼容 AI" in client.get("/system").text
 
 
-# ---------- 5. Control Center LLM config card: fetch models & persist ----------
 def test_control_center_llm_config_card_fetch_models_and_persist(tmp_path, monkeypatch):
     monkeypatch.setenv("ALLOW_WEB_SETUP", "1")
     for k in (
@@ -387,7 +369,6 @@ def test_control_center_llm_config_card_fetch_models_and_persist(tmp_path, monke
 
     monkeypatch.setattr("src.llm.client.requests.get", fake_get)
 
-    # Fetch model list using typed Base URL + API Key (not yet saved)
     r = client.post(
         "/api/v1/system/llm-models",
         json={"base_url": "https://api.example.com/v1", "api_key": "sk-typed"},
@@ -399,13 +380,11 @@ def test_control_center_llm_config_card_fetch_models_and_persist(tmp_path, monke
     assert captured["headers"]["Authorization"] == "Bearer sk-typed"
     assert captured["timeout"] <= 10
 
-    # Invalid Base URL rejected
     assert client.post(
         "/api/v1/system/llm-config",
         json={"base_url": "ftp://bad", "fast_model": "m"},
     ).status_code == 400
 
-    # Save config, then save again with blank key: key must be preserved
     r = client.post(
         "/api/v1/system/llm-config",
         json={
@@ -439,11 +418,9 @@ def test_control_center_llm_config_card_fetch_models_and_persist(tmp_path, monke
     assert integ["llm_api_key_configured"] is True
     assert integ["llm_saved"] is True
 
-    # Fetching models with blank fields falls back to saved key
     r = client.post("/api/v1/system/llm-models", json={"base_url": "", "api_key": ""})
     assert r.json()["ok"] is True
     assert captured["headers"]["Authorization"] == "Bearer sk-saved"
 
-    # Saved config appears in system logs with LLM category
     logs = client.get("/api/v1/system/logs").json()
     assert any(x["category"] == "LLM" for x in logs)

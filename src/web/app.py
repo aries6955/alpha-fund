@@ -1,4 +1,4 @@
-"""FastAPI Web Application factory + 4 plain-Chinese AmberFund Plan-B Workbench Pages + Admin Gate."""
+
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
@@ -47,7 +47,7 @@ _ALLOWED_DATE_TABLES = {"daily_recommendations", "veto_audit_log"}
 
 
 def _run_embedded_scheduler() -> None:
-    """Daily scheduler loop embedded in the web container (single-container deployment)."""
+    
     from src.pipeline.scheduler import run_scheduler_loop
 
     limit = int(os.getenv("DAILY_RUN_LIMIT", "0"))
@@ -76,7 +76,7 @@ def _list_available_dates(sqlite_path: Path, table: str, limit: int = 30) -> lis
 
 
 def _get_veto_reason_stats(sqlite_path: Path, trade_date: str | None) -> tuple[int, list[dict[str, object]]]:
-    """Aggregate full-table veto counts by reason (never truncated by page/API list limits)."""
+    
     if not trade_date:
         return 0, []
     con = get_sqlite_connection(sqlite_path)

@@ -1,4 +1,4 @@
-"""Daily End-to-End Recommendation & Turning-Point Alert Pipeline (v2.0)."""
+
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
@@ -52,22 +52,14 @@ def run_daily_engine(
     min_latest_nav_coverage: float = 0.85,
     cancel_check: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """
-    Execute the complete v2.0 daily recommendation & tracked-fund turning-point alert pipeline:
-    1. Load real NAV & sector index history from DuckDB + metadata from SQLite
-    2. Filter strict active equity universe + causal 242d vol >= 12%
-    3. Compute S7 Market Thermometer + Guoxin 4-indicator sector crowding
-    4. Compute Comp3 cross-section using active Layer 4 weights
-    5. Apply 4 hard vetos + LLM quarterly audit -> persist Top-3 recommendations & veto logs
-    6. Update tracked_funds watchlist & emit turning-point / redemption alerts
-    """
+    
     init_duckdb(duckdb_path)
     init_sqlite(sqlite_path)
     if cancel_check is not None:
         cancel_check()
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    dcon = get_duckdb_connection(duckdb_path, read_only=True)  # read-only: never block web readers
+    dcon = get_duckdb_connection(duckdb_path, read_only=True)  
     try:
         nav_raw = dcon.execute(
             "SELECT fund_code, trade_date, adj_nav FROM fund_nav_daily ORDER BY fund_code, trade_date"
@@ -111,14 +103,11 @@ def run_daily_engine(
         if is_clean_active_equity_name(fn, ft):
             clean_meta_codes.add(fc)
 
-    # Keep all clean active equity funds PLUS active tracked funds in raw NAV matrix for tracking/alerting,
-    # while restricting the Comp3 recommendation universe strictly to clean_meta_codes.
     if clean_meta_codes:
         keep_nav_codes = clean_meta_codes | active_tracked_set
         nav_raw = nav_raw[nav_raw["fund_code"].isin(keep_nav_codes)]
 
     f_nav_raw = nav_raw.pivot(index="trade_date", columns="fund_code", values="adj_nav").sort_index()
-    # Drop funds whose last real NAV is stale (ffill would otherwise fake a flat, low-vol series).
     newest_obs = f_nav_raw.index.max()
     last_obs = f_nav_raw.apply(lambda s: s.last_valid_index())
     fresh_cols = [
@@ -129,7 +118,6 @@ def run_daily_engine(
     ]
     f_nav = f_nav_raw[fresh_cols].ffill()
     valid_cols = [c for c in f_nav.columns if f_nav[c].notna().mean() >= 0.85]
-    # NOTE: no bfill — back-filling leading gaps would inject fake zero returns (biasing vol/Comp3).
     f_nav = f_nav[valid_cols]
 
     eq_sectors = [sc for sc in SECTOR_CODES if sc != BOND_PROXY_CODE]
@@ -151,7 +139,6 @@ def run_daily_engine(
     latest_date = dates[-1]
     latest_date_str = str(latest_date)
 
-    # Strict fail-closed alignment & completeness gate on latest_date (never deliver recommendations on broken data)
     missing_sec_latest = [
         str(c)
         for c in eq_sectors
@@ -172,10 +159,8 @@ def run_daily_engine(
             f"({latest_nav_coverage:.1%} < {min_latest_nav_coverage:.0%})，已拒绝交付推荐。"
         )
 
-    # Layer 0: Causal 242d vol >= 12% pseudo-bond filter
     elig_mask, vol_242 = filter_high_equity_by_causal_vol(f_ret, min_ann_vol=0.12, window=242, min_periods=120)
     eligible_codes = [c for c in elig_mask.index if bool(elig_mask[c])]
-    # Require a complete trailing window AND a real (non-ffilled) NAV on latest_date so no fund gets a fake 0% return.
     full_window = f_nav.iloc[-242:].notna().all()
     eligible_codes = [
         c for c in eligible_codes if bool(full_window.get(c, False)) and bool(raw_latest_notna.get(c, False))
@@ -204,7 +189,6 @@ def run_daily_engine(
                 "evolution_version": evo["version_id"],
             }
 
-    # Guoxin 4-indicator sector crowding on latest date
     overheated_sectors: set[str] = set()
     for sc in sec_close.columns:
         sub = idx_raw[idx_raw["index_code"] == sc].set_index("trade_date").reindex(dates).ffill().reset_index()
@@ -213,11 +197,8 @@ def run_daily_engine(
         if not cdf.empty and bool(cdf["is_overheated"].iloc[-1]):
             overheated_sectors.add(sc)
 
-    # Layer 1: S7 Market Thermometer (display only)
     thermometer = compute_market_thermometer(sec_close, bm_df, overheated_sectors=list(overheated_sectors))
 
-    # Layer 2: Comp3 cross-section using active Layer 4 weights
-    # Build regression basis: 17 equity sectors + broad-market/style ETFs (or CSI 300 benchmark fallback)
     weights = (float(evo["w_fit_etf"]), float(evo["w_peer_resid"]), float(evo["w_inv_dda"]))
     basis_parts: list[pd.DataFrame] = [sec_ret]
     broad_df = idx_raw[idx_raw["index_code"].isin(BROAD_STYLE_CODES)]
@@ -242,7 +223,6 @@ def run_daily_engine(
         window=242,
     )
 
-    # Persist Comp3 snapshot to DuckDB (atomic transaction)
     if not comp3_df.empty:
         save_df = comp3_df.reset_index().copy()
         save_df.insert(0, "trade_date", latest_date)
@@ -274,14 +254,12 @@ def run_daily_engine(
     if cancel_check is not None:
         cancel_check()
 
-    # Layer 3: Hard Vetos + LLM Quarterly Audits
     unverified_codes: set[str] = set()
     event_failed_cnt = 0
     skip_n = max(1, int(0.05 * len(comp3_df))) if len(comp3_df) >= 10 else 0
     base_cands: list[str] = []
     if not comp3_df.empty:
         base_cands = comp3_df.index[: max(60, skip_n + 160)].astype(str).tolist()
-        # Also include top stabilized resilient candidates in the 5%-20% zone so deep bear-market winners get full JJGG checks
         zone_end = max(len(base_cands), int(0.20 * len(comp3_df)))
         extra_stab: list[str] = []
         if zone_end > len(base_cands):
@@ -318,10 +296,8 @@ def run_daily_engine(
                 f"公告接口失败率过高 ({event_failed_cnt}/{len(target_codes)})，限购/自购否决无法可靠执行，已中止以避免静默失效。"
             )
         unverified_codes = failed_codes & set(cand_codes)
-        # Fail-closed: only funds whose announcements were fetched and succeeded are eligible to pass selection
         verified_codes = set(cand_codes) - unverified_codes
 
-    # Optional LLM semantic second-review on complex/risk announcements (never blocks pipeline on failure)
     ev_ref_date = event_as_of_date or latest_date
     event_audit_stats: dict[str, Any] = {"skipped": True}
     if event_reviewer is not None and events_df is not None:
@@ -346,8 +322,6 @@ def run_daily_engine(
                     f"最新规模 {aum_val / 1e8:.2f} 亿元 (< {MIN_FUND_AUM_CNY / 1e8:.2f} 亿元)，流动性与清盘风险偏高"
                 )
 
-    # Incremental Stage-1 periodic report audit runs AFTER deterministic vetos so LLM budget is spent
-    # strictly on surviving Top candidates + ACTIVE tracked funds (never wasted on already-vetoed funds).
     report_audit_stats: dict[str, Any] = {"skipped": True}
     audited_in_run: set[str] = set()
     all_audit_failure_reasons: dict[str, str] = {}
@@ -382,7 +356,6 @@ def run_daily_engine(
             report_audit_stats = report_auditor(priority_report_codes, ev_ref_date) or {}
             if isinstance(report_audit_stats, dict):
                 all_audit_failure_reasons.update(report_audit_stats.get("failure_reasons") or {})
-                # Only mark codes actually attempted/processed so codes skipped by max_new_audits can still be backfilled
                 if any(k in report_audit_stats for k in ("attempted_codes", "no_report_codes", "failed_codes")):
                     audited_in_run.update(report_audit_stats.get("attempted_codes") or [])
                     audited_in_run.update(report_audit_stats.get("no_report_codes") or [])
@@ -412,8 +385,6 @@ def run_daily_engine(
         verified_codes=verified_codes,
     )
 
-    # Guarantee Top-3 audit backfill: if any chosen Top-3 fund still lacks an audit, audit it now
-    # (and re-select if it triggers a newly discovered LLM quarterly report veto).
     if report_auditor is not None and recs:
         for _ in range(3):
             missing_rec_codes = [
@@ -457,11 +428,9 @@ def run_daily_engine(
         if isinstance(report_audit_stats, dict) and all_audit_failure_reasons:
             report_audit_stats["failure_reasons"] = all_audit_failure_reasons
 
-    # Persist to SQLite: thermometer, recommendations, vetos, tracked_funds, turning_point_alerts
     scon = get_sqlite_connection(sqlite_path)
     all_alerts: list[dict[str, Any]] = []
     try:
-        # Reset & update eligibility & vol in fund_meta
         scon.execute("UPDATE fund_meta SET is_eligible = 0")
         for fc in f_nav.columns:
             v = float(vol_242.get(fc, np.nan))
@@ -478,7 +447,6 @@ def run_daily_engine(
                 (fc, fund_names.get(fc, fc), el, None if not np.isfinite(v) else round(v, 4), now_iso),
             )
 
-        # Save market thermometer
         scon.execute(
             """
             INSERT INTO market_thermometer
@@ -502,7 +470,6 @@ def run_daily_engine(
             ),
         )
 
-        # Compute consecutive days from previous trade date
         prev_row = scon.execute(
             "SELECT MAX(trade_date) AS dt FROM daily_recommendations WHERE trade_date < ?",
             (latest_date_str,),
@@ -549,7 +516,6 @@ def run_daily_engine(
                     now_iso,
                 ),
             )
-            # Auto-enroll into tracked_funds watchlist
             cur_nav = float(f_nav[fc].iloc[-1])
             existing_tf = scon.execute("SELECT * FROM tracked_funds WHERE fund_code = ?", (fc,)).fetchone()
             if existing_tf is None:
@@ -583,7 +549,6 @@ def run_daily_engine(
                     (latest_date_str, new_cnt, now_iso, fc),
                 )
 
-        # Persist veto audit logs
         scon.execute("DELETE FROM veto_audit_log WHERE trade_date = ?", (latest_date_str,))
         for vl in veto_logs:
             scon.execute(
@@ -603,7 +568,6 @@ def run_daily_engine(
                 ),
             )
 
-        # Refresh ALL ACTIVE tracked funds & emit turning-point / redemption alerts
         scon.execute("DELETE FROM turning_point_alerts WHERE trade_date = ?", (latest_date_str,))
         active_tracked = scon.execute("SELECT * FROM tracked_funds WHERE status = 'ACTIVE'").fetchall()
         bm_close = bm_df["close"].astype(float)
@@ -612,7 +576,6 @@ def run_daily_engine(
             tr_d = dict(tr)
             fc = tr_d["fund_code"]
             first_dt = pd.to_datetime(tr_d["first_rec_date"]).date()
-            # Strictly verify a REAL (non-ffilled) NAV exists on latest_date in f_nav_raw
             has_latest_nav = (
                 fc in f_nav_raw.columns
                 and latest_date in f_nav_raw.index
@@ -622,7 +585,6 @@ def run_daily_engine(
                 raw_series = f_nav_raw[fc].dropna()
                 cur_nav = float(f_nav_raw.loc[latest_date, fc])
                 first_nav = tr_d.get("first_rec_nav") or cur_nav
-                # Signal at close T is only actionable at T+1: rebase the entry NAV to the first NAV after first_rec_date.
                 entry_dt_str = tr_d.get("entry_nav_date")
                 if not entry_dt_str:
                     later = [d for d in raw_series.index if d > first_dt and d <= latest_date]
@@ -635,7 +597,6 @@ def run_daily_engine(
                                 (first_nav, entry_dt_str, fc),
                             )
                 else:
-                    # Keep first_rec_nav synchronized if DuckDB adj_nav was retroactively realigned (e.g. split/dividend)
                     e_dt = pd.to_datetime(entry_dt_str).date()
                     if e_dt in raw_series.index:
                         db_entry_nav = float(raw_series.loc[e_dt])
@@ -651,7 +612,6 @@ def run_daily_engine(
                             )
                 cum_ret = (cur_nav / first_nav - 1.0) if (cur_nav and first_nav and first_nav > 0) else 0.0
 
-                # CSI 300 return over same window
                 bm_base_dt = pd.to_datetime(entry_dt_str).date() if entry_dt_str else first_dt
                 bm_idx = bm_close.index.searchsorted(bm_base_dt, side="left")
                 bm_base = float(bm_close.iloc[min(bm_idx, len(bm_close) - 1)])
@@ -723,7 +683,6 @@ def run_daily_engine(
 
     if cancel_check is not None:
         cancel_check()
-    # Presentation-only plain-Chinese daily briefing (never alters recommendations or outputs position sizing)
     daily_briefing = generate_and_save_daily_briefing(
         trade_date=latest_date_str,
         thermometer=thermometer,

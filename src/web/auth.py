@@ -1,4 +1,4 @@
-"""Lightweight admin password & signed-cookie session protection for /system and mutating APIs."""
+
 from __future__ import annotations
 
 from collections import defaultdict, deque
@@ -23,7 +23,6 @@ _PBKDF2_ITERS = 200_000
 _RUNTIME_SECRET = secrets.token_hex(32)
 _log = logging.getLogger(__name__)
 
-# Placeholder / trivially weak values that must never count as a configured admin password.
 PLACEHOLDER_PASSWORDS = frozenset(
     {"change-me-strong-password", "changeme", "change-me", "password", "admin", "123456", "12345678"}
 )
@@ -31,7 +30,7 @@ _warned_placeholder = False
 
 
 def _env_password() -> str:
-    """ADMIN_PASSWORD from env, or '' when unset or still a placeholder value."""
+    
     global _warned_placeholder
     pw = (ADMIN_PASSWORD or "").strip()
     if pw and pw.lower() in PLACEHOLDER_PASSWORDS:
@@ -43,12 +42,12 @@ def _env_password() -> str:
 
 
 def web_setup_allowed() -> bool:
-    """First-time password setup over HTTP is disabled unless explicitly enabled (ALLOW_WEB_SETUP=1)."""
+    
     return os.getenv("ALLOW_WEB_SETUP", "0") == "1"
 
 
 class LoginRateLimiter:
-    """In-memory sliding-window failed-login limiter (per client key + one global cap)."""
+    
 
     def __init__(
         self,
@@ -84,7 +83,7 @@ class LoginRateLimiter:
             self._fails.pop(oldest_k, None)
 
     def retry_after(self, key: str) -> int:
-        """Seconds to wait if locked out, else 0."""
+        
         now = time.time()
         with self._lock:
             dq = self._fails.get(key)
@@ -120,8 +119,7 @@ login_limiter = LoginRateLimiter()
 
 
 def _get_signing_key(sqlite_path: Path) -> bytes:
-    """Derive HMAC key incorporating both optional ADMIN_SESSION_SECRET and active password fingerprint
-    so changing the admin password automatically invalidates all older session cookies."""
+    
     db_hash = _get_db_password_hash(sqlite_path)
     pw_fp = db_hash or _env_password() or ""
     if ADMIN_SESSION_SECRET:
@@ -164,7 +162,7 @@ def _verify_hash(password: str, stored: str) -> bool:
 
 
 def get_auth_source(sqlite_path: Path) -> str:
-    """Return 'env' | 'db' | 'none'. A password changed from the web (stored in DB) overrides ADMIN_PASSWORD."""
+    
     if _get_db_password_hash(sqlite_path):
         return "db"
     if _env_password():
@@ -244,7 +242,7 @@ def is_admin_authenticated(request: Request, sqlite_path: Path) -> bool:
 
 
 def require_admin(request: Request) -> None:
-    """FastAPI guard for admin endpoints. Strict once a password is configured (env or DB)."""
+    
     sqlite_path = Path(request.app.state.sqlite_path)
     if not is_password_configured(sqlite_path):
         raise HTTPException(status_code=403, detail="请先前往控制中心设置管理密码后再执行管理操作。")

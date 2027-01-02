@@ -1,4 +1,4 @@
-"""Human-in-the-loop AI & Rule-Based Project Review / Post-Mortem Engine (v2.1)."""
+
 from __future__ import annotations
 
 import argparse
@@ -96,7 +96,7 @@ def _dedupe_events_with_cooldown(
     key_fields: tuple[str, ...],
     horizon_fn,
 ) -> list[dict[str, Any]]:
-    """Collapse repeated daily rows for the same entity/event within its forward horizon cooldown."""
+    
     sorted_rows = sorted(rows, key=lambda r: (str(r.get("trade_date") or ""), str(r.get("fund_code") or "")))
     last_seen: dict[tuple[Any, ...], date] = {}
     deduped: list[dict[str, Any]] = []
@@ -118,7 +118,7 @@ def _load_bm_and_subset_nav(
     fund_codes: list[str],
     min_date: date | None,
 ) -> tuple[pd.Series, pd.DataFrame]:
-    """Memory-safe loader: fetch only benchmark + specific fund codes from `min_date` onward."""
+    
     if not duckdb_path.exists() or not fund_codes:
         return pd.Series(dtype=float), pd.DataFrame()
     dcon = get_duckdb_connection(duckdb_path, read_only=True)
@@ -166,11 +166,7 @@ def _causal_forward_outcome(
     signal_dt: date,
     horizon_td: int,
 ) -> tuple[float, float, float] | None:
-    """
-    Strictly causal T+1 close -> T+1+horizon close return, excess vs CSI 300, and max drawdown from entry.
-    Returns (fund_ret, excess_ret, max_dd) or None if the forward window has not matured yet.
-    """
-    # Signal generated after close of T executes at T+1 close NAV (first real NAV strictly after signal_dt).
+    
     entry_idx = int(f_s.index.searchsorted(signal_dt, side="right"))
     exit_idx = entry_idx + horizon_td
     if exit_idx >= len(f_s):
@@ -204,11 +200,7 @@ def _compute_counterfactual_vetos(
     veto_rows: list[dict[str, Any]],
     default_horizon_td: int = 20,
 ) -> dict[str, Any]:
-    """
-    Compare realized forward excess return of vetoed funds vs CSI 300 (strictly causal T+1 entry).
-    - Deduplicates repeated daily logs per (fund_code, veto_reason) within its horizon cooldown.
-    - Uses empirically matched horizons per veto reason (10d crowding, 20d cap_limit, 40d self_buy).
-    """
+    
     if not veto_rows or not duckdb_path.exists():
         return {"evaluated_count": 0, "raw_log_count": len(veto_rows), "horizon_td": default_horizon_td, "unique_event_mode": True, "by_reason": {}}
 
@@ -268,10 +260,7 @@ def _compute_counterfactual_alerts(
     alert_rows: list[dict[str, Any]],
     default_horizon_td: int = 20,
 ) -> dict[str, Any]:
-    """
-    Evaluate turning-point alert effectiveness: after a RED/YELLOW alert fires at close T,
-    measure realized T+1 -> T+1+H fund return, excess vs CSI 300, and max drawdown (deduplicated).
-    """
+    
     if not alert_rows or not duckdb_path.exists():
         return {"evaluated_count": 0, "unique_event_count": 0, "raw_log_count": len(alert_rows), "by_severity": {}, "by_code": {}}
 
@@ -353,10 +342,7 @@ def _compute_rec_forward_performance(
     rec_rows: list[dict[str, Any]],
     horizons: tuple[int, ...] = (20, 60),
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """
-    Evaluate fixed-horizon T+1 forward performance of recommendations (deduplicated per fund with 20d cooldown)
-    and aggregate performance attribution by `evolution_version`.
-    """
+    
     empty_h = {
         f"{h}d": {
             "horizon_td": h,
@@ -451,10 +437,7 @@ def _compute_factor_ic_multi(
     horizons: tuple[int, ...] = (20, 60, 120),
     max_eval_dates: int = 60,
 ) -> dict[str, dict[str, Any]]:
-    """
-    Memory-safe multi-horizon Rank IC diagnostics directly via DuckDB SQL joins (never loads full fund_nav_daily).
-    Computes both all-date mean IC and strictly non-overlapping independent-period mean IC & ICIR.
-    """
+    
     cols = ["z_fit_etf", "z_peer_resid", "z_inv_dda", "comp3_score"]
 
     def _empty(h: int) -> dict[str, Any]:
@@ -502,16 +485,14 @@ def _compute_factor_ic_multi(
         nav_dates = pd.Index([pd.to_datetime(d).date() for d in nav_dates_df["trade_date"]]).sort_values()
 
         for h in horizons:
-            all_pairs: list[tuple[date, date, date, int]] = []  # (score_date, entry_date, fwd_date, entry_pos)
+            all_pairs: list[tuple[date, date, date, int]] = []  
             for dt in sc_dates:
-                # Strictly causal T+1 close execution -> T+1+H close
                 pos0 = int(nav_dates.searchsorted(dt, side="right"))
                 if pos0 + h < len(nav_dates):
                     all_pairs.append((dt, nav_dates[pos0], nav_dates[pos0 + h], pos0))
             if not all_pairs:
                 continue
 
-            # Greedily select strictly non-overlapping independent periods (spaced >= h trading days apart)
             indep_score_dates: set[date] = set()
             last_pos = -10**9
             for s_dt, _e_dt, _f_dt, pos0 in all_pairs:
@@ -519,7 +500,6 @@ def _compute_factor_ic_multi(
                     indep_score_dates.add(s_dt)
                     last_pos = pos0
 
-            # Cap evaluated dates to bound memory on 1C2G VPS (always preserving all independent anchor dates)
             if len(all_pairs) > max_eval_dates:
                 indep_list = [p for p in all_pairs if p[0] in indep_score_dates]
                 other_list = [p for p in all_pairs if p[0] not in indep_score_dates]
@@ -613,12 +593,12 @@ def _compute_factor_ic_diagnostics(
     period_start: str | None,
     horizon_td: int = 20,
 ) -> dict[str, Any]:
-    """Single-horizon wrapper preserved for backward compatibility."""
+    
     return _compute_factor_ic_multi(duckdb_path, period_start, horizons=(horizon_td,))[f"{horizon_td}d"]
 
 
 def _load_prior_decisions(con, limit: int = 3) -> list[dict[str, Any]]:
-    """Fetch recent human-decided review records so subsequent reviews respect prior decisions."""
+    
     rows = con.execute(
         """
         SELECT review_id, created_at, overall_verdict, user_decision, user_note, report_json
@@ -651,7 +631,7 @@ def build_review_snapshot(
     sqlite_path: Path | str = SQLITE_PATH,
     lookback_days: int = 90,
 ) -> dict[str, Any]:
-    """Build a strictly factual, period-aligned, memory-safe diagnostic snapshot from SQLite & DuckDB."""
+    
     init_sqlite(sqlite_path)
     duck_p = Path(duckdb_path)
     con = get_sqlite_connection(sqlite_path)
@@ -719,7 +699,6 @@ def build_review_snapshot(
     alert_severity_dist = dict(Counter(str(r.get("severity") or "YELLOW").upper() for r in alert_rows))
     regime_dist = dict(Counter(str(r["regime"]) for r in therm_rows))
 
-    # Period-filtered tracked cohort so switching 30d/90d/180d/all reflects the selected lookback window
     if period_start is not None:
         period_tracked = [r for r in tracked_rows if str(r["fund_code"]) in unique_rec_set]
     else:
@@ -817,7 +796,7 @@ def build_review_snapshot(
 
 
 def generate_rule_based_review(snapshot: dict[str, Any]) -> ProjectReviewSchema:
-    """Deterministic, statistically honest fallback review when no LLM API key is configured."""
+    
     sample_days = int(snapshot["sample_days"])
     elig = int(snapshot["eligible_fund_count"])
     perf = snapshot["performance"]
@@ -907,7 +886,6 @@ def generate_rule_based_review(snapshot: dict[str, Any]) -> ProjectReviewSchema:
             )
         )
     else:
-        # Prefer fixed-horizon 20d/60d excess if enough matured recommendations exist, else window tracked excess
         fh = perf.get("fixed_horizon") or {}
         fh60 = fh.get("60d") or {}
         fh20 = fh.get("20d") or {}
@@ -934,7 +912,6 @@ def generate_rule_based_review(snapshot: dict[str, Any]) -> ProjectReviewSchema:
         else:
             verdict = "WATCH"
 
-        # Prefer longer non-overlapping IC horizon (120d -> 60d -> 20d) to avoid overlapping-window false alarms
         chosen_h_key = None
         min_indep_req = 4
         for hk, req_n in (("120d", 3), ("60d", 4), ("20d", 6)):
@@ -1001,7 +978,6 @@ def generate_rule_based_review(snapshot: dict[str, Any]) -> ProjectReviewSchema:
                         )
                     )
 
-        # Evaluate turning-point RED alert effectiveness (P1)
         red_al = (alert_cf.get("by_severity") or {}).get("RED")
         if red_al and int(red_al.get("count") or 0) >= 3:
             r_ex = float(red_al["avg_excess_pct"])
@@ -1098,7 +1074,7 @@ def run_and_save_project_review(
     lookback_days: int = 90,
     use_llm: bool = True,
 ) -> dict[str, Any]:
-    """Generate a real diagnostic review (LLM when configured, otherwise honest rule-based fallback) and persist it."""
+    
     init_sqlite(sqlite_path)
     snapshot = build_review_snapshot(duckdb_path=duckdb_path, sqlite_path=sqlite_path, lookback_days=lookback_days)
 
@@ -1175,7 +1151,7 @@ def _label_alert_code(code: str) -> str:
 
 
 def format_review_for_ai(review: dict[str, Any]) -> str:
-    """Render a saved review as a plain-Chinese report + copy-paste AI audit prompt."""
+    
     report = review.get("report") or {}
     snap = review.get("metrics") or {}
     perf = snap.get("performance") or {}

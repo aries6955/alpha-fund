@@ -1,4 +1,4 @@
-"""Pydantic v2 API request & response schemas for alpha-fund-engine v2.0 Web API."""
+
 from __future__ import annotations
 
 from typing import Literal

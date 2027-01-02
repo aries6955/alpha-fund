@@ -1,4 +1,4 @@
-"""Unified lightweight OpenAI-compatible Chat Completions HTTP client (requests-only, low RSS)."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -38,7 +38,7 @@ class LLMConfig:
 
 
 def load_saved_llm_config(sqlite_path: Path | str | None = None) -> dict[str, str]:
-    """Read LLM settings saved from the Control Center (app_settings key 'llm_config')."""
+    
     path = Path(sqlite_path) if sqlite_path else Path(cfg.SQLITE_PATH)
     if not path.exists():
         return {}
@@ -93,7 +93,7 @@ def get_llm_config(
     timeout_sec: float | None = None,
     sqlite_path: Path | str | None = None,
 ) -> LLMConfig:
-    """Resolve OpenAI-compatible LLM settings: explicit args > Control Center saved settings > env > src.config."""
+    
     saved = load_saved_llm_config(sqlite_path)
     resolved_key = (
         api_key
@@ -165,7 +165,7 @@ def is_llm_configured(sqlite_path: Path | str | None = None) -> bool:
 
 
 def build_chat_completions_url(base_url: str) -> str:
-    """Normalize any OpenAI-compatible base URL into its /chat/completions endpoint."""
+    
     url = (base_url or "").strip().rstrip("/")
     if not url:
         return "https://api.deepseek.com/v1/chat/completions"
@@ -177,7 +177,7 @@ def build_chat_completions_url(base_url: str) -> str:
 
 
 def build_models_url(base_url: str) -> str:
-    """Normalize any OpenAI-compatible base URL into its /models endpoint."""
+    
     endpoint = build_chat_completions_url(base_url)
     return endpoint[: -len("/chat/completions")] + "/models"
 
@@ -209,7 +209,7 @@ def list_llm_models(
     api_key: str | None = None,
     sqlite_path: Path | str | None = None,
 ) -> tuple[bool, list[str], str]:
-    """Fetch available model IDs from an OpenAI-compatible /models endpoint (timeout <= 10s)."""
+    
     conf = get_llm_config(base_url=base_url, api_key=api_key, sqlite_path=sqlite_path)
     resolved_base = (base_url if base_url is not None else conf.base_url).strip()
     resolved_key = (api_key if api_key is not None else conf.api_key).strip()
@@ -230,12 +230,12 @@ def list_llm_models(
 
 
 def strip_think_tags(text: str) -> str:
-    """Remove <think>...</think> reasoning traces returned by some OpenAI-compatible models."""
+    
     return _THINK_TAG_RE.sub("", text or "").strip()
 
 
 def extract_json_object(text: str) -> dict[str, Any]:
-    """Extract and parse the first valid JSON object from an LLM text response."""
+    
     cleaned = strip_think_tags(text)
     if not cleaned:
         raise ValueError("Empty LLM response")
@@ -316,10 +316,7 @@ def chat_completion(
     api_key: str | None = None,
     base_url: str | None = None,
 ) -> str | None:
-    """
-    Call any OpenAI-compatible /chat/completions API safely.
-    Degrades gracefully (returns None) on missing credentials, network errors, or provider incompatibilities.
-    """
+    
     conf = get_llm_config(api_key=api_key, base_url=base_url, timeout_sec=timeout)
     if not conf.api_key:
         return None
@@ -340,13 +337,11 @@ def chat_completion(
 
     try:
         resp = _post_chat_completions(endpoint, conf.api_key, body, conf.timeout_sec)
-        # Retry once briefly on transient 429 / 5xx rate limits or gateway blips
         if resp.status_code in (429, 502, 503, 504):
             import time as _time
 
             _time.sleep(1.5)
             resp = _post_chat_completions(endpoint, conf.api_key, body, conf.timeout_sec)
-        # Some OpenAI-compatible endpoints / reasoning models reject response_format or temperature with 400/422.
         if resp.status_code in (400, 422) and ("response_format" in body or "temperature" in body):
             fallback_body = {k: v for k, v in body.items() if k not in {"response_format", "temperature"}}
             resp = _post_chat_completions(endpoint, conf.api_key, fallback_body, conf.timeout_sec)
@@ -369,7 +364,7 @@ def chat_completion_json(
     api_key: str | None = None,
     base_url: str | None = None,
 ) -> dict[str, Any] | None:
-    """Call OpenAI-compatible Chat Completions and parse a JSON object response."""
+    
     content = chat_completion(
         messages,
         model=model,
@@ -397,7 +392,7 @@ def test_llm_connection(
     model: str | None = None,
     sqlite_path: Path | str | None = None,
 ) -> tuple[bool, str]:
-    """Perform a minimal connectivity probe against the configured OpenAI-compatible API."""
+    
     conf = get_llm_config(api_key=api_key, base_url=base_url, sqlite_path=sqlite_path)
     if not conf.api_key:
         return False, "尚未配置 LLM API Key（LLM_API_KEY / OPENAI_API_KEY / DEEPSEEK_API_KEY）。"

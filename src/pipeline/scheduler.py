@@ -1,4 +1,4 @@
-"""Lightweight stdlib daily scheduler for Docker/VPS (skips A-share non-trading days)."""
+
 from __future__ import annotations
 
 import argparse
@@ -38,7 +38,7 @@ def next_run_datetime(hour: int, minute: int, now: datetime | None = None) -> da
 
 
 def _poll_web_jobs() -> None:
-    """Execute a sync request queued from the web control center (web never runs heavy jobs itself)."""
+    
     global _IN_WEB_JOB
     if _IN_WEB_JOB or _STOP:
         return
@@ -58,7 +58,7 @@ def _stop_check() -> None:
 
 
 def _retry_aware_sleep(seconds: float) -> None:
-    """Sleep during scheduled retry backoffs while staying responsive to SIGTERM and web-triggered jobs."""
+    
     remaining = max(0.0, float(seconds))
     poll_elapsed = 0.0
     while remaining > 0 and not _STOP:
