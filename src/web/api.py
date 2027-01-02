@@ -32,7 +32,12 @@ from src.evolution.ai_reviewer import (
     run_and_save_project_review,
     update_review_decision,
 )
-from src.evolution.slow_evolve import project_bounded_weights, register_evolution_candidate
+from src.evolution.slow_evolve import (
+    delete_evolution_version,
+    preview_weight_scheme,
+    project_bounded_weights,
+    register_evolution_candidate,
+)
 from src.llm.client import (
     get_llm_config,
     list_llm_models,
@@ -783,6 +788,26 @@ def api_system_test_webhook(request: Request):
         return {"ok": False, "message": "发送失败，请检查推送地址与网络（详情见服务日志）。"}
 
 
+class PreviewEvolutionRequest(BaseModel):
+    w_fit_etf: float = Field(..., ge=0.20, le=0.50)
+    w_peer_resid: float = Field(..., ge=0.20, le=0.50)
+    w_inv_dda: float = Field(..., ge=0.20, le=0.50)
+
+
+@router.post("/evolution/preview")
+def api_evolution_preview(request: Request, body: PreviewEvolutionRequest):
+    require_admin(request)
+    sqlite_p, duckdb_p = _paths(request)
+    try:
+        return preview_weight_scheme(
+            raw_weights=(body.w_fit_etf, body.w_peer_resid, body.w_inv_dda),
+            duckdb_path=duckdb_p,
+            sqlite_path=sqlite_p,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("/evolution/create", response_model=EvolutionVersionOut)
 def api_evolution_create(request: Request, body: CreateEvolutionRequest):
     require_admin(request)
@@ -798,6 +823,16 @@ def api_evolution_create(request: Request, body: CreateEvolutionRequest):
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    record_system_log(
+        sqlite_p,
+        level="INFO",
+        category="EVOLUTION",
+        title=f"创建权重方案 {row['version_id']}" + ("（已启用）" if row["is_active"] else "（待审批）"),
+        detail=(
+            f"归一化后权重：独立赚钱 {row['w_fit_etf']:.1%} / 跑赢同类 {row['w_peer_resid']:.1%} / "
+            f"抗跌修复 {row['w_inv_dda']:.1%}；备注：{row['notes'] or '-'}"
+        ),
+    )
     return EvolutionVersionOut(
         version_id=row["version_id"],
         w_fit_etf=float(row["w_fit_etf"]),
@@ -809,6 +844,23 @@ def api_evolution_create(request: Request, body: CreateEvolutionRequest):
         notes=row["notes"],
         created_at=row["created_at"],
     )
+
+
+@router.delete("/evolution/{version_id}")
+def api_evolution_delete(request: Request, version_id: str):
+    require_admin(request)
+    sqlite_p, _ = _paths(request)
+    ok, msg = delete_evolution_version(version_id, db_path=sqlite_p)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    record_system_log(
+        sqlite_p,
+        level="INFO",
+        category="EVOLUTION",
+        title=f"删除权重方案 {version_id}",
+        detail=msg,
+    )
+    return {"ok": True, "message": msg}
 
 
 class RunReviewRequest(BaseModel):

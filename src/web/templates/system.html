@@ -9,10 +9,12 @@
     'CAP_LIMIT': '限制大额申购（防过热）',
     'SELF_BUY': '基金公司自购（历史偏弱）',
     'GUOXIN_CROWD': '行业过于拥挤（防见顶）',
+    'MINI_FUND_AUM': '规模过小（防清盘）',
     'LLM_REPORT_VETO': '季报发现风险',
     'EVENT_LLM_RISK': '公告检出重大风险',
     'EVENT_UNVERIFIED': '公告未能核验（保守回避）'
   } %}
+  {% set alert_code_names = ALERT_CODE_LABELS %}
   {% set sector_names = {
     'SEMI_ELEC': '半导体电子', 'AI_COMP': '计算机AI', 'COMM': '通信', 'MEDIA': '传媒',
     'PHARMA': '医药', 'CONSUMER': '消费', 'LIQUOR': '食品饮料', 'NEW_ENERGY': '新能源车',
@@ -193,6 +195,18 @@
     .evo-create-form .evo-f-id { width: 130px; font-family: var(--font-mono); }
     .evo-create-form .evo-f-num { width: 86px; font-family: var(--font-mono); }
     .evo-create-form .evo-f-notes { width: 140px; }
+    .evo-sum-hint { width: 100%; font-size: 12px; color: var(--muted); }
+    .evo-sum-hint.warn { color: #904D00; }
+    .evo-preview-box { margin-top: 12px; padding: 12px 14px; border: 1px solid var(--outline-variant); border-radius: var(--radius); background: var(--surface-low); font-size: 12.5px; }
+    .evo-preview-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 8px; }
+    .evo-preview-col { background: var(--surface-lowest); border: 1px solid var(--border-soft); border-radius: var(--radius-sm); padding: 9px 11px; }
+    .evo-preview-col h4 { margin: 0 0 6px; font-size: 12px; color: var(--text-secondary); }
+    .evo-preview-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; }
+    .evo-preview-list li { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; }
+    .evo-cli-tip { margin-top: 10px; font-size: 11.5px; color: var(--muted); line-height: 1.55; }
+    .rev-hist-row { cursor: pointer; transition: background var(--ease-state); }
+    .rev-hist-row:hover { background: var(--surface-low); }
+    .rev-hist-row.is-active { background: var(--amber-tint); }
 
     @media (max-width: 1080px) {
       .sys-stats, .rev-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -229,6 +243,7 @@
       .evo-create-form > div { min-width: 0; }
       .evo-create-form .evo-f-id, .evo-create-form .evo-f-num, .evo-create-form .evo-f-notes { width: 100%; }
       .evo-create-form .evo-f-span2 { grid-column: 1 / -1; }
+      .evo-preview-grid { grid-template-columns: 1fr; }
       .logs-details > summary { padding: 14px 16px; }
       .logs-summary-hint { display: none; }
       .logs-body { padding: 12px 14px 16px; }
@@ -438,8 +453,9 @@
               <th class="num">独立赚钱</th>
               <th class="num">跑赢同类</th>
               <th class="num">抗跌修复</th>
+              <th>统计门控</th>
               <th>说明</th>
-              <th style="width:96px;">操作</th>
+              <th style="width:128px;">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -449,12 +465,26 @@
               <td class="num mono">{{ '%.0f' % (v.w_fit_etf * 100) }}%</td>
               <td class="num mono">{{ '%.0f' % (v.w_peer_resid * 100) }}%</td>
               <td class="num mono">{{ '%.0f' % (v.w_inv_dda * 100) }}%</td>
-              <td class="muted">{{ v.notes or '-' }}</td>
               <td>
+                {% if v.pbo_score is not none or v.spa_pvalue is not none %}
+                  <span class="badge {% if (v.pbo_score is none or v.pbo_score <= 0.45) and (v.spa_pvalue is none or v.spa_pvalue <= 0.15) %}badge-green{% else %}badge-yellow{% endif %}" style="white-space:nowrap;">
+                    PBO {{ '%.2f' % v.pbo_score if v.pbo_score is not none else '-' }} · SPA {{ '%.2f' % v.spa_pvalue if v.spa_pvalue is not none else '-' }}
+                  </span>
+                {% elif v.version_id == 'v2.0.0-equal' %}
+                  <span class="badge badge-stone">等权基准</span>
+                {% else %}
+                  <span class="badge badge-stone">手工方案</span>
+                {% endif %}
+              </td>
+              <td class="muted">{{ v.notes or '-' }}</td>
+              <td style="white-space:nowrap;">
                 {% if v.is_active %}
                   <span class="badge badge-teal">使用中</span>
                 {% else %}
                   <button class="btn btn-primary btn-xs" style="padding:4px 10px;" type="button" data-version-id="{{ v.version_id }}" onclick="activateVer(this.dataset.versionId)">启用</button>
+                  {% if v.version_id != 'v2.0.0-equal' %}
+                    <button class="btn btn-xs" style="padding:4px 8px; margin-left:4px; color:var(--error);" type="button" data-version-id="{{ v.version_id }}" onclick="deleteVer(this.dataset.versionId)">删除</button>
+                  {% endif %}
                 {% endif %}
               </td>
             </tr>
@@ -464,7 +494,7 @@
       </div>
 
       <details style="margin-top:14px;">
-        <summary style="cursor:pointer; color:var(--primary); font-weight:600; font-size:13px;">+ 新建自定义权重方案</summary>
+        <summary style="cursor:pointer; color:var(--primary); font-weight:600; font-size:13px;">+ 新建 / 试算自定义权重方案（默认不自动启用）</summary>
         <form onsubmit="createVersion(event)" class="evo-create-form">
           <div class="evo-f-span2">
             <label class="muted" style="display:block; margin-bottom:4px;">名称</label>
@@ -472,23 +502,30 @@
           </div>
           <div>
             <label class="muted" style="display:block; margin-bottom:4px;">独立赚钱</label>
-            <input type="number" id="ev-fit" class="evo-f-num" step="0.01" min="0.20" max="0.50" value="0.30" required />
+            <input type="number" id="ev-fit" class="evo-f-num" step="0.01" min="0.20" max="0.50" value="0.30" oninput="updateEvoSumHint()" required />
           </div>
           <div>
             <label class="muted" style="display:block; margin-bottom:4px;">跑赢同类</label>
-            <input type="number" id="ev-peer" class="evo-f-num" step="0.01" min="0.20" max="0.50" value="0.25" required />
+            <input type="number" id="ev-peer" class="evo-f-num" step="0.01" min="0.20" max="0.50" value="0.25" oninput="updateEvoSumHint()" required />
           </div>
           <div>
             <label class="muted" style="display:block; margin-bottom:4px;">抗跌修复</label>
-            <input type="number" id="ev-dd" class="evo-f-num" step="0.01" min="0.20" max="0.50" value="0.45" required />
+            <input type="number" id="ev-dd" class="evo-f-num" step="0.01" min="0.20" max="0.50" value="0.45" oninput="updateEvoSumHint()" required />
           </div>
           <div>
             <label class="muted" style="display:block; margin-bottom:4px;">备注</label>
             <input type="text" id="ev-notes" class="evo-f-notes" value="偏好抗跌" />
           </div>
-          <label class="muted evo-f-span2" style="padding-bottom:4px; font-weight:600;"><input type="checkbox" id="ev-act" checked /> 立即启用</label>
-          <button class="btn btn-primary evo-f-span2" type="submit">保存</button>
+          <label class="muted evo-f-span2" style="padding-bottom:4px; font-weight:600;"><input type="checkbox" id="ev-act" /> 保存后立即启用（建议先试算预览）</label>
+          <button class="btn evo-f-span2" type="button" id="btn-evo-preview" onclick="previewVersion()">试算预览</button>
+          <button class="btn btn-primary evo-f-span2" type="submit">保存方案</button>
+          <div id="ev-sum-hint" class="evo-sum-hint">当前三项合计 100%（均在 20%–50% 边界内）。</div>
         </form>
+        <div id="evo-preview-box" class="evo-preview-box" hidden></div>
+        <div class="evo-cli-tip">
+          防过拟合提示：日常建议稳守等权基准 <code class="mono">v2.0.0-equal</code>。积累满 4 个非重叠 120 日窗口后，可在本地或 CI 运行离线慢进化命令
+          <code class="mono">python -m src.evolution.slow_evolve --register</code>，经 DSR / CSCV PBO / SPA 统计门控后自动注册为待审批候选方案。
+        </div>
       </details>
     </section>
 
@@ -564,8 +601,14 @@
         {% set perf = snap.get('performance', {}) %}
         {% set evo = snap.get('active_evolution', {}) %}
         {% set ic = snap.get('factor_ic_20d', {}) %}
+        {% set ic_multi = snap.get('factor_ic_multi', {'20d': ic}) %}
         {% set veto_cf = snap.get('veto_counterfactual_20d', {}) %}
+        {% set alert_cf = snap.get('alert_counterfactual', {}) %}
         {% set dist = snap.get('distributions', {}) %}
+        {% set fh = perf.get('fixed_horizon', {}) %}
+        {% set fh20 = fh.get('20d', {}) %}
+        {% set fh60 = fh.get('60d', {}) %}
+        {% set by_ver = perf.get('by_evolution_version', {}) %}
         {% set v_map = {
           'HEALTHY': ('badge-green', '运行健康'),
           'WATCH': ('badge-yellow', '建议继续观察'),
@@ -624,37 +667,50 @@
             <div class="rev-metric-sub">正收益比例 {{ perf.get('positive_return_rate_pct') if perf.get('positive_return_rate_pct') is not none else '-' }}%</div>
           </div>
           <div class="rev-metric">
-            <div class="rev-metric-label">平均超额（相对沪深300）</div>
+            <div class="rev-metric-label">窗口平均超额（相对沪深300）</div>
             <div class="rev-metric-val mono">{% if perf.get('avg_excess_vs_csi300_pct') is not none %}{{ '%+.2f' % perf.get('avg_excess_vs_csi300_pct') }}%{% else %}暂无数据{% endif %}</div>
-            <div class="rev-metric-sub">跑赢比例 {{ perf.get('beat_csi300_rate_pct') if perf.get('beat_csi300_rate_pct') is not none else '-' }}%</div>
+            <div class="rev-metric-sub">窗口 {{ perf.get('fund_count', 0) }} 只 · 跑赢 {{ perf.get('beat_csi300_rate_pct') if perf.get('beat_csi300_rate_pct') is not none else '-' }}%</div>
           </div>
           <div class="rev-metric">
-            <div class="rev-metric-label">因子有效截面</div>
-            <div class="rev-metric-val mono">{{ ic.get('evaluated_dates', 0) }} 个</div>
-            <div class="rev-metric-sub">前瞻 {{ ic.get('horizon_td', 20) }} 个交易日</div>
+            <div class="rev-metric-label">固定前瞻超额（T+1入场）</div>
+            <div class="rev-metric-val mono">
+              {% if fh60.get('evaluated_count') %}60日 {{ '%+.2f' % fh60.get('avg_excess_pct') }}%{% elif fh20.get('evaluated_count') %}20日 {{ '%+.2f' % fh20.get('avg_excess_pct') }}%{% else %}待走满周期{% endif %}
+            </div>
+            <div class="rev-metric-sub">20日 {{ fh20.get('evaluated_count', 0) }} 笔 · 60日 {{ fh60.get('evaluated_count', 0) }} 笔</div>
           </div>
           <div class="rev-metric">
-            <div class="rev-metric-label">否决拦截评估</div>
-            <div class="rev-metric-val mono">{{ veto_cf.get('evaluated_count', 0) }} 条</div>
+            <div class="rev-metric-label">独立反事实评估</div>
+            <div class="rev-metric-val mono">否决 {{ veto_cf.get('evaluated_count', 0) }} · 预警 {{ alert_cf.get('evaluated_count', 0) }}</div>
             <div class="rev-metric-sub">季报审计 {{ snap.get('llm_audit_count', 0) }} 条 · 公告 {{ snap.get('llm_event_audit_count', 0) }} 条</div>
           </div>
         </div>
 
         <div class="rev-evidence">
           <div class="rev-block">
-            <div class="rev-block-title">三个因子近期有没有区分度 <span class="muted">20 日 Rank IC</span></div>
-            <div class="rev-block-note">Rank IC 可以理解为「系统打分高低」与「基金后面 20 天涨跌」的排序吻合度：越接近 +1 越好，接近 0 表示没有区分度，负数表示短期反向。单期数值噪声很大，需要结合评估次数一起看。</div>
+            <div class="rev-block-title">三个因子近期有没有区分度 <span class="muted">多周期 Rank IC · 非重叠独立检验</span></div>
+            <div class="rev-block-note">Rank IC 衡量打分高低与后续涨跌的排序吻合度（越接近 +1 越好）。每日滚动窗口高度重叠，调参必须优先看「独立非重叠期」与 60/120 日周期。</div>
             <div class="table-wrap">
               <table class="rev-table">
-                <thead><tr><th>因子</th><th class="num">平均 Rank IC</th><th class="num">样本数</th><th class="num">正向率</th></tr></thead>
+                <thead>
+                  <tr>
+                    <th>因子</th>
+                    <th class="num">20日全截面</th>
+                    <th class="num">20日独立({{ (ic_multi.get('20d') or {}).get('independent_periods', 0) }}期)</th>
+                    <th class="num">60日独立({{ (ic_multi.get('60d') or {}).get('independent_periods', 0) }}期)</th>
+                    <th class="num">120日独立({{ (ic_multi.get('120d') or {}).get('independent_periods', 0) }}期)</th>
+                  </tr>
+                </thead>
                 <tbody>
                   {% for fk, fname in [('z_fit_etf', '独立赚钱'), ('z_peer_resid', '跑赢同类'), ('z_inv_dda', '抗跌修复'), ('comp3_score', 'Comp3 综合分')] %}
-                    {% set info = ic.get('factors', {}).get(fk, {}) %}
+                    {% set i20 = ((ic_multi.get('20d') or {}).get('factors') or {}).get(fk, {}) %}
+                    {% set i60 = ((ic_multi.get('60d') or {}).get('factors') or {}).get(fk, {}) %}
+                    {% set i120 = ((ic_multi.get('120d') or {}).get('factors') or {}).get(fk, {}) %}
                     <tr>
                       <td>{{ fname }}<div class="muted mono" style="font-size:11px;">{{ fk }}</div></td>
-                      <td class="num mono">{% if info.get('mean_ic') is not none %}{{ '%+.4f' % info.get('mean_ic') }}{% else %}-{% endif %}</td>
-                      <td class="num mono">{{ info.get('n', 0) }}</td>
-                      <td class="num mono">{% if info.get('ic_positive_rate_pct') is not none %}{{ info.get('ic_positive_rate_pct') }}%{% else %}-{% endif %}</td>
+                      <td class="num mono">{% if i20.get('mean_ic') is not none %}{{ '%+.4f' % i20.get('mean_ic') }}{% else %}-{% endif %}</td>
+                      <td class="num mono">{% if i20.get('independent_mean_ic') is not none %}{{ '%+.4f' % i20.get('independent_mean_ic') }}{% else %}-{% endif %}</td>
+                      <td class="num mono">{% if i60.get('independent_mean_ic') is not none %}{{ '%+.4f' % i60.get('independent_mean_ic') }}{% else %}-{% endif %}</td>
+                      <td class="num mono">{% if i120.get('independent_mean_ic') is not none %}{{ '%+.4f' % i120.get('independent_mean_ic') }}{% else %}-{% endif %}</td>
                     </tr>
                   {% endfor %}
                 </tbody>
@@ -663,18 +719,19 @@
           </div>
 
           <div class="rev-block">
-            <div class="rev-block-title">硬否决拦得对不对 <span class="muted">被拦后 20 日反事实</span></div>
-            <div class="rev-block-note">看被规则挡掉的基金，在被挡之后 20 个交易日相对沪深300是涨还是跌：平均超额为负说明拦对了；为正且样本足够多，要怀疑是否误杀。</div>
+            <div class="rev-block-title">硬否决拦得对不对 <span class="muted">去重独立事件 · 按规则实证周期</span></div>
+            <div class="rev-block-note">按 (基金, 规则) 冷却期去重后，观察 T+1 后对应周期（拥挤度 10 日 / 限购 20 日 / 自购 40 日）相对沪深300的表现：超额为负说明拦对了。</div>
             {% if veto_cf.get('by_reason') %}
               <div class="table-wrap">
                 <table class="rev-table">
-                  <thead><tr><th>拦截规则</th><th class="num">拦截数</th><th class="num">后 20 日平均超额</th><th class="num">跑输比例</th></tr></thead>
+                  <thead><tr><th>拦截规则</th><th class="num">独立次</th><th class="num">验证窗</th><th class="num">平均超额</th><th class="num">跑输比例</th></tr></thead>
                   <tbody>
                     {% for r_code, stats in veto_cf.get('by_reason', {}).items() %}
                     <tr>
                       <td>{{ veto_names.get(r_code, r_code) }}<div class="muted mono" style="font-size:11px;">{{ r_code }}</div></td>
                       <td class="num mono">{{ stats.get('count', 0) }}</td>
-                      <td class="num mono{% if stats.get('avg_excess_pct', 0) > 0 %}" style="color:var(--gain);{% endif %}">{{ '%+.2f' % stats.get('avg_excess_pct', 0) }}%</td>
+                      <td class="num mono">{{ stats.get('horizon_td', 20) }}日</td>
+                      <td class="num mono"{% if stats.get('avg_excess_pct', 0) > 0 %} style="color:var(--gain);"{% endif %}>{{ '%+.2f' % stats.get('avg_excess_pct', 0) }}%</td>
                       <td class="num mono">{{ stats.get('underperform_rate_pct', 0) }}%</td>
                     </tr>
                     {% endfor %}
@@ -682,7 +739,68 @@
                 </table>
               </div>
             {% else %}
-              <div class="muted" style="padding:10px 0; line-height:1.6;">暂无可评估记录：可能还没有足够多的拦截样本，或拦截后尚未走满 20 个交易日。</div>
+              <div class="muted" style="padding:10px 0; line-height:1.6;">暂无可评估记录：可能还没有足够多的独立拦截样本，或拦截后尚未走满验证周期。</div>
+            {% endif %}
+          </div>
+        </div>
+
+        <div class="rev-evidence" style="margin-top:14px;">
+          <div class="rev-block">
+            <div class="rev-block-title">反转预警准不准 <span class="muted">红/黄灯触发后反事实避跌检验</span></div>
+            <div class="rev-block-note">对跟踪基金去重后的独立预警事件，检查 T+1 后对应周期内的实际涨跌、相对沪深300超额及期间最大回撤。超额为负或回撤较深说明预警有效。</div>
+            {% if alert_cf.get('by_severity') or alert_cf.get('by_code') %}
+              <div class="table-wrap">
+                <table class="rev-table">
+                  <thead><tr><th>预警类型</th><th class="num">独立次</th><th class="num">后验收益</th><th class="num">相对300超额</th><th class="num">平均最大回撤</th></tr></thead>
+                  <tbody>
+                    {% for sev, stats in alert_cf.get('by_severity', {}).items() %}
+                    <tr style="background:var(--surface-low); font-weight:600;">
+                      <td>{% if sev == 'RED' %}【汇总】红灯预警{% else %}【汇总】黄灯提示{% endif %}</td>
+                      <td class="num mono">{{ stats.get('count', 0) }}</td>
+                      <td class="num mono">{{ '%+.2f' % stats.get('avg_fund_return_pct', 0) }}%</td>
+                      <td class="num mono">{{ '%+.2f' % stats.get('avg_excess_pct', 0) }}%</td>
+                      <td class="num mono">{{ '%+.2f' % stats.get('avg_max_drawdown_pct', 0) }}%</td>
+                    </tr>
+                    {% endfor %}
+                    {% for a_code, stats in alert_cf.get('by_code', {}).items() %}
+                    <tr>
+                      <td>{{ alert_code_names.get(a_code, a_code) }}<div class="muted mono" style="font-size:11px;">{{ a_code }} · {{ stats.get('horizon_td', 20) }}日</div></td>
+                      <td class="num mono">{{ stats.get('count', 0) }}</td>
+                      <td class="num mono">{{ '%+.2f' % stats.get('avg_fund_return_pct', 0) }}%</td>
+                      <td class="num mono">{{ '%+.2f' % stats.get('avg_excess_pct', 0) }}%</td>
+                      <td class="num mono">{{ '%+.2f' % stats.get('avg_max_drawdown_pct', 0) }}%</td>
+                    </tr>
+                    {% endfor %}
+                  </tbody>
+                </table>
+              </div>
+            {% else %}
+              <div class="muted" style="padding:10px 0; line-height:1.6;">暂无可评估预警记录：区间内尚无预警或预警触发后未走满对应验证周期。</div>
+            {% endif %}
+          </div>
+
+          <div class="rev-block">
+            <div class="rev-block-title">各权重方案表现归因 <span class="muted">按版本对照</span></div>
+            <div class="rev-block-note">统计复盘窗口内每个权重方案产生的推荐天数、去重基金数及 T+1 固定 20/60 日平均超额，辅助评估权重切换是否真正有效。</div>
+            {% if by_ver %}
+              <div class="table-wrap">
+                <table class="rev-table">
+                  <thead><tr><th>权重版本</th><th class="num">推荐天数</th><th class="num">基金数</th><th class="num">20日超额</th><th class="num">60日超额</th></tr></thead>
+                  <tbody>
+                    {% for ver, info in by_ver.items() %}
+                    <tr>
+                      <td class="mono">{{ ver }}</td>
+                      <td class="num mono">{{ info.get('rec_days', 0) }}</td>
+                      <td class="num mono">{{ info.get('unique_funds', 0) }}</td>
+                      <td class="num mono">{% if info.get('avg_excess_20d_pct') is not none %}{{ '%+.2f' % info.get('avg_excess_20d_pct') }}% ({{ info.get('eval_20d_count', 0) }}){% else %}-{% endif %}</td>
+                      <td class="num mono">{% if info.get('avg_excess_60d_pct') is not none %}{{ '%+.2f' % info.get('avg_excess_60d_pct') }}% ({{ info.get('eval_60d_count', 0) }}){% else %}-{% endif %}</td>
+                    </tr>
+                    {% endfor %}
+                  </tbody>
+                </table>
+              </div>
+            {% else %}
+              <div class="muted" style="padding:10px 0; line-height:1.6;">暂无窗口内版本归因记录。</div>
             {% endif %}
           </div>
         </div>
@@ -705,11 +823,14 @@
             </div>
           </div>
           <div class="rev-dist-box">
-            <div class="rev-dist-title">预警级别分布</div>
+            <div class="rev-dist-title">预警类型与级别分布</div>
             <div class="chip-row">
+              {% set al_sev = dist.get('alert_severity', {}) %}
+              {% if al_sev.get('RED') %}<span class="badge badge-red">红灯 <b class="mono">{{ al_sev.get('RED') }}</b></span>{% endif %}
+              {% if al_sev.get('YELLOW') %}<span class="badge badge-yellow">黄灯 <b class="mono">{{ al_sev.get('YELLOW') }}</b></span>{% endif %}
               {% if dist.get('alerts') %}
-                {% for k, v in dist.get('alerts', {}).items() %}<span class="badge badge-stone">{{ {'RED':'红灯','YELLOW':'黄灯','GREEN':'绿灯'}.get(k, k) }} <b class="mono">{{ v }}</b></span>{% endfor %}
-              {% else %}<span class="muted">暂无数据</span>{% endif %}
+                {% for k, v in dist.get('alerts', {}).items() %}<span class="badge badge-stone">{{ alert_code_names.get(k, k) }} <b class="mono">{{ v }}</b></span>{% endfor %}
+              {% elif not al_sev %}<span class="muted">暂无数据</span>{% endif %}
             </div>
           </div>
           <div class="rev-dist-box">
@@ -767,7 +888,8 @@
             <ul class="rev-list">
               {% if latest_rev.sample_days < 20 %}<li>推荐样本只有 {{ latest_rev.sample_days }} 个交易日，少于 20 日门槛，当前收益和胜率还不具有统计意义。</li>{% endif %}
               {% if not ic.get('evaluated_dates') %}<li>还没有足够多的因子截面数据来计算 Rank IC，无法判断各因子近期是否有效。</li>{% endif %}
-              {% if not veto_cf.get('evaluated_count') %}<li>还没有可评估的否决拦截样本（或拦截后未满 20 个交易日），无法验证硬否决近期是否误杀。</li>{% endif %}
+              {% if not veto_cf.get('evaluated_count') %}<li>还没有可评估的独立否决拦截样本（或拦截后未满对应验证周期），无法验证硬否决近期是否误杀。</li>{% endif %}
+              {% if not alert_cf.get('evaluated_count') %}<li>还没有可评估的独立预警样本，反转预警的避跌胜率尚无法统计。</li>{% endif %}
               {% if not snap.get('llm_audit_count') %}<li>尚无季报 AI 审计记录；公告与季报语义排雷的效果暂时无法评估。</li>{% endif %}
               {% if not snap.get('eligible_fund_count') %}<li>数据库中还没有合格基金池数据，需要先在控制中心运行一次推荐流程。</li>{% endif %}
               {% if latest_rev.sample_days >= 20 and snap.get('eligible_fund_count') and ic.get('evaluated_dates') and veto_cf.get('evaluated_count') and snap.get('llm_audit_count') %}
@@ -801,19 +923,20 @@
 
     {% if reviews | length > 1 %}
       <details style="margin-top:14px;">
-        <summary class="muted" style="cursor:pointer; font-weight:600;">历史复盘记录（{{ reviews | length }} 份）</summary>
+        <summary class="muted" style="cursor:pointer; font-weight:600;">历史复盘记录（{{ reviews | length }} 份，点击可切换查看详情）</summary>
         <div class="table-wrap" style="margin-top:8px; border:1px solid var(--outline-variant); border-radius:var(--radius);">
           <table>
-            <thead><tr><th>编号</th><th>日期</th><th>结论</th><th>来源</th><th>你的决定</th><th>备注</th></tr></thead>
-            <tbody>
+            <thead><tr><th>编号</th><th>日期</th><th>结论</th><th>来源</th><th>你的决定</th><th>备注</th><th style="width:72px;">操作</th></tr></thead>
+            <tbody id="rev-history-body">
               {% for r in reviews %}
-              <tr>
+              <tr class="rev-hist-row{% if loop.first %} is-active{% endif %}" data-review-id="{{ r.review_id }}" onclick="loadReviewDetail(this.dataset.reviewId)">
                 <td class="mono">{{ r.review_id }}</td>
                 <td class="mono muted">{{ r.created_at[:10] }}</td>
                 <td>{{ r.overall_verdict }}</td>
                 <td class="muted">{% if r.used_llm %}AI{% else %}规则{% endif %}</td>
                 <td>{{ r.user_decision }}</td>
                 <td class="muted">{{ r.user_note or '-' }}</td>
+                <td><button class="btn btn-xs" type="button" data-review-id="{{ r.review_id }}" onclick="event.stopPropagation(); loadReviewDetail(this.dataset.reviewId)">查看</button></td>
               </tr>
               {% endfor %}
             </tbody>
@@ -1389,6 +1512,344 @@
       } else {
         showToast("启用失败", "err");
       }
+    }
+
+    async function deleteVer(verId) {
+      if (!confirm(`确定要删除权重方案 ${verId} 吗？`)) return;
+      const resp = await fetch(`/api/v1/evolution/${encodeURIComponent(verId)}`, { method: "DELETE" });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok) {
+        showToast(data.message || `已删除 ${verId}`);
+        setTimeout(() => location.reload(), 350);
+      } else {
+        showToast(data.detail || "删除失败", "err");
+      }
+    }
+
+    function updateEvoSumHint() {
+      const hint = document.getElementById("ev-sum-hint");
+      if (!hint) return;
+      const f = parseFloat(document.getElementById("ev-fit").value);
+      const p = parseFloat(document.getElementById("ev-peer").value);
+      const d = parseFloat(document.getElementById("ev-dd").value);
+      if (![f, p, d].every(Number.isFinite)) {
+        hint.textContent = "请输入有效数值（每项 0.20–0.50）。";
+        hint.classList.add("warn");
+        return;
+      }
+      const total = Math.round((f + p + d) * 1000) / 10;
+      const outBound = [f, p, d].some(x => x < 0.20 || x > 0.50);
+      if (outBound) {
+        hint.textContent = `当前合计 ${total.toFixed(1)}%，存在超出 0.20–0.50 范围的项，保存或试算时会按边界规则校验/投影。`;
+        hint.classList.add("warn");
+      } else if (Math.abs(total - 100) > 0.2) {
+        hint.textContent = `当前三项合计 ${total.toFixed(1)}%（非 100%），保存时会按 [20%, 50%] 边界自动归一化，建议先点「试算预览」确认实际权重。`;
+        hint.classList.add("warn");
+      } else {
+        hint.textContent = `当前三项合计 ${total.toFixed(1)}%（均在 20%–50% 边界内）。`;
+        hint.classList.remove("warn");
+      }
+    }
+
+    const SECTOR_ZH_MAP = {{ sector_names | tojson }};
+    const VETO_ZH_MAP = {{ veto_names | tojson }};
+    const ALERT_CODE_ZH_MAP = {{ alert_code_names | tojson }};
+
+    async function previewVersion() {
+      const box = document.getElementById("evo-preview-box");
+      const btn = document.getElementById("btn-evo-preview");
+      const body = {
+        w_fit_etf: parseFloat(document.getElementById("ev-fit").value),
+        w_peer_resid: parseFloat(document.getElementById("ev-peer").value),
+        w_inv_dda: parseFloat(document.getElementById("ev-dd").value)
+      };
+      btn.disabled = true;
+      btn.textContent = "试算中…";
+      try {
+        const resp = await fetch("/api/v1/evolution/preview", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body)
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          showToast(data.detail || "试算失败（请确认权重在 0.20–0.50 之间）", "err");
+          return;
+        }
+        const nw = data.normalized_weights || {};
+        const renderList = (items, isSim) => {
+          if (!items || !items.length) return "<li class='muted'>暂无数据</li>";
+          return items.map(it => {
+            const sec = SECTOR_ZH_MAP[it.primary_sector] || it.primary_sector || "均衡配置";
+            const sc = isSim ? it.sim_score : it.comp3_score;
+            return `<li><span><b>#${it.rank}</b> ${escapeHtml(it.fund_name)} <span class="mono muted">${escapeHtml(it.fund_code)}</span></span><span class="mono muted">${escapeHtml(sec)} · ${Number(sc).toFixed(2)}</span></li>`;
+          }).join("");
+        };
+        box.innerHTML = `
+          <div><strong>试算归一化权重：</strong><span class="mono">独立赚钱 ${(nw.w_fit_etf * 100).toFixed(1)}% / 跑赢同类 ${(nw.w_peer_resid * 100).toFixed(1)}% / 抗跌修复 ${(nw.w_inv_dda * 100).toFixed(1)}%</span>${data.was_adjusted ? ' <span class="badge badge-yellow">已自动归一化</span>' : ''}</div>
+          <div class="muted" style="margin-top:4px;">${escapeHtml(data.note || "")}</div>
+          <div class="evo-preview-grid">
+            <div class="evo-preview-col">
+              <h4>当前 Top-3（${escapeHtml(data.active_version_id || "-")}）</h4>
+              <ul class="evo-preview-list">${renderList(data.current_top3, false)}</ul>
+            </div>
+            <div class="evo-preview-col">
+              <h4>试算 Top-3（重合 ${data.overlap_count || 0} 只）</h4>
+              <ul class="evo-preview-list">${renderList(data.simulated_top3, true)}</ul>
+            </div>
+          </div>
+        `;
+        box.hidden = false;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "试算预览";
+      }
+    }
+
+    function _fmtSignedPct(v, digits = 2) {
+      if (v === null || v === undefined || Number.isNaN(Number(v))) return "暂无数据";
+      const n = Number(v);
+      return `${n >= 0 ? "+" : ""}${n.toFixed(digits)}%`;
+    }
+
+    function _fmtSignedNum(v, digits = 4) {
+      if (v === null || v === undefined || Number.isNaN(Number(v))) return "-";
+      const n = Number(v);
+      return `${n >= 0 ? "+" : ""}${n.toFixed(digits)}`;
+    }
+
+    function renderReviewDetail(rev) {
+      const box = document.getElementById("review-detail-box");
+      if (!box || !rev) return;
+      const report = rev.report || {};
+      const snap = rev.metrics || {};
+      const perf = snap.performance || {};
+      const evo = snap.active_evolution || {};
+      const icMulti = snap.factor_ic_multi || { "20d": snap.factor_ic_20d || {} };
+      const vetoCf = snap.veto_counterfactual_20d || {};
+      const alertCf = snap.alert_counterfactual || {};
+      const dist = snap.distributions || {};
+      const fh = perf.fixed_horizon || {};
+      const fh20 = fh["20d"] || {};
+      const fh60 = fh["60d"] || {};
+      const byVer = perf.by_evolution_version || {};
+
+      const vMap = {
+        HEALTHY: ["badge-green", "运行健康", "rev-healthy"],
+        WATCH: ["badge-yellow", "建议继续观察", "rev-watch"],
+        NEEDS_ATTENTION: ["badge-red", "需要重点检查", "rev-needs"],
+        INSUFFICIENT_DATA: ["badge-stone", "样本不足 · 暂不建议调参", "rev-insufficient"]
+      };
+      const dMap = {
+        PENDING: ["badge-stone", "待你决定"],
+        ACCEPTED: ["badge-green", "已采纳待办"],
+        DEFERRED: ["badge-yellow", "暂缓处理"],
+        REJECTED: ["badge-red", "已忽略"]
+      };
+      const vi = vMap[rev.overall_verdict] || ["badge-stone", rev.overall_verdict, "rev-insufficient"];
+      const di = dMap[rev.user_decision] || ["badge-stone", rev.user_decision];
+      const regMap = { OFFENSIVE: "偏暖", BREAKOUT_UNLOCK: "放量突破", DEFENSIVE: "偏冷防守" };
+      const catMap = { UNIVERSE: "基金池范围", FACTOR_WEIGHT: "因子权重", VETO_RULE: "硬否决规则", ALERT_RULE: "预警规则", DATA_QUALITY: "数据质量", NO_CHANGE: "暂不调整" };
+      const priMap = { HIGH: ["badge-red", "高优先级"], MEDIUM: ["badge-yellow", "中优先级"], LOW: ["badge-stone", "低优先级"] };
+
+      const factorRows = [
+        ["z_fit_etf", "独立赚钱"],
+        ["z_peer_resid", "跑赢同类"],
+        ["z_inv_dda", "抗跌修复"],
+        ["comp3_score", "Comp3 综合分"]
+      ].map(([fk, fn]) => {
+        const i20 = ((icMulti["20d"] || {}).factors || {})[fk] || {};
+        const i60 = ((icMulti["60d"] || {}).factors || {})[fk] || {};
+        const i120 = ((icMulti["120d"] || {}).factors || {})[fk] || {};
+        return `<tr>
+          <td>${escapeHtml(fn)}<div class="muted mono" style="font-size:11px;">${escapeHtml(fk)}</div></td>
+          <td class="num mono">${_fmtSignedNum(i20.mean_ic, 4)}</td>
+          <td class="num mono">${_fmtSignedNum(i20.independent_mean_ic, 4)}</td>
+          <td class="num mono">${_fmtSignedNum(i60.independent_mean_ic, 4)}</td>
+          <td class="num mono">${_fmtSignedNum(i120.independent_mean_ic, 4)}</td>
+        </tr>`;
+      }).join("");
+
+      const vetoEntries = Object.entries(vetoCf.by_reason || {});
+      const vetoHtml = vetoEntries.length
+        ? `<div class="table-wrap"><table class="rev-table">
+            <thead><tr><th>拦截规则</th><th class="num">独立次</th><th class="num">验证窗</th><th class="num">平均超额</th><th class="num">跑输比例</th></tr></thead>
+            <tbody>${vetoEntries.map(([rc, st]) => `<tr>
+              <td>${escapeHtml(VETO_ZH_MAP[rc] || rc)}<div class="muted mono" style="font-size:11px;">${escapeHtml(rc)}</div></td>
+              <td class="num mono">${st.count || 0}</td>
+              <td class="num mono">${st.horizon_td || 20}日</td>
+              <td class="num mono"${(st.avg_excess_pct || 0) > 0 ? ' style="color:var(--gain);"' : ''}>${_fmtSignedPct(st.avg_excess_pct)}</td>
+              <td class="num mono">${st.underperform_rate_pct ?? 0}%</td>
+            </tr>`).join("")}</tbody></table></div>`
+        : `<div class="muted" style="padding:10px 0; line-height:1.6;">暂无可评估记录：可能还没有足够多的独立拦截样本，或拦截后尚未走满验证周期。</div>`;
+
+      const sevEntries = Object.entries(alertCf.by_severity || {});
+      const codeEntries = Object.entries(alertCf.by_code || {});
+      const alertHtml = (sevEntries.length || codeEntries.length)
+        ? `<div class="table-wrap"><table class="rev-table">
+            <thead><tr><th>预警类型</th><th class="num">独立次</th><th class="num">后验收益</th><th class="num">相对300超额</th><th class="num">平均最大回撤</th></tr></thead>
+            <tbody>
+              ${sevEntries.map(([sev, st]) => `<tr style="background:var(--surface-low); font-weight:600;">
+                <td>${sev === "RED" ? "【汇总】红灯预警" : "【汇总】黄灯提示"}</td>
+                <td class="num mono">${st.count || 0}</td>
+                <td class="num mono">${_fmtSignedPct(st.avg_fund_return_pct)}</td>
+                <td class="num mono">${_fmtSignedPct(st.avg_excess_pct)}</td>
+                <td class="num mono">${_fmtSignedPct(st.avg_max_drawdown_pct)}</td>
+              </tr>`).join("")}
+              ${codeEntries.map(([ac, st]) => `<tr>
+                <td>${escapeHtml(ALERT_CODE_ZH_MAP[ac] || ac)}<div class="muted mono" style="font-size:11px;">${escapeHtml(ac)} · ${st.horizon_td || 20}日</div></td>
+                <td class="num mono">${st.count || 0}</td>
+                <td class="num mono">${_fmtSignedPct(st.avg_fund_return_pct)}</td>
+                <td class="num mono">${_fmtSignedPct(st.avg_excess_pct)}</td>
+                <td class="num mono">${_fmtSignedPct(st.avg_max_drawdown_pct)}</td>
+              </tr>`).join("")}
+            </tbody></table></div>`
+        : `<div class="muted" style="padding:10px 0; line-height:1.6;">暂无可评估预警记录：区间内尚无预警或预警触发后未走满对应验证周期。</div>`;
+
+      const verEntries = Object.entries(byVer);
+      const verHtml = verEntries.length
+        ? `<div class="table-wrap"><table class="rev-table">
+            <thead><tr><th>权重版本</th><th class="num">推荐天数</th><th class="num">基金数</th><th class="num">20日超额</th><th class="num">60日超额</th></tr></thead>
+            <tbody>${verEntries.map(([ver, info]) => `<tr>
+              <td class="mono">${escapeHtml(ver)}</td>
+              <td class="num mono">${info.rec_days || 0}</td>
+              <td class="num mono">${info.unique_funds || 0}</td>
+              <td class="num mono">${info.avg_excess_20d_pct !== null && info.avg_excess_20d_pct !== undefined ? `${_fmtSignedPct(info.avg_excess_20d_pct)} (${info.eval_20d_count || 0})` : "-"}</td>
+              <td class="num mono">${info.avg_excess_60d_pct !== null && info.avg_excess_60d_pct !== undefined ? `${_fmtSignedPct(info.avg_excess_60d_pct)} (${info.eval_60d_count || 0})` : "-"}</td>
+            </tr>`).join("")}</tbody></table></div>`
+        : `<div class="muted" style="padding:10px 0; line-height:1.6;">暂无窗口内版本归因记录。</div>`;
+
+      const chipList = (obj, mapFn) => {
+        const es = Object.entries(obj || {});
+        return es.length ? es.map(([k, v]) => `<span class="badge badge-stone">${escapeHtml(mapFn(k))} <b class="mono">${v}</b></span>`).join("") : `<span class="muted">暂无数据</span>`;
+      };
+      const alSev = dist.alert_severity || {};
+      const alSevBadges = (alSev.RED ? `<span class="badge badge-red">红灯 <b class="mono">${alSev.RED}</b></span>` : "")
+        + (alSev.YELLOW ? `<span class="badge badge-yellow">黄灯 <b class="mono">${alSev.YELLOW}</b></span>` : "");
+
+      const strengths = report.strengths || [];
+      const weaknesses = report.weaknesses || [];
+      const listsHtml = (strengths.length || weaknesses.length) ? `<div class="rev-lists">
+        ${strengths.length ? `<div class="rev-list-card is-good"><div class="rev-list-title">做得好的地方</div><ul class="rev-list">${strengths.map(s => `<li>${escapeHtml(s)}</li>`).join("")}</ul></div>` : ""}
+        ${weaknesses.length ? `<div class="rev-list-card is-bad"><div class="rev-list-title">需要关注的问题</div><ul class="rev-list">${weaknesses.map(w => `<li>${escapeHtml(w)}</li>`).join("")}</ul></div>` : ""}
+      </div>` : "";
+
+      const sugs = report.suggestions || [];
+      const sugHtml = sugs.length ? `<div class="rev-suggestions">${sugs.map(sg => {
+        const pi = priMap[sg.priority] || ["badge-stone", sg.priority];
+        return `<div class="rev-suggestion">
+          <div class="rev-suggestion-head">
+            <span class="badge badge-sm ${pi[0]}">${escapeHtml(pi[1])}</span>
+            <span class="rev-suggestion-title">${escapeHtml(sg.title || "")}</span>
+            <span class="badge badge-stone badge-sm">${escapeHtml(catMap[sg.category] || sg.category || "")}</span>
+          </div>
+          <dl class="rev-suggestion-grid">
+            <dt>为什么</dt><dd>${escapeHtml(sg.rationale || "")}</dd>
+            <dt>证据</dt><dd class="mono" style="font-size:12px;">${escapeHtml(sg.evidence_ref || "")}</dd>
+            <dt>建议做法</dt><dd>${escapeHtml(sg.proposed_action || "")}</dd>
+            <dt>风险提示</dt><dd>${escapeHtml(sg.risk_note || "")}</dd>
+          </dl>
+        </div>`;
+      }).join("")}</div>` : "";
+
+      const fhVal = fh60.evaluated_count ? `60日 ${_fmtSignedPct(fh60.avg_excess_pct)}` : (fh20.evaluated_count ? `20日 ${_fmtSignedPct(fh20.avg_excess_pct)}` : "待走满周期");
+
+      box.innerHTML = `
+        <div class="rev-hero ${vi[2]}">
+          <div class="rev-hero-top">
+            <div class="rev-badges">
+              <span class="badge ${vi[0]}">${escapeHtml(vi[1])}</span>
+              <span class="badge badge-amber">${rev.used_llm ? `AI 分析 · ${escapeHtml(rev.model_name || "")}` : "规则引擎诊断"}</span>
+              <span class="badge ${di[0]}" id="rev-decision-badge">${escapeHtml(di[1])}</span>
+            </div>
+            <span class="mono muted">${escapeHtml(rev.review_id)} · ${escapeHtml((rev.created_at || "").slice(0, 10))} · 样本 ${rev.sample_days || 0} 天</span>
+          </div>
+          <p class="rev-summary">${escapeHtml(rev.summary || "")}</p>
+          ${report.sample_warning ? `<div class="rev-warning"><strong>样本提示：</strong>${escapeHtml(report.sample_warning)}</div>` : ""}
+        </div>
+
+        <div class="rev-metrics">
+          <div class="rev-metric"><div class="rev-metric-label">复盘区间</div><div class="rev-metric-val mono">${escapeHtml(rev.period_start || "暂无")} ~ ${escapeHtml(rev.period_end || "暂无")}</div><div class="rev-metric-sub">回看 ${rev.lookback_days} 天</div></div>
+          <div class="rev-metric"><div class="rev-metric-label">样本天数</div><div class="rev-metric-val mono">${rev.sample_days || 0} 天</div><div class="rev-metric-sub">少于 20 天不建议调参</div></div>
+          <div class="rev-metric"><div class="rev-metric-label">跟踪基金</div><div class="rev-metric-val mono">${snap.active_tracked_count || 0} 只</div><div class="rev-metric-sub">区间推荐 ${snap.unique_recommended_funds || 0} 只 · 红灯 ${snap.red_alert_funds_now || 0} 只</div></div>
+          <div class="rev-metric"><div class="rev-metric-label">合格基金池</div><div class="rev-metric-val mono">${snap.eligible_fund_count || 0} 只</div><div class="rev-metric-sub">当前权重 ${escapeHtml(evo.version_id || "-")}</div></div>
+          <div class="rev-metric"><div class="rev-metric-label">平均累计收益</div><div class="rev-metric-val mono">${_fmtSignedPct(perf.avg_cum_return_pct)}</div><div class="rev-metric-sub">正收益比例 ${perf.positive_return_rate_pct ?? "-"}%</div></div>
+          <div class="rev-metric"><div class="rev-metric-label">窗口平均超额（相对沪深300）</div><div class="rev-metric-val mono">${_fmtSignedPct(perf.avg_excess_vs_csi300_pct)}</div><div class="rev-metric-sub">窗口 ${perf.fund_count || 0} 只 · 跑赢 ${perf.beat_csi300_rate_pct ?? "-"}%</div></div>
+          <div class="rev-metric"><div class="rev-metric-label">固定前瞻超额（T+1入场）</div><div class="rev-metric-val mono">${escapeHtml(fhVal)}</div><div class="rev-metric-sub">20日 ${fh20.evaluated_count || 0} 笔 · 60日 ${fh60.evaluated_count || 0} 笔</div></div>
+          <div class="rev-metric"><div class="rev-metric-label">独立反事实评估</div><div class="rev-metric-val mono">否决 ${vetoCf.evaluated_count || 0} · 预警 ${alertCf.evaluated_count || 0}</div><div class="rev-metric-sub">季报审计 ${snap.llm_audit_count || 0} 条 · 公告 ${snap.llm_event_audit_count || 0} 条</div></div>
+        </div>
+
+        <div class="rev-evidence">
+          <div class="rev-block">
+            <div class="rev-block-title">三个因子近期有没有区分度 <span class="muted">多周期 Rank IC · 非重叠独立检验</span></div>
+            <div class="rev-block-note">Rank IC 衡量打分高低与后续涨跌的排序吻合度。调参必须优先看「独立非重叠期」与 60/120 日周期。</div>
+            <div class="table-wrap"><table class="rev-table">
+              <thead><tr><th>因子</th><th class="num">20日全截面</th><th class="num">20日独立(${(icMulti["20d"] || {}).independent_periods || 0}期)</th><th class="num">60日独立(${(icMulti["60d"] || {}).independent_periods || 0}期)</th><th class="num">120日独立(${(icMulti["120d"] || {}).independent_periods || 0}期)</th></tr></thead>
+              <tbody>${factorRows}</tbody>
+            </table></div>
+          </div>
+          <div class="rev-block">
+            <div class="rev-block-title">硬否决拦得对不对 <span class="muted">去重独立事件 · 按规则实证周期</span></div>
+            <div class="rev-block-note">按 (基金, 规则) 冷却期去重后，观察 T+1 后对应周期相对沪深300的表现：超额为负说明拦对了。</div>
+            ${vetoHtml}
+          </div>
+        </div>
+
+        <div class="rev-evidence" style="margin-top:14px;">
+          <div class="rev-block">
+            <div class="rev-block-title">反转预警准不准 <span class="muted">红/黄灯触发后反事实避跌检验</span></div>
+            <div class="rev-block-note">对跟踪基金去重后的独立预警事件，检查 T+1 后对应周期内的实际涨跌、相对沪深300超额及期间最大回撤。</div>
+            ${alertHtml}
+          </div>
+          <div class="rev-block">
+            <div class="rev-block-title">各权重方案表现归因 <span class="muted">按版本对照</span></div>
+            <div class="rev-block-note">统计复盘窗口内每个权重方案产生的推荐天数、去重基金数及 T+1 固定 20/60 日平均超额。</div>
+            ${verHtml}
+          </div>
+        </div>
+
+        <div class="rev-dist">
+          <div class="rev-dist-box"><div class="rev-dist-title">推荐行业分布</div><div class="chip-row">${chipList(dist.sectors, k => SECTOR_ZH_MAP[k] || k)}</div></div>
+          <div class="rev-dist-box"><div class="rev-dist-title">否决原因分布</div><div class="chip-row">${chipList(dist.vetos, k => VETO_ZH_MAP[k] || k)}</div></div>
+          <div class="rev-dist-box"><div class="rev-dist-title">预警类型与级别分布</div><div class="chip-row">${alSevBadges}${Object.keys(dist.alerts || {}).length ? chipList(dist.alerts, k => ALERT_CODE_ZH_MAP[k] || k) : (alSevBadges ? "" : '<span class="muted">暂无数据</span>')}</div></div>
+          <div class="rev-dist-box"><div class="rev-dist-title">市场温度状态</div><div class="chip-row">${chipList(dist.regimes, k => regMap[k] || k)}</div></div>
+        </div>
+
+        ${listsHtml}
+        ${sugHtml}
+
+        <div class="rev-actions">
+          <div class="rev-copy-row">
+            <button class="btn btn-primary" type="button" onclick="copyReviewText()">复制完整报告 + AI 审查提示词</button>
+            <span class="muted">复制后可直接粘贴给 AI，让它复核证据、验证逻辑并给出修改方案。</span>
+          </div>
+          <textarea id="rev-copy-text" hidden></textarea>
+          <div class="rev-decision-row">
+            <input type="text" id="rev-note" value="${escapeHtml(rev.user_note || "")}" placeholder="可选：记录你的判断或待办备注" />
+            <button class="btn btn-primary" type="button" data-review-id="${escapeHtml(rev.review_id)}" onclick="decideReview(this.dataset.reviewId, 'ACCEPTED')">采纳待办</button>
+            <button class="btn" type="button" data-review-id="${escapeHtml(rev.review_id)}" onclick="decideReview(this.dataset.reviewId, 'DEFERRED')">暂缓</button>
+            <button class="btn" type="button" data-review-id="${escapeHtml(rev.review_id)}" onclick="decideReview(this.dataset.reviewId, 'REJECTED')">忽略</button>
+          </div>
+        </div>
+      `;
+      const copyTa = document.getElementById("rev-copy-text");
+      if (copyTa) copyTa.value = rev.ai_copy_text || "";
+    }
+
+    async function loadReviewDetail(reviewId) {
+      const resp = await fetch(`/api/v1/reviews/${encodeURIComponent(reviewId)}`);
+      if (!resp.ok) {
+        showToast("加载历史复盘失败", "err");
+        return;
+      }
+      const rev = await resp.json();
+      renderReviewDetail(rev);
+      document.querySelectorAll("#rev-history-body tr").forEach(tr => {
+        tr.classList.toggle("is-active", tr.dataset.reviewId === reviewId);
+      });
+      const panel = document.getElementById("review-panel");
+      if (panel) panel.scrollIntoView({ behavior: "smooth", block: "start" });
+      showToast(`已切换到复盘报告 ${reviewId}`);
     }
 
     async function runProjectReview() {

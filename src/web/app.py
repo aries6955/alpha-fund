@@ -27,6 +27,7 @@ from src.web.api import (
 from src.web.auth import get_auth_source, is_admin_authenticated, is_password_configured, web_setup_allowed
 from src.web.jobs import get_job_status
 from src.web.labels import (
+    ALERT_CODE_LABELS,
     ALERT_LABELS,
     REGIME_LABELS,
     VETO_LABELS,
@@ -128,6 +129,7 @@ def create_app(
             "build_rec_plain_reason": build_rec_plain_reason,
             "REGIME_LABELS": REGIME_LABELS,
             "ALERT_LABELS": ALERT_LABELS,
+            "ALERT_CODE_LABELS": ALERT_CODE_LABELS,
             "VETO_LABELS": VETO_LABELS,
         }
     )

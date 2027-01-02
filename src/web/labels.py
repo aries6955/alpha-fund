@@ -47,6 +47,18 @@ ALERT_LABELS: dict[str, tuple[str, str]] = {
     "GREEN": ("状态良好", "未触发任何风险预警，当前可正常关注跟踪。"),
 }
 
+ALERT_CODE_LABELS: dict[str, str] = {
+    "ALERT_CAP_LIMIT": "红灯·限购反转",
+    "ALERT_SELF_BUY": "红灯·自购反转",
+    "ALERT_CROWDING": "红灯·板块拥挤见顶",
+    "ALERT_LLM_RISK": "红灯·季报基本面异动",
+    "ALERT_EVENT_RISK": "红灯·重大风险公告",
+    "ALERT_NAV_MISSING": "红灯·净值断更",
+    "ALERT_POOL_EXIT": "黄灯·掉出合格池",
+    "ALERT_RANK_DECAY": "黄灯·排名衰减",
+    "ALERT_MARKET_WEAK": "黄灯·大盘温度转弱",
+}
+
 REGIME_LABELS: dict[str, dict[str, str]] = {
     "OFFENSIVE": {
         "title": "市场整体偏暖（积极窗口）",
