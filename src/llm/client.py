@@ -160,8 +160,8 @@ def get_llm_config(
     )
 
 
-def is_llm_configured() -> bool:
-    return get_llm_config().configured
+def is_llm_configured(sqlite_path: Path | str | None = None) -> bool:
+    return get_llm_config(sqlite_path=sqlite_path).configured
 
 
 def build_chat_completions_url(base_url: str) -> str:

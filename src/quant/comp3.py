@@ -7,13 +7,30 @@ from scipy.optimize import nnls
 from sklearn.linear_model import Lasso
 
 
-def compute_avg_dd_area(nav_window: np.ndarray) -> float:
-    """Average underwater drawdown area over trailing window (lower is better)."""
+def compute_avg_dd_area(
+    nav_window: np.ndarray,
+    *,
+    half_life: float = 90.0,
+    current_dd_weight: float = 0.25,
+) -> float:
+    """
+    Recency-weighted underwater drawdown area over trailing window (lower is better).
+    Combines an exponential time-weighted drawdown curve (half-life ~90 trading days) with
+    a 25% anchor on current underwater depth so funds that were flat early but collapsed
+    recently cannot score artificially high on drawdown resilience.
+    """
     if len(nav_window) == 0 or not np.all(np.isfinite(nav_window)):
         return np.nan
     peak = np.maximum.accumulate(nav_window)
     dd = np.maximum(0.0, 1.0 - nav_window / np.maximum(peak, 1e-12))
-    return float(np.mean(dd))
+    n = len(dd)
+    if n == 1 or half_life <= 0:
+        return float(np.mean(dd))
+    weights = np.power(0.5, np.arange(n - 1, -1, -1, dtype=float) / float(half_life))
+    weights /= float(weights.sum())
+    ewm_dd = float(np.dot(weights, dd))
+    cw = float(np.clip(current_dd_weight, 0.0, 1.0))
+    return float((1.0 - cw) * ewm_dd + cw * float(dd[-1]))
 
 
 def compute_fit_etf_alpha_lasso(fund_r: np.ndarray, etf_mat: np.ndarray) -> float:
@@ -65,6 +82,7 @@ def compute_comp3_cross_section(
     eligible_codes: list[str],
     weights: tuple[float, float, float] = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
     window: int = 242,
+    twin_corr_threshold: float = 0.96,
 ) -> pd.DataFrame:
     """
     Compute causal Comp3 cross-section at the latest date T of `nav_df`.
@@ -114,14 +132,28 @@ def compute_comp3_cross_section(
     fit_etf = np.zeros(N)
     peer_resid = np.zeros(N)
     inv_dda = np.zeros(N)
+    nav_vs_ma120 = np.zeros(N)
+    above_ma120 = np.ones(N, dtype=bool)
     vol_242 = np.std(W, axis=0, ddof=1) * np.sqrt(242.0)
 
     k_peers = min(5, max(1, N - 1))
+    ma_win = min(120, nav_w.shape[0])
     for j in range(N):
         fit_etf[j] = compute_fit_etf_alpha_lasso(W[:, j], etf_aligned)
-        peers = np.argsort(corr[j])[::-1][:k_peers]
+        row_c = corr[j]
+        # Exclude near-identical twin/clone funds (same manager / duplicate share class) when genuine peers exist
+        non_twin = np.where((row_c <= twin_corr_threshold) & (row_c > -900.0))[0]
+        if len(non_twin) >= k_peers:
+            peers = non_twin[np.argsort(row_c[non_twin])[::-1][:k_peers]]
+        else:
+            peers = np.argsort(row_c)[::-1][:k_peers]
         peer_resid[j] = compute_peer_rep_resid_nnls(W[:, j], W[:, peers])
-        inv_dda[j] = -compute_avg_dd_area(nav_w.values[:, j])
+        nav_col = nav_w.values[:, j]
+        inv_dda[j] = -compute_avg_dd_area(nav_col)
+        ma120 = float(np.mean(nav_col[-ma_win:]))
+        ratio = (float(nav_col[-1]) / ma120 - 1.0) if ma120 > 1e-12 else 0.0
+        nav_vs_ma120[j] = ratio
+        above_ma120[j] = bool(ratio >= 0.0)
 
     df = pd.DataFrame(
         {
@@ -130,6 +162,8 @@ def compute_comp3_cross_section(
             "peer_rep_resid": peer_resid,
             "inv_dd_area": inv_dda,
             "primary_sector": primary_sectors,
+            "nav_vs_ma120": nav_vs_ma120,
+            "above_ma120": above_ma120,
         },
         index=pd.Index(codes, name="fund_code"),
     )

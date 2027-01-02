@@ -215,6 +215,8 @@ def api_dashboard(request: Request, trade_date: str | None = Query(default=None)
                 z_inv_dda=float(r["z_inv_dda"]),
                 consecutive_days=int(r["consecutive_days"] or 1),
                 primary_sector=r["primary_sector"],
+                trend_status=str(r["trend_status"] or "STABILIZED") if "trend_status" in r.keys() else "STABILIZED",
+                nav_vs_ma120=float(r["nav_vs_ma120"]) if ("nav_vs_ma120" in r.keys() and r["nav_vs_ma120"] is not None) else None,
                 llm_summary=r["llm_summary"],
                 evidence_quotes=quote_map.get(r["fund_code"], []),
                 evolution_version=r["evolution_version"],

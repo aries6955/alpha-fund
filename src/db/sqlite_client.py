@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS daily_recommendations (
     z_inv_dda REAL NOT NULL,
     consecutive_days INTEGER DEFAULT 1,
     primary_sector TEXT,
+    trend_status TEXT DEFAULT 'STABILIZED',
+    nav_vs_ma120 REAL,
     llm_summary TEXT,
     evolution_version TEXT NOT NULL,
     created_at TEXT NOT NULL,
@@ -229,6 +231,11 @@ def init_sqlite(db_path: Path | str = SQLITE_PATH) -> None:
         tf_cols = {r["name"] for r in con.execute("PRAGMA table_info(tracked_funds)").fetchall()}
         if "entry_nav_date" not in tf_cols:
             con.execute("ALTER TABLE tracked_funds ADD COLUMN entry_nav_date TEXT")
+        rec_cols = {r["name"] for r in con.execute("PRAGMA table_info(daily_recommendations)").fetchall()}
+        if "trend_status" not in rec_cols:
+            con.execute("ALTER TABLE daily_recommendations ADD COLUMN trend_status TEXT DEFAULT 'STABILIZED'")
+        if "nav_vs_ma120" not in rec_cols:
+            con.execute("ALTER TABLE daily_recommendations ADD COLUMN nav_vs_ma120 REAL")
         # Seed default v2.0.0 equal-weight evolution version if empty
         row = con.execute("SELECT COUNT(*) AS cnt FROM evolution_versions").fetchone()
         if row["cnt"] == 0:

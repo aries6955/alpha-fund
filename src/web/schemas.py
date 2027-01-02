@@ -26,6 +26,8 @@ class RecommendationOut(BaseModel):
     z_inv_dda: float
     consecutive_days: int
     primary_sector: str | None = None
+    trend_status: str = "STABILIZED"
+    nav_vs_ma120: float | None = None
     llm_summary: str | None = None
     evidence_quotes: list[str] = []
     evolution_version: str

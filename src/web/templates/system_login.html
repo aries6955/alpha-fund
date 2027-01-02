@@ -2,10 +2,20 @@
 {% block title %}{% if mode == 'setup' %}设置管理密码{% else %}管理员登录{% endif %} - 基金推荐与预警助手{% endblock %}
 
 {% block content %}
-  <div style="max-width:480px; margin:36px auto;">
-    <section class="card card-lg" style="padding:32px; display:flex; flex-direction:column; gap:20px;">
+  <style>
+    .login-wrap { max-width: 480px; margin: 36px auto; }
+    .login-card { padding: 32px; display: flex; flex-direction: column; gap: 20px; }
+    .login-logo { width: 56px; height: 56px; }
+    @media (max-width: 640px) {
+      .login-wrap { margin: 8px auto; }
+      .login-card { padding: 20px 16px; gap: 16px; }
+      .login-logo { width: 42px; height: 42px; }
+    }
+  </style>
+  <div class="login-wrap">
+    <section class="card card-lg login-card">
       <div style="display:flex; align-items:center; gap:14px;">
-        <img class="brand-logo" src="/static/amber_logo.png" alt="基金推荐与预警助手 Logo" style="width:56px; height:56px;" />
+        <img class="brand-logo login-logo" src="/static/amber_logo.png" alt="基金推荐与预警助手 Logo" />
         <div>
           {% if mode == 'setup' and not setup_allowed %}
             <h1 class="font-display" style="margin:0; font-size:20px; font-weight:600;">管理密码尚未配置</h1>

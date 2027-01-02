@@ -37,6 +37,20 @@ SECTOR_CODES = list(SECTOR_ETF_PROXIES.keys())
 BOND_PROXY_CODE = "BOND_5Y"
 BENCHMARK_CODE = "sh000300"
 
+# Broad-market & size/style ETFs used ONLY as extra regression basis for Comp3 fitETF_Alpha_Lasso
+# (excluded from S7 17-sector breadth thermometer and Guoxin sector crowding).
+BROAD_STYLE_ETF_PROXIES: dict[str, tuple[str, str]] = {
+    "BROAD_CSI300": ("sh510300", "沪深300ETF"),
+    "BROAD_CSI500": ("sh510500", "中证500ETF"),
+    "BROAD_CSI1000": ("sh512100", "中证1000ETF"),
+    "BROAD_CHINEXT": ("sz159915", "创业板ETF"),
+    "BROAD_STAR50": ("sh588000", "科创50ETF"),
+}
+BROAD_STYLE_CODES = list(BROAD_STYLE_ETF_PROXIES.keys())
+
+# Minimum latest fund AUM (CNY) to avoid illiquid/liquidation-risk mini funds (default: 100M CNY = 1亿元)
+MIN_FUND_AUM_CNY = float(os.getenv("MIN_FUND_AUM_CNY", "100000000"))
+
 # 2026 CSRC redemption fee floors (证监会公告〔2025〕22号)
 CSRC_2026_ACTIVE_REDEMPTION_TIERS = [
     (7, 0.015),    # < 7 calendar days: >= 1.50%

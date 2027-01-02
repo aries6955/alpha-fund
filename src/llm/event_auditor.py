@@ -18,8 +18,11 @@ from src.llm.client import chat_completion_json, get_llm_config
 logger = logging.getLogger(__name__)
 
 
+_QUOTE_PUNCT_RE = re.compile(r"[\s\"'“”‘’「」『』《》〈〉【】()（）\[\]·•…—\-_,，.。;；:：!！?？、/\\]+")
+
+
 def _normalize_quote_text(s: str) -> str:
-    return re.sub(r"\s+", "", str(s or ""))
+    return _QUOTE_PUNCT_RE.sub("", str(s or "")).lower()
 
 
 class AnnouncementAuditSchema(BaseModel):
@@ -118,9 +121,10 @@ def audit_announcement_with_llm(
     api_key: str | None = None,
     base_url: str | None = None,
     model: str | None = None,
+    sqlite_path: Path | str | None = None,
 ) -> AnnouncementAuditSchema | None:
     """Use OpenAI-compatible fast model to classify an ambiguous or risk-sensitive fund announcement."""
-    conf = get_llm_config(api_key=api_key, base_url=base_url)
+    conf = get_llm_config(api_key=api_key, base_url=base_url, sqlite_path=sqlite_path)
     if not conf.api_key or not title.strip():
         return None
 
@@ -191,7 +195,7 @@ def review_events_with_llm(
         return empty, {"skipped": True, "reason": "no_events", "audited": 0, "cached": 0, "cleared": 0, "added_risk": 0}
 
     orig_attrs = dict(getattr(events_df, "attrs", {}))
-    llm_available = llm_auditor is not None or get_llm_config().configured
+    llm_available = llm_auditor is not None or get_llm_config(sqlite_path=sqlite_path).configured
     if not llm_available:
         kept = events_df[events_df["event"].isin(["CAP_LIMIT", "SELF_BUY", "FUND_RISK"])].copy()
         kept.attrs.update(orig_attrs)
@@ -199,7 +203,11 @@ def review_events_with_llm(
 
     cached_map = _load_cached_event_audits(sqlite_path)
     fetch_text = text_fetcher or fetch_document_text
-    audit_fn = llm_auditor or audit_announcement_with_llm
+    audit_fn = (
+        llm_auditor
+        if llm_auditor is not None
+        else (lambda fc, ev_date, title, body: audit_announcement_with_llm(fc, ev_date, title, body, sqlite_path=sqlite_path))
+    )
 
     attempted = 0
     new_audits = 0

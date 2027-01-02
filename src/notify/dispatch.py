@@ -20,12 +20,15 @@ def build_daily_card(res: dict[str, Any]) -> tuple[str, str]:
     if isinstance(briefing, dict) and briefing.get("summary_md"):
         tag = "AI 简报" if briefing.get("used_llm") else "今日简报"
         lines.append(f"**{tag}**：{briefing['summary_md']}")
+    if regime == "DEFENSIVE":
+        lines.append("⚠️ 当前市场温度处于防御震荡期，以下 Top-3 仅作逆风观察参考，请谨慎决策。")
     recs = res.get("recommendations") or []
     if recs:
         lines.append("**今日 Top-3**")
         for r in recs:
             tag = "首推" if r.get("role") == "PRIMARY" else "并列核心"
-            lines.append(f"- #{r['rank']} {tag} {r['fund_code']} {r['fund_name']}（Comp3 {r['comp3_score']:.2f}）")
+            t_label = " · 逆风观察" if r.get("trend_status") == "HEADWIND" else (" · 右侧企稳" if r.get("trend_status") == "STABILIZED" else "")
+            lines.append(f"- #{r['rank']} {tag} {r['fund_code']} {r['fund_name']}（Comp3 {r['comp3_score']:.2f}{t_label}）")
     else:
         lines.append("今日无可推荐基金（全部被否决门拦截）。")
 

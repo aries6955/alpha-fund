@@ -9,7 +9,16 @@ from typing import Any, Callable
 import numpy as np
 import pandas as pd
 
-from src.config import BENCHMARK_CODE, BOND_PROXY_CODE, DUCKDB_PATH, SECTOR_CODES, SQLITE_PATH, PipelineCancelled
+from src.config import (
+    BENCHMARK_CODE,
+    BOND_PROXY_CODE,
+    BROAD_STYLE_CODES,
+    DUCKDB_PATH,
+    MIN_FUND_AUM_CNY,
+    SECTOR_CODES,
+    SQLITE_PATH,
+    PipelineCancelled,
+)
 from src.data.direct_fetcher import DataIntegrityError
 from src.db.duckdb_client import get_duckdb_connection, init_duckdb
 from src.db.sqlite_client import get_active_evolution_version, get_sqlite_connection, init_sqlite
@@ -78,17 +87,25 @@ def run_daily_engine(
 
     scon = get_sqlite_connection(sqlite_path)
     try:
-        meta_rows = scon.execute("SELECT fund_code, fund_name, fund_type FROM fund_meta").fetchall()
+        meta_rows = scon.execute("SELECT fund_code, fund_name, fund_type, latest_aum_cny FROM fund_meta").fetchall()
     finally:
         scon.close()
 
     fund_names: dict[str, str] = {}
+    fund_aums: dict[str, float] = {}
     clean_meta_codes: set[str] = set()
     for r in meta_rows:
         fc = str(r["fund_code"])
         fn = str(r["fund_name"] or fc)
         ft = r["fund_type"]
         fund_names[fc] = fn
+        if r["latest_aum_cny"] is not None:
+            try:
+                av = float(r["latest_aum_cny"])
+                if np.isfinite(av) and av > 0:
+                    fund_aums[fc] = av
+            except Exception:
+                pass
         if is_clean_active_equity_name(fn, ft):
             clean_meta_codes.add(fc)
 
@@ -190,12 +207,22 @@ def run_daily_engine(
     thermometer = compute_market_thermometer(sec_close, bm_df, overheated_sectors=list(overheated_sectors))
 
     # Layer 2: Comp3 cross-section using active Layer 4 weights
+    # Build regression basis: 17 equity sectors + broad-market/style ETFs (or CSI 300 benchmark fallback)
     weights = (float(evo["w_fit_etf"]), float(evo["w_peer_resid"]), float(evo["w_inv_dda"]))
-    etf_basis = (
-        pd.concat([sec_ret, extra_etf_ret_df.reindex(dates).fillna(0.0)], axis=1)
-        if extra_etf_ret_df is not None and not extra_etf_ret_df.empty
-        else sec_ret
-    )
+    basis_parts: list[pd.DataFrame] = [sec_ret]
+    broad_df = idx_raw[idx_raw["index_code"].isin(BROAD_STYLE_CODES)]
+    if not broad_df.empty:
+        broad_ret = broad_df.pivot(index="trade_date", columns="index_code", values="pct_change").sort_index()
+        broad_aligned = broad_ret.reindex(dates)
+        valid_broad = [c for c in broad_aligned.columns if broad_aligned[c].iloc[-242:].notna().mean() >= 0.90]
+        if valid_broad:
+            basis_parts.append(broad_aligned[valid_broad].fillna(0.0))
+    if not any("BROAD_CSI300" in p.columns for p in basis_parts):
+        basis_parts.append(bm_df["pct_change"].astype(float).fillna(0.0).rename(BENCHMARK_CODE).to_frame())
+    if extra_etf_ret_df is not None and not extra_etf_ret_df.empty:
+        basis_parts.append(extra_etf_ret_df.reindex(dates).fillna(0.0))
+    etf_basis = pd.concat(basis_parts, axis=1)
+    etf_basis = etf_basis.loc[:, ~etf_basis.columns.duplicated()]
     comp3_df = compute_comp3_cross_section(
         nav_df=f_nav,
         etf_ret_df=etf_basis,
@@ -269,12 +296,42 @@ def run_daily_engine(
         except Exception as exc:
             event_audit_stats = {"skipped": False, "error": str(exc)}
 
-    # Optional incremental Stage-1 periodic report audit on prioritized candidates + ACTIVE tracked funds
+    if cancel_check is not None:
+        cancel_check()
+    cap_map, self_map = build_active_event_maps(events_df, ev_ref_date, inclusive=event_inclusive)
+    fund_risk_map = build_active_risk_event_map(events_df, ev_ref_date, inclusive=event_inclusive)
+    mini_fund_map: dict[str, str] = {}
+    if MIN_FUND_AUM_CNY > 0:
+        for fc, aum_val in fund_aums.items():
+            if aum_val < MIN_FUND_AUM_CNY:
+                mini_fund_map[fc] = (
+                    f"最新规模 {aum_val / 1e8:.2f} 亿元 (< {MIN_FUND_AUM_CNY / 1e8:.2f} 亿元)，流动性与清盘风险偏高"
+                )
+
+    # Incremental Stage-1 periodic report audit runs AFTER deterministic vetos so LLM budget is spent
+    # strictly on surviving Top candidates + ACTIVE tracked funds (never wasted on already-vetoed funds).
     report_audit_stats: dict[str, Any] = {"skipped": True}
+    audited_in_run: set[str] = set()
     if report_auditor is not None and not comp3_df.empty:
-        priority_report_codes = list(
-            dict.fromkeys(cand_codes[skip_n : skip_n + 25] + active_codes)
-        )
+        clean_primary: list[str] = []
+        clean_fallback: list[str] = []
+        for fc in cand_codes[skip_n:]:
+            if fc in cap_map or fc in self_map or fc in unverified_codes or fc in fund_risk_map or fc in mini_fund_map:
+                continue
+            psec = str(comp3_df.loc[fc, "primary_sector"]) if fc in comp3_df.index else "UNKNOWN"
+            if psec in overheated_sectors:
+                continue
+            is_stab = bool(comp3_df.loc[fc, "above_ma120"]) if ("above_ma120" in comp3_df.columns and fc in comp3_df.index) else True
+            is_resil = float(comp3_df.loc[fc, "z_inv_dda"]) >= 0.0 if fc in comp3_df.index else True
+            if is_stab and is_resil:
+                clean_primary.append(fc)
+            else:
+                clean_fallback.append(fc)
+            if len(clean_primary) >= 15:
+                break
+        clean_candidates = (clean_primary + clean_fallback)[:15]
+        priority_report_codes = list(dict.fromkeys(clean_candidates + active_codes))
+        audited_in_run.update(priority_report_codes)
         if cancel_check is not None:
             cancel_check()
         try:
@@ -286,8 +343,6 @@ def run_daily_engine(
 
     if cancel_check is not None:
         cancel_check()
-    cap_map, self_map = build_active_event_maps(events_df, ev_ref_date, inclusive=event_inclusive)
-    fund_risk_map = build_active_risk_event_map(events_df, ev_ref_date, inclusive=event_inclusive)
     llm_veto_map, llm_audit_map = load_latest_llm_audits(sqlite_path)
     recs, veto_logs = select_top3_with_vetos(
         comp3_df=comp3_df,
@@ -299,7 +354,45 @@ def run_daily_engine(
         top_k=top_k,
         unverified_codes=unverified_codes,
         fund_risk_map=fund_risk_map,
+        mini_fund_map=mini_fund_map,
     )
+
+    # Guarantee Top-3 audit backfill: if any chosen Top-3 fund wasn't in the first audit batch, audit it now
+    # and re-select if it triggers a newly discovered LLM quarterly report veto.
+    if report_auditor is not None and recs:
+        for _ in range(2):
+            missing_rec_codes = [
+                r["fund_code"]
+                for r in recs
+                if r["fund_code"] not in llm_audit_map and r["fund_code"] not in audited_in_run
+            ]
+            if not missing_rec_codes:
+                break
+            audited_in_run.update(missing_rec_codes)
+            if cancel_check is not None:
+                cancel_check()
+            try:
+                report_auditor(missing_rec_codes, ev_ref_date)
+            except PipelineCancelled:
+                raise
+            except Exception:
+                break
+            llm_veto_map, llm_audit_map = load_latest_llm_audits(sqlite_path)
+            if any(c in llm_veto_map for c in missing_rec_codes):
+                recs, veto_logs = select_top3_with_vetos(
+                    comp3_df=comp3_df,
+                    fund_names=fund_names,
+                    cap_limit_map=cap_map,
+                    self_buy_map=self_map,
+                    overheated_sectors=overheated_sectors,
+                    llm_veto_map=llm_veto_map,
+                    top_k=top_k,
+                    unverified_codes=unverified_codes,
+                    fund_risk_map=fund_risk_map,
+                    mini_fund_map=mini_fund_map,
+                )
+            else:
+                break
 
     # Persist to SQLite: thermometer, recommendations, vetos, tracked_funds, turning_point_alerts
     scon = get_sqlite_connection(sqlite_path)
@@ -370,8 +463,8 @@ def run_daily_engine(
                 INSERT INTO daily_recommendations (
                     trade_date, rank, role, fund_code, fund_name, comp3_score,
                     z_fit_etf, z_peer_resid, z_inv_dda, consecutive_days,
-                    primary_sector, llm_summary, evolution_version, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    primary_sector, trend_status, nav_vs_ma120, llm_summary, evolution_version, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     latest_date_str,
@@ -385,6 +478,8 @@ def run_daily_engine(
                     rec["z_inv_dda"],
                     consec,
                     rec["primary_sector"],
+                    rec.get("trend_status", "STABILIZED"),
+                    rec.get("nav_vs_ma120"),
                     llm_sum,
                     evo["version_id"],
                     now_iso,

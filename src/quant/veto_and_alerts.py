@@ -89,9 +89,17 @@ def select_top3_with_vetos(
     top_k: int = 3,
     unverified_codes: set[str] | None = None,
     fund_risk_map: dict[str, str] | None = None,
+    mini_fund_map: dict[str, str] | None = None,
+    max_per_sector: int = 1,
+    prefer_positive_dd_z: bool = True,
+    prefer_trend_stabilized: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """
-    Apply 4 empirically verified hard vetos + LLM quarterly audit & semantic announcement risk vetos and select Top-K.
+    Apply empirically verified hard vetos + mini-fund AUM floor + LLM quarterly/event risk vetos and select Top-K.
+    Within the surviving 5%-20% candidate zone, prefers right-side stabilized funds (`above_ma120 == True`,
+    low-frequency 120d half-year trend health check), drawdown-resilient funds (`z_inv_dda >= 0`), and
+    sector diversification (`max_per_sector` per primary sector), with guaranteed fallback so daily
+    recommendations are never silenced (0-day silence).
     Returns (recommendations, veto_logs).
     """
     if comp3_df.empty:
@@ -100,12 +108,34 @@ def select_top3_with_vetos(
     llm_veto_map = llm_veto_map or {}
     unverified_codes = unverified_codes or set()
     fund_risk_map = fund_risk_map or {}
+    mini_fund_map = mini_fund_map or {}
     ranked = comp3_df.sort_values("comp3_score", ascending=False)
     n_total = len(ranked)
     skip_n = max(1, int(0.05 * n_total)) if n_total >= 10 else 0
 
     recs: list[dict[str, Any]] = []
+    deferred_same_sector: list[dict[str, Any]] = []
+    deferred_headwind: list[dict[str, Any]] = []
+    deferred_weak_dd: list[dict[str, Any]] = []
+    sector_counts: dict[str, int] = {}
     veto_logs: list[dict[str, Any]] = []
+
+    def _make_item(fc: str, fname: str, row: pd.Series, score: float, psec: str, is_stabilized: bool) -> dict[str, Any]:
+        vs_ma = row.get("nav_vs_ma120") if "nav_vs_ma120" in row.index else None
+        vs_ma_val = round(float(vs_ma), 4) if (vs_ma is not None and pd.notna(vs_ma)) else None
+        return {
+            "rank": 0,
+            "role": "BACKUP",
+            "fund_code": fc,
+            "fund_name": fname,
+            "comp3_score": round(score, 4),
+            "z_fit_etf": round(float(row["z_fit_etf"]), 4),
+            "z_peer_resid": round(float(row["z_peer_resid"]), 4),
+            "z_inv_dda": round(float(row["z_inv_dda"]), 4),
+            "primary_sector": psec,
+            "trend_status": "STABILIZED" if is_stabilized else "HEADWIND",
+            "nav_vs_ma120": vs_ma_val,
+        }
 
     for idx, (fc, row) in enumerate(ranked.iterrows()):
         fname = fund_names.get(fc, fc)
@@ -172,6 +202,18 @@ def select_top3_with_vetos(
             )
             continue
 
+        if fc in mini_fund_map:
+            veto_logs.append(
+                {
+                    "fund_code": fc,
+                    "fund_name": fname,
+                    "comp3_score": round(score, 4),
+                    "veto_reason": "MINI_FUND_AUM",
+                    "detail": mini_fund_map[fc],
+                }
+            )
+            continue
+
         if fc in llm_veto_map:
             veto_logs.append(
                 {
@@ -197,23 +239,35 @@ def select_top3_with_vetos(
             continue
 
         if len(recs) < top_k:
-            rank_num = len(recs) + 1
-            recs.append(
-                {
-                    "rank": rank_num,
-                    "role": "PRIMARY" if rank_num == 1 else "BACKUP",
-                    "fund_code": fc,
-                    "fund_name": fname,
-                    "comp3_score": round(score, 4),
-                    "z_fit_etf": round(float(row["z_fit_etf"]), 4),
-                    "z_peer_resid": round(float(row["z_peer_resid"]), 4),
-                    "z_inv_dda": round(float(row["z_inv_dda"]), 4),
-                    "primary_sector": psec,
-                }
-            )
+            has_ma_col = "above_ma120" in row.index and pd.notna(row["above_ma120"])
+            is_stabilized = bool(row["above_ma120"]) if has_ma_col else True
+            item = _make_item(fc, fname, row, score, psec, is_stabilized)
+            if prefer_positive_dd_z and float(row["z_inv_dda"]) < 0.0:
+                deferred_weak_dd.append(item)
+            elif prefer_trend_stabilized and not is_stabilized:
+                deferred_headwind.append(item)
+            elif max_per_sector > 0 and psec != "UNKNOWN" and sector_counts.get(psec, 0) >= max_per_sector:
+                deferred_same_sector.append(item)
+            else:
+                recs.append(item)
+                if psec != "UNKNOWN":
+                    sector_counts[psec] = sector_counts.get(psec, 0) + 1
         # Keep scanning top 20 candidates to populate transparent veto audit log
         if len(recs) >= top_k and idx >= max(20, skip_n + 10):
             break
+
+    # Guaranteed fallback (0-day silence):
+    # 1) same-sector stabilized resilient -> 2) headwind resilient (diverse sector preferred) -> 3) drawdown-weak
+    if len(recs) < top_k:
+        for pool in (deferred_same_sector, deferred_headwind, deferred_weak_dd):
+            for item in pool:
+                if len(recs) >= top_k:
+                    break
+                recs.append(item)
+
+    for rank_num, item in enumerate(recs, start=1):
+        item["rank"] = rank_num
+        item["role"] = "PRIMARY" if rank_num == 1 else "BACKUP"
 
     return recs, veto_logs
 

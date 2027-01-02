@@ -17,7 +17,14 @@ import numpy as np
 import pandas as pd
 import requests
 
-from src.config import BENCHMARK_CODE, DUCKDB_PATH, SECTOR_ETF_PROXIES, SQLITE_PATH, PipelineCancelled
+from src.config import (
+    BENCHMARK_CODE,
+    BROAD_STYLE_ETF_PROXIES,
+    DUCKDB_PATH,
+    SECTOR_ETF_PROXIES,
+    SQLITE_PATH,
+    PipelineCancelled,
+)
 from src.data.calendar import (
     expected_nav_trade_date,
     is_a_share_trading_day,
@@ -26,7 +33,7 @@ from src.data.calendar import (
 )
 from src.db.duckdb_client import get_duckdb_connection, init_duckdb
 from src.db.sqlite_client import get_sqlite_connection, init_sqlite, record_system_log, set_sync_health
-from src.quant.universe import is_clean_active_equity_name
+from src.quant.universe import canonical_fund_base_name, is_clean_active_equity_name
 
 _T = TypeVar("_T")
 
@@ -70,6 +77,7 @@ DEFAULT_HEADERS = {
 }
 _ACWORTH_RE = re.compile(r"Data_ACWorthTrend\s*=\s*(\[.*?\]);", re.S)
 _NETWORTH_RE = re.compile(r"Data_netWorthTrend\s*=\s*(\[.*?\]);", re.S)
+_FLUCT_SCALE_RE = re.compile(r"Data_fluctuationScale\s*=\s*(\{.*?\});", re.S)
 _SINA_HFQ_RE = re.compile(r"=\s*(\{.*?\})\s*(?:;|\r?\n|/\*|$)", re.S)
 _ETF_SPLIT_ANOMALY_THRESHOLD = 0.22  # Beyond A-share ETF +/-20% daily limit -> indicates unadjusted split
 _CAP_LIMIT_KEYWORDS = ("暂停大额申购", "限制大额申购", "调整大额申购")
@@ -196,6 +204,31 @@ def _call_with_retry(
     raise last_exc
 
 
+def _parse_pingzhongdata_aum_cny(text: str) -> float | None:
+    """Extract latest net asset scale (CNY) from Eastmoney pingzhongdata `Data_fluctuationScale` (unit: 亿元)."""
+    m = _FLUCT_SCALE_RE.search(text or "")
+    if not m:
+        return None
+    try:
+        payload = json.loads(m.group(1))
+    except Exception:
+        return None
+    series = payload.get("series") if isinstance(payload, dict) else None
+    if not isinstance(series, list) or not series:
+        return None
+    for item in reversed(series):
+        val_raw = item.get("y") if isinstance(item, dict) else item
+        if val_raw in (None, ""):
+            continue
+        try:
+            val_yi = float(val_raw)
+        except Exception:
+            continue
+        if np.isfinite(val_yi) and val_yi > 0:
+            return round(val_yi * 1e8, 2)
+    return None
+
+
 def _parse_pingzhongdata_nav(
     text: str,
     fund_code: str,
@@ -207,7 +240,9 @@ def _parse_pingzhongdata_nav(
       building a time-invariant forward-adjusted `adj_nav` anchored at inception (`adj_nav[0] = unit_nav[0]`).
       This eliminates the additive-dividend denominator distortion present in `Data_ACWorthTrend`.
     - Fallback: `Data_ACWorthTrend` when `Data_netWorthTrend` is absent/empty.
+    - Also attaches `latest_aum_cny` (parsed from `Data_fluctuationScale`) into `df.attrs`.
     """
+    latest_aum = _parse_pingzhongdata_aum_cny(text)
     ac_map: dict[date, float] = {}
     m_ac = _ACWORTH_RE.search(text)
     if m_ac:
@@ -281,7 +316,10 @@ def _parse_pingzhongdata_nav(
             if df.empty:
                 return pd.DataFrame()
             df.insert(0, "fund_code", str(fund_code))
-            return df[["fund_code", "trade_date", "unit_nav", "cum_nav", "adj_nav", "adj_return"]]
+            out_df = df[["fund_code", "trade_date", "unit_nav", "cum_nav", "adj_nav", "adj_return"]]
+            if latest_aum is not None:
+                out_df.attrs["latest_aum_cny"] = latest_aum
+            return out_df
 
     # Fallback: Data_ACWorthTrend only
     if not ac_map:
@@ -294,7 +332,10 @@ def _parse_pingzhongdata_nav(
     df["cum_nav"] = df["adj_nav"]
     df["adj_return"] = df["adj_nav"].pct_change().fillna(0.0)
     df.insert(0, "fund_code", str(fund_code))
-    return df[["fund_code", "trade_date", "unit_nav", "cum_nav", "adj_nav", "adj_return"]]
+    out_df = df[["fund_code", "trade_date", "unit_nav", "cum_nav", "adj_nav", "adj_return"]]
+    if latest_aum is not None:
+        out_df.attrs["latest_aum_cny"] = latest_aum
+    return out_df
 
 
 def fetch_pingzhongdata_nav(
@@ -692,6 +733,7 @@ def _fetch_adjusted_sector_etf(
     sec_name: str,
     min_date: date,
     *,
+    index_type: str = "SECTOR",
     retries: int = 3,
     base_delay: float = 0.5,
     label_suffix: str = "",
@@ -705,7 +747,7 @@ def _fetch_adjusted_sector_etf(
         sleep_fn=sleep_fn,
     )
     hfq_factors = fetch_etf_hfq_factors_sina(etf_sym, retries=2, sleep_fn=sleep_fn)
-    norm = _normalize_index_df(raw, sec_code, sec_name, "SECTOR", min_date, hfq_factors=hfq_factors)
+    norm = _normalize_index_df(raw, sec_code, sec_name, index_type, min_date, hfq_factors=hfq_factors)
     if hfq_factors is None:
         max_jump = float(norm["pct_change"].abs().max()) if not norm.empty else 0.0
         if max_jump > _ETF_SPLIT_ANOMALY_THRESHOLD:
@@ -779,6 +821,38 @@ def sync_indices_to_duckdb(
                 print(f"[ERROR] Recovery failed for ETF {sec_code} ({etf_sym}): {exc}")
                 still_missing.append(sec_code)
 
+    # Sync broad-market & size/style ETFs for Comp3 fitETF_Alpha_Lasso regression basis (best-effort with recovery)
+    failed_broad: list[tuple[str, str, str]] = []
+    for b_code, (etf_sym, b_name) in BROAD_STYLE_ETF_PROXIES.items():
+        try:
+            frames.append(
+                _fetch_adjusted_sector_etf(
+                    b_code, etf_sym, b_name, min_date, index_type="BROAD_ETF", retries=2, base_delay=0.5, sleep_fn=sleep_fn
+                )
+            )
+        except Exception as exc:
+            print(f"[WARN] Pass-1 failed to fetch broad ETF {b_code} ({etf_sym}): {exc}")
+            failed_broad.append((b_code, etf_sym, b_name))
+    if failed_broad:
+        sleep_fn(1.5)
+        for b_code, etf_sym, b_name in failed_broad:
+            try:
+                frames.append(
+                    _fetch_adjusted_sector_etf(
+                        b_code,
+                        etf_sym,
+                        b_name,
+                        min_date,
+                        index_type="BROAD_ETF",
+                        retries=2,
+                        base_delay=0.8,
+                        label_suffix="-recovery",
+                        sleep_fn=sleep_fn,
+                    )
+                )
+            except Exception as exc:
+                print(f"[WARN] Recovery failed for broad ETF {b_code} ({etf_sym}), continuing with available basis: {exc}")
+
     combined = pd.concat(frames, ignore_index=True)
     fetched_codes = sorted(combined["index_code"].unique().tolist())
     placeholders = ",".join(["?"] * len(fetched_codes))
@@ -841,8 +915,10 @@ def select_candidate_funds(
         axis=1,
     )
     df = df[keep_mask].copy()
-    df["base_name"] = df["fund_name"].str.replace(r"A$", "", regex=True).str.strip()
-    df = df.sort_values(["fund_code"]).drop_duplicates("base_name", keep="first")
+    df["base_name"] = df["fund_name"].map(canonical_fund_base_name)
+    # Prefer A / no-suffix primary shares over other variants when deduplicating by base_name
+    df["_share_prio"] = df["fund_name"].map(lambda n: 0 if (n.endswith("A") or not n[-1:].isascii()) else 1)
+    df = df.sort_values(["_share_prio", "fund_code"]).drop_duplicates("base_name", keep="first").drop(columns=["_share_prio"])
     if limit is not None and limit > 0:
         df = df.head(limit)
     return df.reset_index(drop=True)
@@ -1014,6 +1090,7 @@ def sync_real_market_data(
     )
     buffer: list[pd.DataFrame] = []
     realign_buf: set[str] = set()
+    aum_by_code: dict[str, float] = {}
     total_nav_written = 0
     realigned_count = 0
     qualified_codes: set[str] = {c for c, (_dt, cnt, _nav) in existing_stats.items() if cnt >= 242 and c in set(codes)}
@@ -1022,6 +1099,9 @@ def sync_real_market_data(
         nonlocal total_nav_written, realigned_count
         if df.empty:
             return
+        aum_val = getattr(df, "attrs", {}).get("latest_aum_cny")
+        if aum_val is not None and np.isfinite(float(aum_val)) and float(aum_val) > 0:
+            aum_by_code[c] = float(aum_val)
         if is_inc and c in existing_stats:
             max_dt, _, prev_anchor_nav = existing_stats[c]
             anchor_rows = df[df["trade_date"] == max_dt]
@@ -1137,6 +1217,7 @@ def sync_real_market_data(
                 r["fund_type"],
                 r["purchase_status"],
                 None if pd.isna(r["daily_limit_cny"]) else float(r["daily_limit_cny"]),
+                aum_by_code.get(str(r["fund_code"])),
                 now_iso,
             )
             for _, r in meta_subset.iterrows()
@@ -1144,13 +1225,14 @@ def sync_real_market_data(
         scon.executemany(
             """
             INSERT INTO fund_meta (
-                fund_code, fund_name, fund_type, purchase_status, daily_limit_cny, is_active, is_eligible, updated_at
-            ) VALUES (?, ?, ?, ?, ?, 1, 1, ?)
+                fund_code, fund_name, fund_type, purchase_status, daily_limit_cny, latest_aum_cny, is_active, is_eligible, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?)
             ON CONFLICT(fund_code) DO UPDATE SET
                 fund_name=excluded.fund_name,
                 fund_type=excluded.fund_type,
                 purchase_status=excluded.purchase_status,
                 daily_limit_cny=excluded.daily_limit_cny,
+                latest_aum_cny=COALESCE(excluded.latest_aum_cny, fund_meta.latest_aum_cny),
                 is_active=1,
                 updated_at=excluded.updated_at
             """,
@@ -1387,7 +1469,7 @@ def run_sync_and_daily(
 
     event_today = today_shanghai()
     jjgg_since = event_today - timedelta(days=90)
-    llm_ready = is_llm_configured()
+    llm_ready = is_llm_configured(sqlite_path=sqlite_path)
     print(f"[PIPELINE] Running daily_run with real data & targeted JJGG events (llm={'ON' if llm_ready else 'OFF'})...")
     _check_cancelled(cancel_check)
     try:

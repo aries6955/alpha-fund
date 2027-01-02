@@ -20,8 +20,11 @@ from src.llm.client import chat_completion_json, get_llm_config
 logger = logging.getLogger(__name__)
 
 
+_QUOTE_PUNCT_RE = re.compile(r"[\s\"'“”‘’「」『』《》〈〉【】()（）\[\]·•…—\-_,，.。;；:：!！?？、/\\]+")
+
+
 def _normalize_quote_text(s: str) -> str:
-    return re.sub(r"\s+", "", str(s or ""))
+    return _QUOTE_PUNCT_RE.sub("", str(s or "")).lower()
 
 
 class QuarterlyReportAuditSchema(BaseModel):
@@ -147,16 +150,18 @@ def audit_report_text_with_llm(
     api_key: str | None = None,
     base_url: str | None = None,
     model: str | None = None,
+    sqlite_path: Path | str | None = None,
+    max_retries: int = 1,
 ) -> QuarterlyReportAuditSchema | None:
     """Call OpenAI-compatible LLM strictly for Stage-1 JSON extraction; returns None if API key unset or invalid."""
-    conf = get_llm_config(api_key=api_key, base_url=base_url)
+    conf = get_llm_config(api_key=api_key, base_url=base_url, sqlite_path=sqlite_path)
     if not conf.api_key or not report_excerpt.strip():
         return None
 
     system_prompt = (
         "你是公募基金定期报告风控审计员。请严格根据提供的报告原文抽取结构化 JSON，"
         "不得编造原文中不存在的数字或句子，绝不预测未来净值也不给仓位建议。"
-        "evidence_quotes 必须逐字摘录原文句子（每条至少 8 个字符）。"
+        "evidence_quotes 必须逐字复制原文中的连续句子（每条至少 8 个字符，禁止改写或省略中间字词）。"
         "判断要点：是否发生风格大幅漂移（style_drift_risk=HIGH）、基金经理离任/变更（manager_change_risk=true）、"
         "清盘预警/连续低于5000万元/单一持有人占比过高等重大风险（veto_recommended=true）。"
         "仅返回合法 JSON，字段包含: fund_code, report_period, pos_tone_score(0-1), "
@@ -164,34 +169,52 @@ def audit_report_text_with_llm(
         "style_drift_risk(LOW/MEDIUM/HIGH), manager_change_risk(bool), "
         "veto_recommended(bool), summary_zh(简洁中文摘要), evidence_quotes(非空字符串数组)。"
     )
-    user_prompt = f"基金代码: {fund_code}\n报告期: {report_period}\n报告节选:\n{report_excerpt[:6000]}"
+    excerpt_clip = report_excerpt[:6000]
+    user_prompt = f"基金代码: {fund_code}\n报告期: {report_period}\n报告节选:\n{excerpt_clip}"
+    haystack = _normalize_quote_text(excerpt_clip)
 
-    parsed = chat_completion_json(
-        messages=[
+    for attempt in range(max(0, int(max_retries)) + 1):
+        msgs = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
-        ],
-        model=model or conf.fast_model,
-        temperature=0.0,
-        timeout=conf.timeout_sec,
-        api_key=conf.api_key,
-        base_url=conf.base_url,
-    )
-    if not parsed:
-        return None
-    try:
-        parsed["fund_code"] = str(fund_code)
-        parsed["report_period"] = str(report_period)
-        audit = QuarterlyReportAuditSchema.model_validate(parsed)
-    except Exception as exc:
-        logger.warning("Quarterly report audit schema validation failed for %s: %s", fund_code, exc)
-        return None
-    haystack = _normalize_quote_text(report_excerpt)
-    missing = [q for q in audit.evidence_quotes if _normalize_quote_text(q) not in haystack]
-    if missing:
-        logger.warning("Quarterly report audit quote not found in source for %s: %s", fund_code, missing[0][:40])
-        return None
-    return audit
+        ]
+        if attempt > 0:
+            msgs.append(
+                {
+                    "role": "user",
+                    "content": "注意：你上一次返回的 evidence_quotes 未能在报告节选中逐字找到。请重新返回合法 JSON，并确保 evidence_quotes 至少包含 1 条从上方报告节选中一字不差复制的连续原句（不少于 8 字）。",
+                }
+            )
+        parsed = chat_completion_json(
+            messages=msgs,
+            model=model or conf.fast_model,
+            temperature=0.0,
+            timeout=conf.timeout_sec,
+            api_key=conf.api_key,
+            base_url=conf.base_url,
+        )
+        if not parsed:
+            continue
+        try:
+            parsed["fund_code"] = str(fund_code)
+            parsed["report_period"] = str(report_period)
+            audit = QuarterlyReportAuditSchema.model_validate(parsed)
+        except Exception as exc:
+            logger.warning("Quarterly report audit schema validation failed for %s: %s", fund_code, exc)
+            continue
+
+        verified_quotes = [q for q in audit.evidence_quotes if _normalize_quote_text(q) and _normalize_quote_text(q) in haystack]
+        if verified_quotes:
+            if len(verified_quotes) != len(audit.evidence_quotes):
+                audit = audit.model_copy(update={"evidence_quotes": verified_quotes})
+            return audit
+        logger.warning(
+            "Quarterly report audit quote not found in source for %s (attempt %d): %s",
+            fund_code,
+            attempt + 1,
+            audit.evidence_quotes[0][:40],
+        )
+    return None
 
 
 def sync_quarterly_report_audits(
@@ -213,7 +236,7 @@ def sync_quarterly_report_audits(
     - Single fund failure never interrupts the batch.
     """
     init_sqlite(sqlite_path)
-    if llm_auditor is None and not get_llm_config().configured:
+    if llm_auditor is None and not get_llm_config(sqlite_path=sqlite_path).configured:
         return {
             "skipped": True,
             "reason": "llm_not_configured",
@@ -229,7 +252,11 @@ def sync_quarterly_report_audits(
     existing_keys = _load_existing_audit_keys(sqlite_path)
     list_fn = report_list_fetcher or fetch_jjgg_periodic_reports
     text_fn = document_text_fetcher or fetch_document_text
-    audit_fn = llm_auditor or audit_report_text_with_llm
+    audit_fn = (
+        llm_auditor
+        if llm_auditor is not None
+        else (lambda fc, period, excerpt: audit_report_text_with_llm(fc, period, excerpt, sqlite_path=sqlite_path))
+    )
 
     attempted = 0
     audited = 0
@@ -237,6 +264,8 @@ def sync_quarterly_report_audits(
     skipped_no_report = 0
     failed = 0
     vetoed = 0
+    no_report_codes: list[str] = []
+    failed_codes: list[str] = []
     seen_codes: set[str] = set()
 
     for raw_code in fund_codes:
@@ -253,6 +282,7 @@ def sync_quarterly_report_audits(
             reports = list_fn(fc, since_date=since_dt, before_date=ref_dt)
             if not reports:
                 skipped_no_report += 1
+                no_report_codes.append(fc)
                 continue
             latest = reports[0]
             period = str(latest["report_period"])
@@ -270,12 +300,14 @@ def sync_quarterly_report_audits(
             )
             if not excerpt or len(excerpt.strip()) < 80:
                 skipped_no_report += 1
+                no_report_codes.append(fc)
                 continue
 
             attempted += 1
             result = audit_fn(fc, period, excerpt)
             if result is None:
                 failed += 1
+                failed_codes.append(fc)
                 continue
 
             save_llm_report_audit(result, db_path=sqlite_path)
@@ -287,6 +319,7 @@ def sync_quarterly_report_audits(
             raise
         except Exception as exc:
             failed += 1
+            failed_codes.append(fc)
             logger.warning("Periodic report audit failed for %s: %s", fc, exc)
 
     return {
@@ -297,6 +330,8 @@ def sync_quarterly_report_audits(
         "skipped_no_report": skipped_no_report,
         "failed": failed,
         "vetoed": vetoed,
+        "no_report_codes": no_report_codes,
+        "failed_codes": failed_codes,
     }
 
 

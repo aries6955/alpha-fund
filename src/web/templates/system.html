@@ -189,15 +189,53 @@
     .pw-form label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; font-weight: 600; color: var(--text-secondary); }
     .pw-form input { width: 100%; }
 
+    .evo-create-form { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 10px; align-items: end; }
+    .evo-create-form .evo-f-id { width: 130px; font-family: var(--font-mono); }
+    .evo-create-form .evo-f-num { width: 86px; font-family: var(--font-mono); }
+    .evo-create-form .evo-f-notes { width: 140px; }
+
     @media (max-width: 1080px) {
       .sys-stats, .rev-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .sys-pair, .sys-pair-health, .rev-evidence, .rev-lists, .rev-dist { grid-template-columns: 1fr; }
       .sys-pair > .card { height: auto; }
     }
     @media (max-width: 640px) {
-      .sys-stats, .rev-metrics, .sync-flow, .llm-form { grid-template-columns: 1fr; }
-      .sys-title { font-size: 24px; }
-      .review-panel { padding: 18px; }
+      .system-page { gap: 14px; }
+      .sys-title { font-size: 22px; }
+      .sys-head { align-items: flex-start; gap: 10px; }
+      .sys-head-actions { width: 100%; }
+      .sys-head-actions .btn { flex: 1; }
+      .sys-stats, .rev-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+      .sys-stat { padding: 12px 13px; }
+      .sys-stat-icon { width: 26px; height: 26px; right: 10px; top: 10px; }
+      .sys-stat-val { font-size: 16px; }
+      .sys-stat-val.mono { font-size: 14px; }
+      .sync-flow, .llm-form { grid-template-columns: 1fr; }
+      .sync-actions .btn { flex: 1; }
+      .llm-actions .btn { flex: 1 1 auto; }
+      .model-picker-pop { max-height: 55dvh; }
+      .model-picker-list { max-height: 36dvh; }
+      .review-panel { padding: 16px 14px; }
+      .rev-controls { width: 100%; }
+      .rev-controls select { flex: 1; min-width: 0; }
+      .rev-hero { padding: 14px; }
+      .rev-block { padding: 12px; }
+      .rev-suggestion-grid { grid-template-columns: 1fr; gap: 2px; }
+      .rev-suggestion-grid dt { margin-top: 6px; font-size: 11.5px; }
+      .rev-decision-row input { min-width: 0; flex: 1 1 100%; width: 100%; }
+      .rev-decision-row .btn { flex: 1; }
+      .rev-copy-row .btn { width: 100%; }
+      .evo-create-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: end; }
+      .evo-create-form > div { min-width: 0; }
+      .evo-create-form .evo-f-id, .evo-create-form .evo-f-num, .evo-create-form .evo-f-notes { width: 100%; }
+      .evo-create-form .evo-f-span2 { grid-column: 1 / -1; }
+      .logs-details > summary { padding: 14px 16px; }
+      .logs-summary-hint { display: none; }
+      .logs-body { padding: 12px 14px 16px; }
+      .logs-search-wrap { min-width: 0; flex: 1 1 100%; width: 100%; }
+    }
+    @media (max-width: 380px) {
+      .sys-stats, .rev-metrics { grid-template-columns: 1fr; }
     }
   </style>
 
@@ -427,29 +465,29 @@
 
       <details style="margin-top:14px;">
         <summary style="cursor:pointer; color:var(--primary); font-weight:600; font-size:13px;">+ 新建自定义权重方案</summary>
-        <form onsubmit="createVersion(event)" style="margin-top:12px; display:flex; flex-wrap:wrap; gap:10px; align-items:end;">
-          <div>
+        <form onsubmit="createVersion(event)" class="evo-create-form">
+          <div class="evo-f-span2">
             <label class="muted" style="display:block; margin-bottom:4px;">名称</label>
-            <input type="text" id="ev-id" placeholder="steady-v1" required style="width:130px; font-family:var(--font-mono);" />
+            <input type="text" id="ev-id" class="evo-f-id" placeholder="steady-v1" required />
           </div>
           <div>
             <label class="muted" style="display:block; margin-bottom:4px;">独立赚钱</label>
-            <input type="number" id="ev-fit" step="0.01" min="0.20" max="0.50" value="0.30" required style="width:86px; font-family:var(--font-mono);" />
+            <input type="number" id="ev-fit" class="evo-f-num" step="0.01" min="0.20" max="0.50" value="0.30" required />
           </div>
           <div>
             <label class="muted" style="display:block; margin-bottom:4px;">跑赢同类</label>
-            <input type="number" id="ev-peer" step="0.01" min="0.20" max="0.50" value="0.25" required style="width:86px; font-family:var(--font-mono);" />
+            <input type="number" id="ev-peer" class="evo-f-num" step="0.01" min="0.20" max="0.50" value="0.25" required />
           </div>
           <div>
             <label class="muted" style="display:block; margin-bottom:4px;">抗跌修复</label>
-            <input type="number" id="ev-dd" step="0.01" min="0.20" max="0.50" value="0.45" required style="width:86px; font-family:var(--font-mono);" />
+            <input type="number" id="ev-dd" class="evo-f-num" step="0.01" min="0.20" max="0.50" value="0.45" required />
           </div>
           <div>
             <label class="muted" style="display:block; margin-bottom:4px;">备注</label>
-            <input type="text" id="ev-notes" value="偏好抗跌" style="width:140px;" />
+            <input type="text" id="ev-notes" class="evo-f-notes" value="偏好抗跌" />
           </div>
-          <label class="muted" style="padding-bottom:8px; font-weight:600;"><input type="checkbox" id="ev-act" checked /> 立即启用</label>
-          <button class="btn btn-primary" type="submit">保存</button>
+          <label class="muted evo-f-span2" style="padding-bottom:4px; font-weight:600;"><input type="checkbox" id="ev-act" checked /> 立即启用</label>
+          <button class="btn btn-primary evo-f-span2" type="submit">保存</button>
         </form>
       </details>
     </section>
@@ -606,39 +644,43 @@
           <div class="rev-block">
             <div class="rev-block-title">三个因子近期有没有区分度 <span class="muted">20 日 Rank IC</span></div>
             <div class="rev-block-note">Rank IC 可以理解为「系统打分高低」与「基金后面 20 天涨跌」的排序吻合度：越接近 +1 越好，接近 0 表示没有区分度，负数表示短期反向。单期数值噪声很大，需要结合评估次数一起看。</div>
-            <table class="rev-table">
-              <thead><tr><th>因子</th><th class="num">平均 Rank IC</th><th class="num">样本数</th><th class="num">正向率</th></tr></thead>
-              <tbody>
-                {% for fk, fname in [('z_fit_etf', '独立赚钱'), ('z_peer_resid', '跑赢同类'), ('z_inv_dda', '抗跌修复'), ('comp3_score', 'Comp3 综合分')] %}
-                  {% set info = ic.get('factors', {}).get(fk, {}) %}
-                  <tr>
-                    <td>{{ fname }}<div class="muted mono" style="font-size:11px;">{{ fk }}</div></td>
-                    <td class="num mono">{% if info.get('mean_ic') is not none %}{{ '%+.4f' % info.get('mean_ic') }}{% else %}-{% endif %}</td>
-                    <td class="num mono">{{ info.get('n', 0) }}</td>
-                    <td class="num mono">{% if info.get('ic_positive_rate_pct') is not none %}{{ info.get('ic_positive_rate_pct') }}%{% else %}-{% endif %}</td>
-                  </tr>
-                {% endfor %}
-              </tbody>
-            </table>
+            <div class="table-wrap">
+              <table class="rev-table">
+                <thead><tr><th>因子</th><th class="num">平均 Rank IC</th><th class="num">样本数</th><th class="num">正向率</th></tr></thead>
+                <tbody>
+                  {% for fk, fname in [('z_fit_etf', '独立赚钱'), ('z_peer_resid', '跑赢同类'), ('z_inv_dda', '抗跌修复'), ('comp3_score', 'Comp3 综合分')] %}
+                    {% set info = ic.get('factors', {}).get(fk, {}) %}
+                    <tr>
+                      <td>{{ fname }}<div class="muted mono" style="font-size:11px;">{{ fk }}</div></td>
+                      <td class="num mono">{% if info.get('mean_ic') is not none %}{{ '%+.4f' % info.get('mean_ic') }}{% else %}-{% endif %}</td>
+                      <td class="num mono">{{ info.get('n', 0) }}</td>
+                      <td class="num mono">{% if info.get('ic_positive_rate_pct') is not none %}{{ info.get('ic_positive_rate_pct') }}%{% else %}-{% endif %}</td>
+                    </tr>
+                  {% endfor %}
+                </tbody>
+              </table>
+            </div>
           </div>
 
           <div class="rev-block">
             <div class="rev-block-title">硬否决拦得对不对 <span class="muted">被拦后 20 日反事实</span></div>
             <div class="rev-block-note">看被规则挡掉的基金，在被挡之后 20 个交易日相对沪深300是涨还是跌：平均超额为负说明拦对了；为正且样本足够多，要怀疑是否误杀。</div>
             {% if veto_cf.get('by_reason') %}
-              <table class="rev-table">
-                <thead><tr><th>拦截规则</th><th class="num">拦截数</th><th class="num">后 20 日平均超额</th><th class="num">跑输比例</th></tr></thead>
-                <tbody>
-                  {% for r_code, stats in veto_cf.get('by_reason', {}).items() %}
-                  <tr>
-                    <td>{{ veto_names.get(r_code, r_code) }}<div class="muted mono" style="font-size:11px;">{{ r_code }}</div></td>
-                    <td class="num mono">{{ stats.get('count', 0) }}</td>
-                    <td class="num mono{% if stats.get('avg_excess_pct', 0) > 0 %}" style="color:var(--gain);{% endif %}">{{ '%+.2f' % stats.get('avg_excess_pct', 0) }}%</td>
-                    <td class="num mono">{{ stats.get('underperform_rate_pct', 0) }}%</td>
-                  </tr>
-                  {% endfor %}
-                </tbody>
-              </table>
+              <div class="table-wrap">
+                <table class="rev-table">
+                  <thead><tr><th>拦截规则</th><th class="num">拦截数</th><th class="num">后 20 日平均超额</th><th class="num">跑输比例</th></tr></thead>
+                  <tbody>
+                    {% for r_code, stats in veto_cf.get('by_reason', {}).items() %}
+                    <tr>
+                      <td>{{ veto_names.get(r_code, r_code) }}<div class="muted mono" style="font-size:11px;">{{ r_code }}</div></td>
+                      <td class="num mono">{{ stats.get('count', 0) }}</td>
+                      <td class="num mono{% if stats.get('avg_excess_pct', 0) > 0 %}" style="color:var(--gain);{% endif %}">{{ '%+.2f' % stats.get('avg_excess_pct', 0) }}%</td>
+                      <td class="num mono">{{ stats.get('underperform_rate_pct', 0) }}%</td>
+                    </tr>
+                    {% endfor %}
+                  </tbody>
+                </table>
+              </div>
             {% else %}
               <div class="muted" style="padding:10px 0; line-height:1.6;">暂无可评估记录：可能还没有足够多的拦截样本，或拦截后尚未走满 20 个交易日。</div>
             {% endif %}

@@ -3,9 +3,9 @@
 
 {% block topbar_right %}
   {% if available_dates | length > 1 %}
-    <div style="display:flex; align-items:center; gap:6px;">
-      <span class="muted" style="font-weight:600;">数据日期</span>
-      <select onchange="if(this.value) location.href='/?trade_date='+this.value" style="padding:4px 8px; font-size:12.5px; font-family:var(--font-mono);">
+    <div class="date-picker-wrap" style="display:flex; align-items:center; gap:6px;">
+      <span class="muted date-picker-label" style="font-weight:600;">数据日期</span>
+      <select aria-label="切换数据日期" onchange="if(this.value) location.href='/?trade_date='+this.value" style="padding:4px 8px; font-size:12.5px; font-family:var(--font-mono);">
         {% for d in available_dates %}
           <option value="{{ d }}" {% if d == dash.trade_date %}selected{% endif %}>{{ d }}</option>
         {% endfor %}
@@ -260,10 +260,28 @@
       color: var(--muted);
     }
     @media (max-width: 640px) {
-      .brief-title { font-size: 28px; }
-      .hero-fund { padding: 20px; }
-      .hero-bars { grid-template-columns: 1fr; gap: 12px; }
-      .thermo-main { flex-direction: column; align-items: flex-start; gap: 10px; }
+      .date-picker-label { display: none; }
+      .brief-head { padding-bottom: 12px; margin-bottom: 16px; gap: 8px; }
+      .brief-title { font-size: 24px; }
+      .hero-fund { padding: 16px 14px; gap: 14px; margin-bottom: 16px; }
+      .hero-name { font-size: 19px; }
+      .hero-code { font-size: 14.5px; }
+      .hero-reason { font-size: 13.5px; }
+      .hero-bars { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding-top: 12px; }
+      .hero-bar-head { font-size: 11.5px; }
+      .hero-bar-val { font-size: 14px; }
+      .hero-foot { flex-direction: column; align-items: flex-start; gap: 8px; }
+      .backup-item { padding: 16px 0; gap: 9px; }
+      .backup-name { font-size: 17.5px; }
+      .backup-metrics { flex-direction: column; align-items: flex-start; gap: 8px; }
+      .inline-scores { gap: 12px; font-size: 12px; }
+      .patrol-bar { padding: 11px 14px; margin-bottom: 14px; }
+      .thermo-card { padding: 16px 14px; margin-bottom: 14px; }
+      .thermo-main { gap: 14px; margin-bottom: 14px; }
+      .thermo-pct { font-size: 28px; }
+      .thermo-grid { gap: 10px 14px; font-size: 12.5px; }
+      .sec-row { grid-template-columns: minmax(72px, 4.2fr) 4.8fr 46px; gap: 8px; font-size: 12px; }
+      .red-alerts-table td { white-space: normal !important; }
     }
   </style>
 
@@ -298,6 +316,16 @@
         </div>
       {% endif %}
 
+      {% if dash.thermometer and dash.thermometer.regime == 'DEFENSIVE' %}
+        {% set up_cnt_warn = (dash.thermometer.breadth_60 * 17) | round(0) | int %}
+        <div class="card-soft" style="margin-bottom:16px; padding:12px 16px; background:#FFF6E8; border:1px solid #F3D1A0; border-left:3px solid #B45309; border-radius:var(--radius-md);">
+          <div style="font-size:13.5px; font-weight:700; color:#7A3E00; margin-bottom:2px;">大盘逆风提醒 · 当前市场处于防御震荡期（{{ up_cnt_warn }}/17 行业站上 60 日线）</div>
+          <div style="font-size:12.5px; line-height:1.55; color:#6B4423;">
+            全市场偏弱时，纯主动权益基金难以脱离大盘普跌。以下 Top-3 优先筛选站上半年线（右侧企稳）且相对抗跌的候选，仅供观察对比，请结合自身风险承受力审慎决策。
+          </div>
+        </div>
+      {% endif %}
+
       {% if dash.recommendations %}
         {% set primary = dash.recommendations[0] %}
         {% set b_etf = score_bar_meta(primary.z_fit_etf) %}
@@ -320,6 +348,12 @@
                 <span>连续上榜 {{ primary.consecutive_days }} 天</span>
                 <span class="meta-sep">·</span>
                 <span style="color:var(--text);">{{ sector_zh(primary.primary_sector) }}</span>
+                <span class="meta-sep">·</span>
+                {% if primary.trend_status == 'HEADWIND' %}
+                  <span class="tip badge badge-sm badge-yellow" tabindex="0" data-tip="当前净值仍在 120 交易日均线（半年线）下方，属于熊市抗跌备选，建议偏重观察等待右侧企稳。">逆风观察</span>
+                {% else %}
+                  <span class="tip badge badge-sm badge-teal" tabindex="0" data-tip="当前净值站上 120 交易日均线（半年线）且避开了前 5% 过热与拥挤板块，处于右侧企稳区。">右侧企稳</span>
+                {% endif %}
               </div>
               <div class="hero-name-row">
                 <h2 class="hero-name">{{ primary.fund_name }}</h2>
@@ -374,7 +408,7 @@
                 {% endfor %}
               </details>
             {% else %}
-              <span></span>
+              <span class="muted">暂无季报 AI 摘要（未配置 AI 或暂无可解析定期报告）</span>
             {% endif %}
             <details>
               <summary style="cursor:pointer;">原始分明细</summary>
@@ -402,6 +436,12 @@
                     <span>评级：{{ grade }}</span>
                     <span class="meta-sep">·</span>
                     <span>连续 {{ rec.consecutive_days }} 天</span>
+                    <span class="meta-sep">·</span>
+                    {% if rec.trend_status == 'HEADWIND' %}
+                      <span class="tip badge badge-sm badge-yellow" tabindex="0" data-tip="当前净值仍在 120 交易日均线（半年线）下方，属于熊市抗跌备选，建议偏重观察等待右侧企稳。">逆风观察</span>
+                    {% else %}
+                      <span class="tip badge badge-sm badge-teal" tabindex="0" data-tip="当前净值站上 120 交易日均线（半年线）且避开了前 5% 过热与拥挤板块，处于右侧企稳区。">右侧企稳</span>
+                    {% endif %}
                   </div>
                   <div class="backup-name-row">
                     <h3 class="backup-name">{{ rec.fund_name }}</h3>
@@ -433,7 +473,7 @@
                     {% endfor %}
                   </details>
                 {% else %}
-                  <span></span>
+                  <span class="muted">暂无季报 AI 摘要（未配置 AI 或暂无可解析定期报告）</span>
                 {% endif %}
                 <details>
                   <summary style="cursor:pointer;">原始分明细</summary>
@@ -459,7 +499,7 @@
           <a href="/tracking?alert_level=RED" class="link-arrow" style="font-size:12.5px;">查看全部 →</a>
         </div>
         <div class="table-wrap">
-          <table>
+          <table class="red-alerts-table">
             <tbody>
               {% for al in red_alerts %}
               <tr>

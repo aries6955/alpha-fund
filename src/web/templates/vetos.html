@@ -30,6 +30,40 @@
       font-weight: 600;
       margin-bottom: 5px;
     }
+    .veto-filter-form {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .veto-search-input { width: 130px; font-size: 12.5px; }
+    @media (max-width: 640px) {
+      .veto-head { gap: 10px; margin-bottom: 12px; }
+      .veto-filter-form { width: 100%; }
+      .veto-filter-form select { flex: 0 0 auto; font-size: 13px; }
+      .veto-search-input { flex: 1 1 120px; width: auto; min-width: 0; }
+      .veto-table thead { display: none; }
+      .veto-table, .veto-table tbody { display: block; width: 100%; }
+      .veto-table tr {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        gap: 6px 10px;
+        padding: 12px 14px;
+        border-bottom: 1px solid var(--outline-variant);
+      }
+      .veto-table tr:last-child { border-bottom: none; }
+      .veto-table td {
+        display: block;
+        padding: 0;
+        border-bottom: none;
+        text-align: left;
+      }
+      .veto-table td:nth-child(1) { grid-column: 1; grid-row: 1; }
+      .veto-table td:nth-child(4) { grid-column: 2; grid-row: 1; text-align: right; align-self: center; font-size: 12.5px; }
+      .veto-table td:nth-child(2) { grid-column: 1 / -1; grid-row: 2; }
+      .veto-table td:nth-child(3) { grid-column: 1 / -1; grid-row: 3; font-size: 12.5px; line-height: 1.5; }
+      .veto-table td[colspan] { grid-column: 1 / -1; text-align: center; padding: 24px 0; }
+    }
   </style>
 
   <div class="grid-8-4">
@@ -47,23 +81,23 @@
           </p>
         </div>
 
-        <form method="get" action="/vetos" style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+        <form method="get" action="/vetos" class="veto-filter-form">
           <input type="hidden" name="reason" value="{{ reason }}" />
           {% if available_dates %}
-            <select name="trade_date" onchange="this.form.submit()" style="font-family:var(--font-mono); font-size:12.5px;">
+            <select name="trade_date" aria-label="选择日期" onchange="this.form.submit()" style="font-family:var(--font-mono); font-size:12.5px;">
               {% for d in available_dates %}
                 <option value="{{ d }}" {% if d == trade_date %}selected{% endif %}>{{ d }}</option>
               {% endfor %}
             </select>
           {% endif %}
-          <input type="text" name="q" value="{{ q }}" placeholder="名称或代码…" style="width:130px; font-size:12.5px;" />
+          <input type="text" name="q" value="{{ q }}" placeholder="名称或代码…" class="veto-search-input" />
           <button class="btn btn-primary" type="submit">查询</button>
         </form>
       </div>
 
       <div style="margin-bottom:14px;">
         <div class="seg-group">
-          {% for r_code, r_label in [('ALL', '全部'), ('SKIP_TOP5_PCT', '涨太猛'), ('CAP_LIMIT', '限购'), ('SELF_BUY', '自购'), ('GUOXIN_CROWD', '太拥挤'), ('LLM_REPORT_VETO', '季报风险'), ('EVENT_LLM_RISK', '公告风险'), ('EVENT_UNVERIFIED', '公告未核验')] %}
+          {% for r_code, r_label in [('ALL', '全部'), ('SKIP_TOP5_PCT', '涨太猛'), ('CAP_LIMIT', '限购'), ('SELF_BUY', '自购'), ('GUOXIN_CROWD', '太拥挤'), ('MINI_FUND_AUM', '规模过小'), ('LLM_REPORT_VETO', '季报风险'), ('EVENT_LLM_RISK', '公告风险'), ('EVENT_UNVERIFIED', '公告未核验')] %}
             <a class="seg-item {% if reason == r_code %}active{% endif %}" href="/vetos?reason={{ r_code }}&trade_date={{ trade_date or '' }}&q={{ q }}">{{ r_label }}</a>
           {% endfor %}
         </div>
@@ -71,7 +105,7 @@
 
       <div class="card card-lg" style="padding:0; overflow:hidden; margin-bottom:0;">
         <div class="table-wrap">
-          <table>
+          <table class="veto-table">
             <thead>
               <tr>
                 <th>基金名称与代码</th>

@@ -1,6 +1,7 @@
 """Layer 0: Strict open-ended A-share active equity universe filter + causal 242d vol >= 12% cleaner."""
 from __future__ import annotations
 
+import re
 import numpy as np
 import pandas as pd
 
@@ -19,7 +20,14 @@ BANNED_NAME_KEYWORDS = (
     "同业存单",
     "持有",
 )
-BANNED_SHARE_SUFFIXES = ("C", "E", "I")
+# Exclude non-primary share classes (B/C/D/E/F/H/I/O/X/Y); keep combined "A/B" primary shares.
+BANNED_SHARE_SUFFIXES = ("B", "C", "D", "E", "F", "H", "I", "O", "X", "Y")
+_SHARE_SUFFIX_RE = re.compile(r"(?:A/B|[A-Z])$")
+
+
+def canonical_fund_base_name(fund_name: str) -> str:
+    """Strip trailing share-class designator (A, A/B, C, D, etc.) for primary-share deduplication."""
+    return _SHARE_SUFFIX_RE.sub("", str(fund_name or "").strip()).strip()
 
 
 def is_clean_active_equity_name(fund_name: str, fund_type: str | None = None) -> bool:
@@ -29,7 +37,7 @@ def is_clean_active_equity_name(fund_name: str, fund_type: str | None = None) ->
         return False
     if any(kw in name for kw in BANNED_NAME_KEYWORDS):
         return False
-    if name.endswith(BANNED_SHARE_SUFFIXES):
+    if not name.endswith("A/B") and name.endswith(BANNED_SHARE_SUFFIXES):
         return False
     if fund_type is not None and str(fund_type).strip() != "":
         if str(fund_type).strip() not in ALLOWED_FUND_TYPES:
