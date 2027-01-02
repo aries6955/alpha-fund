@@ -125,12 +125,18 @@
       flex-shrink: 0;
     }
     .brand-logo {
-      width: 40px;
-      height: 40px;
-      border-radius: 10px;
+      width: 48px;
+      height: 48px;
+      padding: 5px;
+      border-radius: 12px;
       object-fit: contain;
       flex-shrink: 0;
-      background: #fff;
+      background: var(--amber-tint);
+      border: 1px solid rgba(180, 83, 9, 0.25);
+      box-shadow: 0 4px 12px rgba(144, 63, 0, 0.16);
+    }
+    .brand:hover .brand-logo {
+      box-shadow: 0 6px 16px rgba(144, 63, 0, 0.26);
     }
     .brand-name {
       font-family: var(--font-display);
@@ -500,7 +506,7 @@
       <div class="topbar-inner">
         <div class="topbar-left">
           <a class="brand" href="/">
-            <img class="brand-logo" src="/static/amber_mark_logo.jpg" alt="基金推荐与预警助手 Logo" />
+            <img class="brand-logo" src="/static/amber_logo.png" alt="基金推荐与预警助手 Logo" />
             <span class="brand-name">基金推荐与预警助手</span>
           </a>
 
